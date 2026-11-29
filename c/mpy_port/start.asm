@@ -34,10 +34,11 @@ _start:
         fninit
         fldcw   [fpu_cw_53bit]
 
-        ; Extract argc / argv if kernel placed arguments below 0x00490000
+        ; Extract argc / argv if kernel placed arguments below 0x00500000
+        ; (the 64 KiB user stack lives at 0x4F0000..0x500000 in M13b).
         xor     eax, eax            ; argc = 0
         xor     edx, edx            ; argv = NULL
-        cmp     esp, 0x00490000
+        cmp     esp, 0x00500000
         jae     .no_args
         mov     eax, [esp]          ; argc
         lea     edx, [esp + 4]      ; argv

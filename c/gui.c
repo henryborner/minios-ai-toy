@@ -90,12 +90,9 @@ struct console {
     u8 ansi_len;
     char ansi_buf[8];
     u8 *attrs;
-    char cmd_buf[128];
-    char history[8][128];
-    int cmd_len, cmd_pos;
-    int cmd_start, cmd_rows;
-    int hist_n, hist_next, hist_pos;
-    u8 pending_prompt;
+    u8 wants_shell;
+    u8 shell_started;
+    u32 shell_respawn_at;
 };
 
 struct window {
@@ -735,6 +732,13 @@ int gui_canvas_keyboard(void) {
            focus_win == canvases[s].win_id;
 }
 
+int gui_canvas_is_open(void) {
+    for (int i = 0; i < canvas_live; i++)
+        if (canvases[i].open)
+            return 1;
+    return 0;
+}
+
 void gui_canvas_capture(int on) {
     canvas_current_slot();
     canvas_key_capture = on;
@@ -1097,20 +1101,65 @@ static void term_sgr(struct console *c) {
     c->cur_attr = (u8)((bg << 4) | (fg & 15));
 }
 
-static void term_prompt(struct console *c);
-
 static int term_ansi_final(struct console *c, char ch) {
+    int p0 = 0, p1 = 0, pn = 0, cur_v = 0, any = 0;
+    for (int i = 0; i <= c->ansi_len; i++) {
+        char d = (i < c->ansi_len) ? c->ansi_buf[i] : ';';
+        if (d >= '0' && d <= '9') {
+            cur_v = cur_v * 10 + (d - '0');
+            if (cur_v > 999) cur_v = 999;
+            any = 1;
+        } else if (d == ';') {
+            if (pn == 0 && any) p0 = cur_v;
+            else if (pn == 1 && any) p1 = cur_v;
+            if (any || pn > 0) pn++;
+            cur_v = 0;
+            any = 0;
+        }
+    }
+    int n = (p0 > 0) ? p0 : 1;
     if (ch == 'D') {
-        if (c->col > 0)
-            c->col--;
+        c->col -= n;
+        if (c->col < 0) c->col = 0;
+        mark_console_rect(c);
     } else if (ch == 'C') {
-        if (c->col < c->cols - 1)
-            c->col++;
-    } else if (ch == 'H') {
-        c->col = 0;
+        c->col += n;
+        if (c->col >= c->cols) c->col = c->cols - 1;
+        mark_console_rect(c);
+    } else if (ch == 'A') {
+        int top = c->n > c->rows ? c->n - c->rows : 0;
+        c->cur -= n;
+        if (c->cur < top) c->cur = top;
+        mark_console_rect(c);
+    } else if (ch == 'B') {
+        c->cur += n;
+        if (c->cur >= c->n) c->cur = c->n - 1;
+        if (c->cur < 0) c->cur = 0;
+        mark_console_rect(c);
+    } else if (ch == 'G') {
+        c->col = n - 1;
+        if (c->col < 0) c->col = 0;
+        if (c->col >= c->cols) c->col = c->cols - 1;
+        mark_console_rect(c);
+    } else if (ch == 'H' || ch == 'f') {
+        if (pn >= 2) {
+            int top = c->n > c->rows ? c->n - c->rows : 0;
+            int r = top + (p0 > 0 ? p0 - 1 : 0);
+            int col = (p1 > 0) ? p1 - 1 : 0;
+            if (r >= c->n) r = c->n - 1;
+            if (r < 0) r = 0;
+            if (col >= c->cols) col = c->cols - 1;
+            if (col < 0) col = 0;
+            c->cur = r;
+            c->col = col;
+        } else {
+            c->col = 0;
+        }
+        mark_console_rect(c);
     } else if (ch == 'K') {
-        mark_cells(c, c->cur, c->col, c->cols);
-        for (int i = c->col; i < TERM_COLS; i++) {
+        int start = (p0 == 2) ? 0 : c->col;
+        mark_cells(c, c->cur, start, c->cols);
+        for (int i = start; i < TERM_COLS; i++) {
             c->term[c->cur][i] = 0;
             term_attr_put(c, c->cur, i, c->cur_attr);
         }
@@ -1123,10 +1172,12 @@ static int term_ansi_final(struct console *c, char ch) {
 static void term_putc_mode(struct console *c, char ch, int insert) {
     if (c->esc) {
         if (c->esc == 1) {
-            if (ch == '[')
+            if (ch == '[') {
                 c->esc = 2;
-            else
+                c->ansi_len = 0;
+            } else {
                 c->esc = 0;
+            }
         } else {
             if ((ch >= '0' && ch <= '9') || ch == ';') {
                 if (c->ansi_len < 7)
@@ -1139,11 +1190,13 @@ static void term_putc_mode(struct console *c, char ch, int insert) {
                 term_sgr(c);
             else
                 term_ansi_final(c, ch);
+            c->ansi_len = 0;
         }
         return;
     }
     if (ch == 27) {
         c->esc = 1;
+        c->ansi_len = 0;
         return;
     }
     if (ch == '\r') {
@@ -1236,151 +1289,6 @@ void gui_theme(int dark) {
         mark_console_rect(&consoles[i]);
 }
 
-static void term_prompt(struct console *c) {
-    c->cur_attr = term_default_attr;
-    c->cmd_start = c->cur;
-    c->cmd_len = 0;
-    c->cmd_pos = 0;
-    c->cmd_buf[0] = 0;
-    c->cmd_rows = 1;
-    c->hist_pos = -1;
-    term_puts(c, "C:\\> ");
-}
-
-static void cmd_render(struct console *c) {
-    int old_start = first_console_row(c);
-    int w = c->cols;
-    int newrows = (5 + c->cmd_len + w - 1) / w;
-    int rows = newrows > c->cmd_rows ? newrows : c->cmd_rows;
-    if (newrows < 1) newrows = 1;
-    for (int r = 0; r < rows; r++) {
-        int row = c->cmd_start + r;
-        if (row < 0 || row >= TERM_ROWS)
-            break;
-        for (int x = 0; x < TERM_COLS; x++) {
-            c->term[row][x] = 0;
-            term_attr_put(c, row, x, term_default_attr);
-        }
-        if (row >= c->n)
-            c->n = row + 1;
-    }
-    if (c->n < c->cmd_start + newrows)
-        c->n = c->cmd_start + newrows;
-    if (c->n > TERM_ROWS)
-        c->n = TERM_ROWS;
-    const char *prompt = "C:\\> ";
-    if (c->cmd_start < TERM_ROWS) {
-        for (int i = 0; i < 5 && i < TERM_COLS; i++) {
-            c->term[c->cmd_start][i] = prompt[i];
-            term_attr_put(c, c->cmd_start, i, term_default_attr);
-        }
-    }
-    for (int i = 0; i < c->cmd_len; i++) {
-        int abs = 5 + i;
-        int row = c->cmd_start + abs / w;
-        int col = abs % w;
-        if (row >= 0 && row < TERM_ROWS && col < TERM_COLS) {
-            c->term[row][col] = c->cmd_buf[i];
-            term_attr_put(c, row, col, term_default_attr);
-        }
-    }
-    for (int r = 0; r < newrows; r++) {
-        int row = c->cmd_start + r;
-        if (row < 0 || row >= TERM_ROWS)
-            break;
-        int used = 5 + c->cmd_len - r * w;
-        if (used > w) used = w;
-        if (used < 0) used = 0;
-        if (used < TERM_COLS)
-            c->term[row][used] = 0;
-    }
-    c->cmd_rows = newrows;
-    int abs = 5 + c->cmd_pos;
-    c->cur = c->cmd_start + abs / w;
-    c->col = abs % w;
-    if (c->cur >= TERM_ROWS)
-        c->cur = TERM_ROWS - 1;
-    if (c->cur >= c->n)
-        c->n = c->cur + 1;
-    c->scroll = 0;
-    if (old_start != first_console_row(c))
-        mark_console_rect(c);
-    else
-        for (int r = 0; r < rows; r++)
-            mark_cells(c, c->cmd_start + r, 0, w);
-}
-
-static void hist_add(struct console *c) {
-    if (c->cmd_len == 0)
-        return;
-    if (c->hist_n > 0) {
-        int last = (c->hist_next + 7) & 7;
-        if (streq(c->history[last], c->cmd_buf))
-            return;
-    }
-    int i = 0;
-    while (i < 127 && c->cmd_buf[i]) {
-        c->history[c->hist_next][i] = c->cmd_buf[i];
-        i++;
-    }
-    c->history[c->hist_next][i] = 0;
-    c->hist_next = (c->hist_next + 1) & 7;
-    if (c->hist_n < 8)
-        c->hist_n++;
-}
-
-static void hist_load(struct console *c, int pos) {
-    if (pos < 0 || pos >= c->hist_n) {
-        c->cmd_len = 0;
-        c->cmd_pos = 0;
-        c->cmd_buf[0] = 0;
-        c->hist_pos = -1;
-        cmd_render(c);
-        return;
-    }
-    int idx = (c->hist_next - 1 - pos + 16) & 7;
-    int n = 0;
-    while (n < 127 && c->history[idx][n]) {
-        c->cmd_buf[n] = c->history[idx][n];
-        n++;
-    }
-    c->cmd_buf[n] = 0;
-    c->cmd_len = n;
-    c->cmd_pos = n;
-    c->hist_pos = pos;
-    cmd_render(c);
-}
-
-static char *gui_u32w(char *p, u32 v, int width) {
-    char b[12];
-    int n = 0;
-    if (v == 0)
-        b[n++] = '0';
-    while (v) {
-        b[n++] = (char)('0' + v % 10);
-        v /= 10;
-    }
-    int digits = n;
-    while (n)
-        *p++ = b[--n];
-    while (digits < width) {
-        *p++ = ' ';
-        digits++;
-    }
-    return p;
-}
-
-static char *gui_strw(char *p, const char *s, int width) {
-    int n = 0;
-    while (s[n]) {
-        *p++ = s[n++];
-        width--;
-    }
-    while (width-- > 0)
-        *p++ = ' ';
-    return p;
-}
-
 static void term_u32(struct console *c, u32 v) {
     char b[12];
     int i = 0;
@@ -1398,15 +1306,12 @@ static void term_u32(struct console *c, u32 v) {
 
 static void term_init(struct console *c, int index) {
     term_clear(c);
-    term_puts(c, "MiniOS 2.0 - C GUI\n");
-    char line[24];
-    line[0] = 'C'; line[1] = 'o'; line[2] = 'n'; line[3] = 's'; line[4] = 'o';
-    line[5] = 'l'; line[6] = 'e'; line[7] = ' ';
-    line[8] = (char)('1' + index);
-    line[9] = 0;
-    term_puts(c, line);
-    term_puts(c, "\n\n");
-    term_prompt(c);
+    c->wants_shell = 0;
+    c->shell_started = 0;
+    c->shell_respawn_at = 0;
+    term_puts(c, "MiniOS 2.0 - Console ");
+    term_u32(c, (u32)(index + 1));
+    term_puts(c, "\n");
 }
 
 static int streq(const char *a, const char *b) {
@@ -1465,56 +1370,7 @@ static int launch_python(struct console *c, const char *rest) {
     return 1;
 }
 
-/* Split a shell tail into argv entries (quotes supported, 32 args max).
- * Writes the strings into buf and returns the new argc. */
-static int tokenize_args(const char *rest, char *buf, int bufsz,
-                         const char *argv[], int argc, int maxargc) {
-    int bi = 0;
-    while (*rest && argc < maxargc && bi < bufsz - 2) {
-        while (*rest == ' ')
-            rest++;
-        if (!*rest)
-            break;
-        char quote = 0;
-        if (*rest == '"' || *rest == '\'')
-            quote = *rest++;
-        argv[argc++] = &buf[bi];
-        while (*rest && bi < bufsz - 2) {
-            if (quote) {
-                if (*rest == quote) {
-                    rest++;
-                    break;
-                }
-            } else if (*rest == ' ') {
-                break;
-            }
-            buf[bi++] = *rest++;
-        }
-        buf[bi++] = 0;
-    }
-    return argc;
-}
-
-/* Launch a UMP1 module with argv[0] = argv0 plus up to 31 shell arguments. */
-static int launch_user_module_cmd(struct console *c, const char *mod_name,
-                                  const char *argv0, const char *rest) {
-    extern int run_user_module_args(const char *name, int argc,
-                                    const char *const *argv);
-    char buf[256];
-    const char *argv[32];
-    int argc = 0;
-
-    if (argv0)
-        argv[argc++] = argv0;
-    argc = tokenize_args(rest, buf, (int)sizeof(buf), argv, argc, 32);
-    if (!run_user_module_args(mod_name, argc, argv)) {
-        term_puts(c, "Launch failed: ");
-        term_puts(c, mod_name);
-        term_puts(c, "\n");
-        return 0;
-    }
-    return 1;
-}
+static void gui_shell_exec(const char *cmd);
 
 void gui_request_py(const char *name) {
     int i = 0;
@@ -1530,45 +1386,13 @@ void gui_run_pending_py(void) {
     if (!pending_py_flag)
         return;
     pending_py_flag = 0;
-    char name[17];
-    for (int i = 0; i < 17; i++)
-        name[i] = pending_py_name[i];
-    launch_python(&consoles[WIN_C0], name);
-}
-
-static void launch_tool(struct console *c, const char *file, const char *arg) {
-    char line[128];
-    int n = 0;
-    while (file[n] && n < 40) {
-        line[n] = file[n];
-        n++;
-    }
-    if (arg && *arg) {
-        line[n++] = ' ';
-        while (*arg && n < 126)
-            line[n++] = *arg++;
-    }
-    line[n] = 0;
-    launch_python(c, line);
-}
-
-static void run_python_expr(struct console *c, const char *rest) {
-    extern int run_user_module_args(const char *name, int argc,
-                                    const char *const *argv);
-    char expr[120];
-    int n = 0;
-    while (*rest == ' ')
-        rest++;
-    while (*rest && n < 118)
-        expr[n++] = *rest++;
-    expr[n] = 0;
-    if (n == 0) {
-        term_puts(c, "usage: = <expression>\n");
-        return;
-    }
-    const char *argv[3] = { "py", "-e", expr };
-    if (!run_user_module_args("MPY.BIN", 3, argv))
-        term_puts(c, "Python expression failed.\n");
+    char cmd[32];
+    cmd[0] = 'p'; cmd[1] = 'y'; cmd[2] = ' ';
+    int n = 3;
+    for (int i = 0; pending_py_name[i] && n < 30; i++)
+        cmd[n++] = pending_py_name[i];
+    cmd[n] = 0;
+    gui_shell_exec(cmd);
 }
 
 static void py_stats(struct console *c) {
@@ -1688,7 +1512,6 @@ static int gui_new_console(void) {
     sync_console_layout(id);
     c->attrs = term_attrs + id * TERM_ROWS * TERM_COLS;
     term_init(c, id);
-    term_prompt(c);
     if (id < NCONS) {
         for (int k = 0; k < 10; k++)
             c->title[k] = console_titles[id][k];
@@ -1708,6 +1531,113 @@ static int gui_new_console(void) {
     focus_window(c->win_id);
     mark_window(c->win_id);
     return 1;
+}
+
+/* Phase 2A/3B: host-side hooks for SYS_SYS_CTL (38) and Ring-3 SHELL.MEX. */
+int gui_console_new(void) {
+    extern int kernel_spawn_shell(int cid, int is_login);
+    if (!gui_new_console())
+        return -1;
+    int id = console_count - 1;
+    consoles[id].wants_shell = 1;
+    if (kernel_spawn_shell(id, 0)) {
+        consoles[id].shell_started = 1;
+        consoles[id].shell_respawn_at = 0;
+    }
+    return id;
+}
+
+void gui_shell_boot(int safe_mode) {
+    extern int kernel_spawn_shell(int cid, int is_login);
+    if (console_count <= 0)
+        return;
+    consoles[0].wants_shell = 1;
+    if (kernel_spawn_shell(0, !safe_mode)) {
+        consoles[0].shell_started = 1;
+        consoles[0].shell_respawn_at = 0;
+    }
+}
+
+void gui_shell_poll(void) {
+    extern int kernel_console_has_live(int cid);
+    extern int kernel_console_has_shell(int cid);
+    extern int kernel_spawn_shell(int cid, int is_login);
+
+    int fcid = console_index_for_window(focus_win);
+    if (fcid >= 0 && !consoles[fcid].wants_shell &&
+        !kernel_console_has_live(fcid)) {
+        consoles[fcid].wants_shell = 1;
+    }
+
+    for (int i = 0; i < console_count; i++) {
+        if (!consoles[i].wants_shell)
+            continue;
+        if (kernel_console_has_shell(i) || kernel_console_has_live(i)) {
+            consoles[i].shell_respawn_at = 0;
+            continue;
+        }
+        if (consoles[i].shell_started && consoles[i].shell_respawn_at == 0) {
+            consoles[i].shell_respawn_at = ticks + 15;
+            continue;
+        }
+        if (consoles[i].shell_respawn_at != 0 &&
+            (int)(ticks - consoles[i].shell_respawn_at) < 0)
+            continue;
+        if (consoles[i].shell_started)
+            term_puts(&consoles[i], "\x1b[90m[shell] respawning...\x1b[0m\n");
+        if (kernel_spawn_shell(i, 0)) {
+            consoles[i].shell_started = 1;
+            consoles[i].shell_respawn_at = 0;
+        } else {
+            consoles[i].wants_shell = 0;
+        }
+    }
+}
+
+static void gui_shell_exec(const char *cmd) {
+    extern int kernel_console_has_fg_child(int cid);
+    extern int kernel_console_has_shell(int cid);
+    extern int kernel_spawn_shell(int cid, int is_login);
+    extern void kernel_kbd_inject(int cid, const char *s);
+
+    int target = -1;
+    for (int i = 0; i < console_count; i++) {
+        if (!kernel_console_has_fg_child(i)) {
+            target = i;
+            break;
+        }
+    }
+    if (target < 0) {
+        target = gui_console_new();
+        if (target < 0)
+            return;
+    }
+    if (!kernel_console_has_shell(target)) {
+        consoles[target].wants_shell = 1;
+        if (kernel_spawn_shell(target, 0)) {
+            consoles[target].shell_started = 1;
+            consoles[target].shell_respawn_at = 0;
+        }
+    }
+    focus_window(consoles[target].win_id);
+    char line[120];
+    int n = 0;
+    while (cmd[n] && n < 117) {
+        line[n] = cmd[n];
+        n++;
+    }
+    line[n++] = '\n';
+    line[n] = 0;
+    kernel_kbd_inject(target, line);
+}
+
+void gui_open_syswin(int which) {
+    if (which == 0)
+        focus_window(WIN_FILES);
+    else if (which == 1)
+        focus_window(WIN_SYS);
+    else if (which == 2)
+        focus_window(WIN_ABOUT);
 }
 
 static int launch_pipe_pair(struct console *c, const char *producer,
@@ -1765,475 +1695,43 @@ static int launch_pipe_pair(struct console *c, const char *producer,
     return 1;
 }
 
-static char *trim_cmd(char *s) {
-    while (*s == ' ')
-        s++;
-    int n = 0;
-    while (s[n])
-        n++;
-    while (n > 0 && s[n - 1] == ' ')
-        s[--n] = 0;
-    return s;
+int gui_console_size(int cid) {
+    if (cid < 0 || cid >= console_count)
+        cid = 0;
+    return (consoles[cid].cols << 16) | (consoles[cid].rows & 0xFFFF);
 }
 
-static void run_command(struct console *c, char *line) {
+static int kdiag_bg_py(struct console *c, int self, const char *script,
+                       const char *tag) {
+    if (!gui_new_console()) {
+        c = &consoles[self];
+        term_puts(c, tag);
+        term_puts(c, ": console failed\n");
+        return 0;
+    }
+    int nc = console_count - 1;
+    int ok = launch_python(&consoles[nc], script);
+    c = &consoles[self];
+    focus_window(consoles[self].win_id);
+    term_puts(c, tag);
+    term_puts(c, ok ? ": started\n" : ": launch failed\n");
+    return ok;
+}
+
+/* Phase 3B: compact kernel-internal diagnostic dispatcher (SYS_SYS_CTL op 7).
+ * All user-facing shell commands now live in Ring-3 SHELL.MEX. */
+int gui_kdiag(int cid, const char *line) {
+    if (!line || cid < 0 || cid >= console_count)
+        return -1;
     while (*line == ' ')
         line++;
     if (!*line)
-        return;
+        return -1;
+    struct console *c = &consoles[cid];
+    int self = cid;
+    sys_output = c;
 
-    extern int kernel_runtime_busy(void);
-    if (kernel_runtime_busy() &&
-        (*line == '=' ||
-         streq(line, "ls") || streq(line, "disktest") ||
-         streq(line, "ring3") || streq(line, "tasks") ||
-         streq(line, "progs") || streq(line, "utest") ||
-         streq(line, "py") || streq(line, "python") ||
-         streq(line, "modtest") || streq(line, "uargs") ||
-         streq(line, "big512") || streq(line, "serial") ||
-         streq(line, "calc") || streq(line, "top") || streq(line, "bench") ||
-         streq(line, "demos") || streq(line, "plot") || streq(line, "futil") ||
-         streq(line, "xxd") || streq(line, "edit") ||
-         starts_with(line, "calc ") || starts_with(line, "xxd ") ||
-         starts_with(line, "plot ") ||
-         starts_with(line, "edit ") || streq(line, "sync") ||
-         streq(line, "reboot") ||
-         streq(line, "halt") ||
-         starts_with(line, "py ") || starts_with(line, "python ") ||
-         starts_with(line, "exec ") || starts_with(line, "run ") ||
-         starts_with(line, "mod ") || starts_with(line, "upload ") ||
-         starts_with(line, "download "))) {
-        term_puts(c, "[busy] command unavailable while a task is running.\n");
-        return;
-    }
-
-    char left[64], right[64];
-    char *bar = 0;
-    for (char *p = line; *p; p++)
-        if (*p == '|') { bar = p; break; }
-    if (bar) {
-        int n = (int)(bar - line);
-        if (n > 63) n = 63;
-        for (int i = 0; i < n; i++)
-            left[i] = line[i];
-        left[n] = 0;
-        int r = 0;
-        while (bar[1 + r] && r < 63) {
-            right[r] = bar[1 + r];
-            r++;
-        }
-        right[r] = 0;
-        char *lp = trim_cmd(left);
-        char *rp = trim_cmd(right);
-        if (!starts_with(lp, "py ") || !starts_with(rp, "py ")) {
-            term_puts(c, "pipeline: usage: py PROD.PY | py CONS.PY\n");
-            return;
-        }
-        lp = trim_cmd(lp + 3);
-        rp = trim_cmd(rp + 3);
-        int self = (int)(c - consoles);
-        if (!*lp || !*rp)
-            term_puts(c, "pipeline: missing script\n");
-        else if (!launch_pipe_pair(c, lp, rp)) {
-            c = &consoles[self];
-            term_puts(c, "pipeline: launch failed\n");
-        }
-        return;
-    }
-
-    if (streq(line, "jobs")) {
-        extern int kernel_task_snapshot(int, u32 *, int *, u32 *, u32 *, char *);
-        extern u32 kernel_task_cpu(u32 pid);
-        extern void serial_puts(const char *s);
-        extern void serial_u32(u32 v);
-        u32 pid, state, pages;
-        int con;
-        char name[16];
-        char linebuf[96];
-        term_puts(c, "PID  CON  STATE  PAGES  CPU    NAME\n");
-        serial_puts("JOBS\r\nPID  CON  STATE  PAGES  CPU    NAME\r\n");
-        for (int i = 0; ; i++) {
-            if (!kernel_task_snapshot(i, &pid, &con, &state, &pages, name))
-                break;
-            char *p = linebuf;
-            p = gui_u32w(p, pid, 3);
-            *p++ = ' '; *p++ = ' ';
-            p = gui_u32w(p, (u32)con, 3);
-            *p++ = ' '; *p++ = ' ';
-            p = gui_strw(p, state == 2 ? "R" : (state == 4 ? "B" :
-                              (state == 5 ? "T" : "S")), 5);
-            *p++ = ' '; *p++ = ' ';
-            p = gui_u32w(p, pages, 5);
-            *p++ = ' '; *p++ = ' ';
-            p = gui_u32w(p, kernel_task_cpu(pid), 5);
-            *p++ = ' '; *p++ = ' ';
-            p = gui_strw(p, name, 15);
-            *p = 0;
-            term_puts(c, linebuf);
-            term_puts(c, "\n");
-            serial_puts(linebuf);
-            serial_puts("\r\n");
-        }
-    } else if (starts_with(line, "stop ") || starts_with(line, "bg ")) {
-        extern int task_stop_pid(u32 pid);
-        extern int task_bg_pid(u32 pid);
-        int stopping = starts_with(line, "stop ");
-        u32 want = 0;
-        const char *p = line + (stopping ? 5 : 3);
-        while (*p >= '0' && *p <= '9')
-            want = want * 10 + (u32)(*p++ - '0');
-        int r = stopping ? task_stop_pid(want) : task_bg_pid(want);
-        if (stopping)
-            term_puts(c, r ? "stopped pid " : "stop: pid not found ");
-        else
-            term_puts(c, r == 1 ? "resumed pid " :
-                      (r == 2 ? "already running pid " : "bg: pid not found "));
-        if (r)
-            term_u32(c, want);
-        term_puts(c, "\n");
-    } else if (starts_with(line, "fg ")) {
-        extern int kernel_task_snapshot(int, u32 *, int *, u32 *, u32 *, char *);
-        u32 want = 0;
-        const char *p = line + 3;
-        while (*p >= '0' && *p <= '9')
-            want = want * 10 + (u32)(*p++ - '0');
-        if (want == 0) {
-            term_puts(c, "fg: pid not found\n");
-            return;
-        }
-        u32 pid, state, pages;
-        int con;
-        char name[16];
-        for (int i = 0; ; i++) {
-            if (!kernel_task_snapshot(i, &pid, &con, &state, &pages, name))
-                break;
-            int cid = con - 1;
-            if (pid == want && cid >= 0 && cid < console_count) {
-                extern int task_bg_pid(u32 pid);
-                task_bg_pid(pid);
-                focus_window(consoles[cid].win_id);
-                term_puts(c, "fg: focused pid ");
-                term_u32(c, pid);
-                term_puts(c, "\n");
-                return;
-            }
-        }
-        term_puts(c, "fg: pid not found\n");
-    } else if (starts_with(line, "pyn ")) {
-        extern int run_n_python(const char *const *names, int n);
-        char names[8][32];
-        const char *p = line + 4;
-        int n = 0;
-        while (n < 8) {
-            while (*p == ' ') p++;
-            if (!*p) break;
-            int k = 0;
-            while (*p && *p != ' ' && k < 31) names[n][k++] = *p++;
-            names[n][k] = 0;
-            n++;
-        }
-        if (n < 1) {
-            term_puts(c, "usage: pyn A.PY [B.PY ...]\n");
-        } else {
-            int self = (int)(c - consoles);
-            while (console_count < n)
-                if (!gui_new_console())
-                    break;
-            c = &consoles[self];
-            if (console_count < n) {
-                term_puts(c, "pyn: not enough consoles\n");
-            } else {
-                const char *argv[8];
-                for (int i = 0; i < n; i++)
-                    argv[i] = names[i];
-                if (!run_n_python(argv, n))
-                    term_puts(c, "pyn failed\n");
-            }
-        }
-    } else if (streq(line, "diskread")) {
-        extern int prepare_disk_script(void);
-        extern void fdc_invalidate(void);
-        fdc_invalidate();
-        if (!prepare_disk_script())
-            term_puts(c, "diskread: script failed\n");
-        else if (!launch_python(c, "DISKREAD.PY"))
-            term_puts(c, "diskread: launch failed\n");
-        else
-            term_puts(c, "diskread: started\n");
-    } else if (streq(line, "diskreadbg")) {
-        extern int prepare_disk_script(void);
-        extern void fdc_invalidate(void);
-        int self = (int)(c - consoles);
-        fdc_invalidate();
-        if (!prepare_disk_script()) {
-            term_puts(c, "diskreadbg: script failed\n");
-        } else if (!gui_new_console()) {
-            c = &consoles[self];
-            term_puts(c, "diskreadbg: console failed\n");
-        } else {
-            int nc = console_count - 1;
-            if (!launch_python(&consoles[nc], "DISKREAD.PY"))
-                term_puts(c, "diskreadbg: launch failed\n");
-            else
-                term_puts(c, "diskreadbg: started\n");
-            c = &consoles[self];
-            focus_window(consoles[self].win_id);
-        }
-    } else if (streq(line, "regress")) {
-        extern int prepare_regress_scripts(void);
-        int self = (int)(c - consoles);
-        if (!prepare_regress_scripts()) {
-            term_puts(c, "regress: scripts failed\n");
-        } else if (!gui_new_console()) {
-            c = &consoles[self];
-            term_puts(c, "regress: console failed\n");
-        } else {
-            int nc = console_count - 1;
-            if (!launch_python(&consoles[nc], "REGRESS.PY"))
-                term_puts(c, "regress: launch failed\n");
-            else
-                term_puts(c, "regress: started\n");
-            c = &consoles[self];
-            focus_window(consoles[self].win_id);
-        }
-    } else if (streq(line, "lockrace")) {
-        extern int prepare_cpu_scripts(void);
-        extern int prepare_lockhold_script(void);
-        extern void kernel_fdc_trace(int);
-        extern u32 kernel_fdc_owner(void);
-        extern u32 kernel_fdc_contends(void);
-        extern u32 kernel_task0_fdc_blocks(void);
-        int self = (int)(c - consoles);
-        if (!prepare_cpu_scripts()) {
-            term_puts(c, "lockrace: cpu scripts failed\n");
-            return;
-        }
-        for (int i = 0; i < 2; i++) {
-            if (!gui_new_console()) {
-                c = &consoles[self];
-                term_puts(c, "lockrace: console failed\n");
-                return;
-            }
-            int nc = console_count - 1;
-            launch_python(&consoles[nc], i == 0 ? "CPUA.PY" : "CPUB.PY");
-            c = &consoles[self];
-            focus_window(consoles[self].win_id);
-        }
-        if (!prepare_lockhold_script()) {
-            term_puts(c, "lockrace: holder script failed\n");
-            return;
-        }
-        if (!gui_new_console()) {
-            c = &consoles[self];
-            term_puts(c, "lockrace: holder console failed\n");
-            return;
-        }
-        int hc = console_count - 1;
-        kernel_fdc_trace(1);
-        if (!launch_python(&consoles[hc], "LOCKHOLD.PY")) {
-            c = &consoles[self];
-            kernel_fdc_trace(0);
-            term_puts(c, "lockrace: holder launch failed\n");
-            return;
-        }
-        c = &consoles[self];
-        focus_window(consoles[self].win_id);
-        extern int kernel_fdc_wait(int ms);
-        u32 start = ticks;
-        while (!kernel_fdc_owner() && (u32)(ticks - start) < 500u) {
-            (void)kernel_fdc_wait(1);
-        }
-        if (!kernel_fdc_owner()) {
-            kernel_fdc_trace(0);
-            term_puts(c, "lockrace: holder did not take lock\n");
-            return;
-        }
-        term_puts(c, "lockrace: contending\n");
-        extern int kernel_fdc_lock(void);
-        extern void kernel_fdc_unlock(void);
-        if (!kernel_fdc_lock()) {
-            kernel_fdc_trace(0);
-            term_puts(c, "lockrace: lock failed\n");
-            return;
-        }
-        kernel_fdc_unlock();
-        kernel_fdc_trace(0);
-        term_puts(c, "lockrace: done contends=");
-        term_u32(c, kernel_fdc_contends());
-        term_puts(c, " t0blocks=");
-        term_u32(c, kernel_task0_fdc_blocks());
-        term_puts(c, "\n");
-    } else if (streq(line, "locktestbg")) {
-        extern int prepare_locktest_script(void);
-        int self = (int)(c - consoles);
-        if (!prepare_locktest_script()) {
-            term_puts(c, "locktestbg: script failed\n");
-        } else if (!gui_new_console()) {
-            c = &consoles[self];
-            term_puts(c, "locktestbg: console failed\n");
-        } else {
-            int nc = console_count - 1;
-            if (!launch_python(&consoles[nc], "LOCKTEST.PY"))
-                term_puts(c, "locktestbg: launch failed\n");
-            else
-                term_puts(c, "locktestbg: started\n");
-            c = &consoles[self];
-            focus_window(consoles[self].win_id);
-        }
-    } else if (streq(line, "fdcyield")) {
-        extern u32 kernel_task0_fdc_blocks(void);
-        term_puts(c, "task0 fdc yields: ");
-        term_u32(c, kernel_task0_fdc_blocks());
-        term_puts(c, "\n");
-    } else if (streq(line, "fdctestbg")) {
-        extern int prepare_fdctest_script(void);
-        int self = (int)(c - consoles);
-        if (!prepare_fdctest_script()) {
-            term_puts(c, "fdctestbg: script failed\n");
-        } else if (!gui_new_console()) {
-            c = &consoles[self];
-            term_puts(c, "fdctestbg: console failed\n");
-        } else {
-            int nc = console_count - 1;
-            if (!launch_python(&consoles[nc], "FDCTEST.PY"))
-                term_puts(c, "fdctestbg: launch failed\n");
-            else
-                term_puts(c, "fdctestbg: started\n");
-            c = &consoles[self];
-            focus_window(consoles[self].win_id);
-        }
-    } else if (streq(line, "fdcfault")) {
-        extern void fdc_inject_fault(void);
-        fdc_inject_fault();
-        term_puts(c, "fdc: next read fault injected\n");
-    } else if (streq(line, "fdchold")) {
-        extern void fdc_set_hold(int);
-        fdc_set_hold(1);
-        term_puts(c, "fdc: irq6 held\n");
-    } else if (streq(line, "fdcrelease")) {
-        extern void fdc_release_hold(void);
-        extern void kernel_fdc_wake(void);
-        fdc_release_hold();
-        kernel_fdc_wake();
-        term_puts(c, "fdc: irq6 released\n");
-    } else if (streq(line, "proctest")) {
-        extern int prepare_proc_scripts(void);
-        if (!prepare_proc_scripts())
-            term_puts(c, "proctest: scripts failed\n");
-        else if (!launch_python(c, "PARENT.PY"))
-            term_puts(c, "proctest: launch failed\n");
-        else
-            term_puts(c, "proctest: parent/child started\n");
-    } else if (streq(line, "orphantest")) {
-        extern int prepare_proc_scripts(void);
-        if (!prepare_proc_scripts())
-            term_puts(c, "orphantest: scripts failed\n");
-        else if (!launch_python(c, "PARENTO.PY"))
-            term_puts(c, "orphantest: launch failed\n");
-        else
-            term_puts(c, "orphantest: parent started\n");
-    } else if (streq(line, "cputest")) {
-        extern int prepare_cpu_scripts(void);
-        int self = (int)(c - consoles);
-        if (!prepare_cpu_scripts()) {
-            term_puts(c, "cputest: scripts failed\n");
-        } else {
-            const char *names[2] = { "CPUA.PY", "CPUB.PY" };
-            for (int i = 0; i < 2; i++) {
-                if (!gui_new_console()) {
-                    c = &consoles[self];
-                    term_puts(c, "cputest: no free console\n");
-                    return;
-                }
-                int nc = console_count - 1;
-                launch_python(&consoles[nc], names[i]);
-                c = &consoles[self];
-                focus_window(consoles[self].win_id);
-            }
-            term_puts(c, "cputest: two CPU tasks started\n");
-        }
-    } else if (streq(line, "multipipe")) {
-        extern int prepare_pipe_scripts(void);
-        int self = (int)(c - consoles);
-        if (!prepare_pipe_scripts()) {
-            term_puts(c, "multipipe: scripts failed\n");
-        } else if (!launch_pipe_pair(&consoles[self], "PPROD.PY", "PCONS.PY")) {
-            c = &consoles[self];
-            term_puts(c, "multipipe: first pipeline failed\n");
-        } else if (!launch_pipe_pair(&consoles[self], "PPROD.PY", "PCONS.PY")) {
-            c = &consoles[self];
-            term_puts(c, "multipipe: second pipeline failed\n");
-        }
-    } else if (streq(line, "pipefull")) {
-        extern int prepare_full_scripts(void);
-        int self = (int)(c - consoles);
-        if (!prepare_full_scripts()) {
-            term_puts(c, "pipefull: scripts failed\n");
-        } else if (!launch_pipe_pair(c, "PFULLP.PY", "PFULLC.PY")) {
-            c = &consoles[self];
-            term_puts(c, "pipefull: launch failed\n");
-        }
-    } else if (streq(line, "pipedemo")) {
-        extern int prepare_pipe_scripts(void);
-        int self = (int)(c - consoles);
-        if (!prepare_pipe_scripts()) {
-            term_puts(c, "pipedemo: scripts failed\n");
-        } else if (!launch_pipe_pair(c, "PPROD.PY", "PCONS.PY")) {
-            c = &consoles[self];
-            term_puts(c, "pipedemo: launch failed\n");
-        }
-    } else if (streq(line, "longjob")) {
-        extern int prepare_long_script(void);
-        int oldc = (int)(c - consoles);
-        if (!prepare_long_script()) {
-            term_puts(c, "longjob: script failed\n");
-        } else if (!gui_new_console()) {
-            c = &consoles[oldc];
-            term_puts(c, "longjob: no free console\n");
-        } else {
-            int nc = console_count - 1;
-            launch_python(&consoles[nc], "LONG.PY");
-            c = &consoles[oldc];
-            focus_window(consoles[oldc].win_id);
-            term_puts(c, "longjob: started on Console ");
-            term_u32(c, (u32)(nc + 1));
-            term_puts(c, "\n");
-        }
-    } else if (starts_with(line, "pybg ") || starts_with(line, "spawn ")) {
-        int oldc = (int)(c - consoles);
-        if (!gui_new_console()) {
-            c = &consoles[oldc];
-            term_puts(c, "pybg: no free console\n");
-            return;
-        }
-        int nc = console_count - 1;
-        int arg_off = starts_with(line, "pybg ") ? 5 : 6;
-        launch_python(&consoles[nc], line + arg_off);
-        c = &consoles[oldc];
-        if (oldc >= 0 && oldc < console_count)
-            focus_window(consoles[oldc].win_id);
-        term_puts(c, "pybg: started on Console ");
-        term_u32(c, (u32)(nc + 1));
-        term_puts(c, "\n");
-    } else if (streq(line, "newcon")) {
-        int self = (int)(c - consoles);
-        if (gui_new_console())
-            term_puts(&consoles[self], "new console created.\n");
-        else {
-            c = &consoles[self];
-            term_puts(c, "console limit reached.\n");
-        }
-    } else if (streq(line, "help")) {
-        term_puts(c, "Commands:\n");
-        term_puts(c, "help ver cpu mem time date ps kill\n");
-        term_puts(c, "py python pyn py4 py4test pyntest cputest pipedemo pybg spawn longjob jobs fg bg stop newcon clear echo console windows\n");
-        term_puts(c, "serial upload NAME download NAME sync\n");
-        term_puts(c, "py pystat = EXPR calc top demos bench\n");
-        term_puts(c, "xxd FILE edit FILE futil ps kill PID\n");
-        term_puts(c, "sysinfo about ring3 tasks progs\n");
-        term_puts(c, "run NAME ls exec NAME [args] cc [args] disktest\n");
-        term_puts(c, "modtest mod NAME utest reboot halt\n");
-    } else if (streq(line, "selftest")) {
+    if (streq(line, "selftest")) {
         extern int gui_selftest(void);
         extern void serial_selftest_result(int ok);
         int ok = gui_selftest();
@@ -2243,217 +1741,68 @@ static void run_command(struct console *c, char *line) {
         extern void serial_metrics(void);
         serial_metrics();
         term_puts(c, "metrics written to COM1.\n");
-    } else if (streq(line, "ver")) {
-        term_puts(c, "MiniOS 2.0 C GUI (32-bit)\n");
+    } else if (streq(line, "regress")) {
+        extern int prepare_regress_scripts(void);
+        if (!prepare_regress_scripts())
+            term_puts(c, "regress: scripts failed\n");
+        else
+            kdiag_bg_py(c, self, "REGRESS.PY", "regress");
     } else if (streq(line, "cpu")) {
-        term_puts(c, "CPU: ");
-        term_puts(c, cpu);
-        term_puts(c, "\n");
-    } else if (streq(line, "mem")) {
-        term_puts(c, "Heap: ");
-        term_u32(c, heap_used);
-        term_puts(c, " / 65536 bytes\n");
+        term_puts(c, "CPU: "); term_puts(c, cpu); term_puts(c, "\n");
     } else if (streq(line, "time")) {
         update_clock(1);
-        term_puts(c, "Time: ");
-        term_puts(c, clock_hms);
-        term_puts(c, "\n");
+        term_puts(c, "Time: "); term_puts(c, clock_hms); term_puts(c, "\n");
     } else if (streq(line, "date")) {
         update_clock(1);
-        term_puts(c, "Date: ");
-        term_puts(c, date_str);
-        term_puts(c, "\n");
-    } else if (streq(line, "uptime")) {
-        make_uptime();
-        term_puts(c, "Uptime: ");
-        term_puts(c, uptime_str);
-        term_puts(c, "\n");
-    } else if (streq(line, "files")) {
-        focus_window(WIN_FILES);
-        term_puts(c, "Files window opened.\n");
-    } else if (streq(line, "theme classic")) {
-        gui_desktop_theme(0);
-        term_puts(c, "Theme: Classic Teal\n");
-    } else if (streq(line, "theme midnight")) {
-        extern void gui_theme(int dark);
-        gui_theme(1);
-        gui_desktop_theme(1);
-        term_puts(c, "Theme: Midnight Dark\n");
-    } else if (streq(line, "theme amber")) {
-        extern void gui_theme(int dark);
-        gui_theme(0);
-        gui_desktop_theme(2);
-        term_puts(c, "Theme: Warm Amber\n");
-    } else if (streq(line, "theme light")) {
-        extern void gui_theme(int dark);
-        gui_theme(0);
-        term_puts(c, "Theme: light\n");
-    } else if (streq(line, "theme dark")) {
-        extern void gui_theme(int dark);
-        gui_theme(1);
-        term_puts(c, "Theme: dark\n");
-    } else if (streq(line, "clear")) {
-        term_clear(c);
-        term_puts(c, "MiniOS 2.0 - C GUI\n\n");
-    } else if (streq(line, "echo")) {
-        term_puts(c, "\n");
-    } else if (starts_with(line, "echo ")) {
-        term_puts(c, line + 5);
-        term_puts(c, "\n");
-    } else if (streq(line, "windows")) {
-        list_open = 1;
-        list_sel = focus_win >= 0 ? focus_win : 0;
-        menu_open = 0;
-        gui_redraw();
-    } else if (starts_with(line, "console ")) {
-        int n = 0;
-        const char *p = line + 8;
-        while (*p >= '0' && *p <= '9')
-            n = n * 10 + (*p++ - '0');
-        if (n >= 1 && n <= console_count) {
-            focus_window(consoles[n - 1].win_id);
-            term_puts(c, "Console switched.\n");
-        } else {
-            term_puts(c, "Usage: console N\n");
-        }
-    } else if (streq(line, "ps")) {
-        extern void task_ps(void);
-        task_ps();
-    } else if (starts_with(line, "kill ")) {
-        extern int task_signal_pid(u32 pid, u8 sig);
-        u32 pid = 0;
-        int sig = 2;
-        const char *p = line + 5;
-        if (*p == '-') {
-            p++;
-            if (starts_with(p, "STOP")) { sig = 4; p += 4; }
-            else if (starts_with(p, "CONT")) { sig = 8; p += 4; }
-            else if (starts_with(p, "INT")) { sig = 1; p += 3; }
-            else if (starts_with(p, "TERM")) { sig = 2; p += 4; }
-            else if (starts_with(p, "KILL") || *p == '9') {
-                sig = 32;
-                p += (*p == '9') ? 1 : 4;
-            } else {
-                term_puts(c, "usage: kill [-STOP|-CONT|-INT|-TERM|-KILL] PID\n");
-                return;
-            }
-            while (*p == ' ')
-                p++;
-        }
-        while (*p >= '0' && *p <= '9') {
-            pid = pid * 10 + (u32)(*p - '0');
-            p++;
-        }
-        int r = task_signal_pid(pid, (u8)sig);
-        if (r != 1) {
-            term_puts(c, "no such task.\n");
-        } else if (sig == 4) {
-            term_puts(c, "stopped pid "); term_u32(c, pid); term_puts(c, "\n");
-        } else if (sig == 8) {
-            term_puts(c, "continued pid "); term_u32(c, pid); term_puts(c, "\n");
-        } else {
-            term_puts(c, "terminated pid "); term_u32(c, pid); term_puts(c, "\n");
-        }
-    } else if (streq(line, "big512")) {
-        extern int run_user_module(const char *name);
-        term_puts(c, "Large UMP1 payload test...\n");
-        if (!run_user_module("BIG512.BIN"))
-            term_puts(c, "big512 failed.\n");
-    } else if (streq(line, "uargs")) {
-        extern int run_user_module_args(const char *name, int argc,
-                                        const char *const *argv);
-        static const char *args[2] = { "alpha", "beta" };
-        term_puts(c, "Large task argv test...\n");
-        if (!run_user_module_args("BIGARG.BIN", 2, args))
-            term_puts(c, "uargs failed.\n");
-    } else if (streq(line, "sync")) {
-        extern void sync_savefs(void);
-        term_puts(c, "Saving RAMFS to floppy...\n");
-        sync_savefs();
-    } else if (streq(line, "serial")) {
-        extern void serial_info(void);
-        serial_info();
-        term_puts(c, "COM1 115200 8N1 ready.\n");
-    } else if (starts_with(line, "upload ")) {
-        extern int serial_upload_file(const char *name);
-        term_puts(c, "Receiving from COM1...\n");
-        if (!serial_upload_file(line + 7))
-            term_puts(c, "Upload failed.\n");
-    } else if (starts_with(line, "download ")) {
-        extern int serial_download_file(const char *name);
-        if (!serial_download_file(line + 9))
-            term_puts(c, "Download failed.\n");
+        term_puts(c, "Date: "); term_puts(c, date_str); term_puts(c, "\n");
     } else if (streq(line, "keymap")) {
         extern const char *kernel_keymap_name(void);
-        term_puts(c, "keymap ");
-        term_puts(c, kernel_keymap_name());
-        term_puts(c, "\n");
+        term_puts(c, "keymap "); term_puts(c, kernel_keymap_name()); term_puts(c, "\n");
     } else if (starts_with(line, "keymap ")) {
         extern int kernel_keymap_set(const char *name);
         if (!kernel_keymap_set(line + 7))
             term_puts(c, "usage: keymap us|uk|dvorak|colemak\n");
         else {
-            term_puts(c, "keymap ");
-            term_puts(c, line + 7);
-            term_puts(c, "\n");
+            term_puts(c, "keymap "); term_puts(c, line + 7); term_puts(c, "\n");
         }
     } else if (streq(line, "keydebug")) {
         extern int kernel_key_debug_toggle(void);
-        int on = kernel_key_debug_toggle();
-        term_puts(c, on ? "keydebug on\n" : "keydebug off\n");
+        term_puts(c, kernel_key_debug_toggle() ? "keydebug on\n" : "keydebug off\n");
     } else if (streq(line, "perf blit")) {
         u32 t0 = perf_tsc();
         for (int i = 0; i < 4; i++)
             blit_rect(0, 0, scr_w, scr_h);
         u32 cycles = perf_tsc() - t0;
-        term_puts(c, "blit4=");
-        term_u32(c, cycles);
-        term_puts(c, " avg=");
-        term_u32(c, cycles / 4);
-        term_puts(c, "\n");
+        term_puts(c, "blit4="); term_u32(c, cycles);
+        term_puts(c, " avg="); term_u32(c, cycles / 4); term_puts(c, "\n");
     } else if (streq(line, "perf")) {
-        term_puts(c, "redraws=");
-        term_u32(c, perf_redraws);
-        term_puts(c, " full=");
-        term_u32(c, perf_full_redraws);
-        term_puts(c, " pixels=");
-        term_u32(c, perf_pixels);
-        term_puts(c, " rects=");
-        term_u32(c, perf_damage_rects);
-        term_puts(c, " mouse=");
-        term_u32(c, perf_mouse_events);
-        term_puts(c, " presents=");
-        term_u32(c, perf_canvas_presents);
-        term_puts(c, " cycles=");
-        term_u32(c, perf_redraw_cycles);
-        term_puts(c, " max=");
-        term_u32(c, perf_max_cycles);
-        term_puts(c, " wc=");
         extern int vbe_wc;
-        term_u32(c, (u32)vbe_wc);
-        term_puts(c, "\n");
+        term_puts(c, "redraws="); term_u32(c, perf_redraws);
+        term_puts(c, " full="); term_u32(c, perf_full_redraws);
+        term_puts(c, " pixels="); term_u32(c, perf_pixels);
+        term_puts(c, " rects="); term_u32(c, perf_damage_rects);
+        term_puts(c, " mouse="); term_u32(c, perf_mouse_events);
+        term_puts(c, " presents="); term_u32(c, perf_canvas_presents);
+        term_puts(c, " cycles="); term_u32(c, perf_redraw_cycles);
+        term_puts(c, " max="); term_u32(c, perf_max_cycles);
+        term_puts(c, " wc="); term_u32(c, (u32)vbe_wc); term_puts(c, "\n");
     } else if (streq(line, "perf reset")) {
         perf_reset();
         term_puts(c, "perf reset\n");
-    } else if (streq(line, "close")) {
-        hide_window(c->win_id);
-    } else if (streq(line, "gctest")) {
-        extern int prepare_gc_script(void);
-        int self = (int)(c - consoles);
-        if (!prepare_gc_script()) {
-            term_puts(c, "gctest: script failed\n");
-        } else if (!gui_new_console()) {
-            c = &consoles[self];
-            term_puts(c, "gctest: console failed\n");
-        } else {
-            int nc = console_count - 1;
-            if (!launch_python(&consoles[nc], "GCTEST.PY"))
-                term_puts(c, "gctest: launch failed\n");
-            else
-                term_puts(c, "gctest: started\n");
-            c = &consoles[self];
-            focus_window(consoles[self].win_id);
-        }
+    } else if (streq(line, "memmap")) {
+        volatile u32 *magic = (volatile u32 *)0x1800u;
+        volatile u16 *ver = (volatile u16 *)0x1804u;
+        volatile u16 *status = (volatile u16 *)0x1806u;
+        volatile u16 *count = (volatile u16 *)0x1808u;
+        volatile u16 *stride = (volatile u16 *)0x180Au;
+        term_puts(c, "E820 magic="); term_u32(c, *magic);
+        term_puts(c, " ver="); term_u32(c, *ver);
+        term_puts(c, " status="); term_u32(c, *status);
+        term_puts(c, " count="); term_u32(c, *count);
+        term_puts(c, " stride="); term_u32(c, *stride); term_puts(c, "\n");
+    } else if (streq(line, "memtest")) {
+        extern int kernel_mem_selftest(void);
+        term_puts(c, kernel_mem_selftest() ? "memtest: PASS\n" : "memtest: FAIL\n");
     } else if (starts_with(line, "memfail ")) {
         extern void kernel_mem_fail_after(u32 n);
         u32 n = 0;
@@ -2461,39 +1810,9 @@ static void run_command(struct console *c, char *line) {
             n = n * 10 + (u32)(*p - '0');
         kernel_mem_fail_after(n);
         term_puts(c, "memfail armed\n");
-    } else if (streq(line, "memmap")) {
-        volatile u32 *magic = (volatile u32 *)0x1800u;
-        volatile u16 *ver = (volatile u16 *)0x1804u;
-        volatile u16 *status = (volatile u16 *)0x1806u;
-        volatile u16 *count = (volatile u16 *)0x1808u;
-        volatile u16 *stride = (volatile u16 *)0x180Au;
-        term_puts(c, "E820 magic=");
-        term_u32(c, *magic);
-        term_puts(c, " ver=");
-        term_u32(c, *ver);
-        term_puts(c, " status=");
-        term_u32(c, *status);
-        term_puts(c, " count=");
-        term_u32(c, *count);
-        term_puts(c, " stride=");
-        term_u32(c, *stride);
-        term_puts(c, "\n");
-    } else if (streq(line, "memtest")) {
-        extern int kernel_mem_selftest(void);
-        if (!kernel_mem_selftest())
-            term_puts(c, "memtest: FAIL\n");
-        else
-            term_puts(c, "memtest: PASS\n");
-    } else if (streq(line, "sysinfo tasks")) {
-        sys_tab = 1;
-        focus_window(WIN_SYS);
-        term_puts(c, "System tasks opened.\n");
-    } else if (streq(line, "sysinfo")) {
-        focus_window(WIN_SYS);
-        term_puts(c, "System window opened.\n");
-    } else if (streq(line, "about")) {
-        focus_window(WIN_ABOUT);
-        term_puts(c, "About window opened.\n");
+    } else if (streq(line, "disktest")) {
+        extern void disk_test(void);
+        disk_test();
     } else if (streq(line, "ring3")) {
         extern void enter_ring3_demo(void);
         term_puts(c, "Entering Ring 3 (paging on)...\n");
@@ -2507,328 +1826,182 @@ static void run_command(struct console *c, char *line) {
     } else if (streq(line, "progs")) {
         extern void list_programs(void);
         list_programs();
-    } else if (streq(line, "disktest")) {
-        extern void disk_test(void);
-        disk_test();
+    } else if (starts_with(line, "run ")) {
+        extern int run_pack_program(const char *name);
+        if (!run_pack_program(line + 4))
+            term_puts(c, "Run failed.\n");
     } else if (streq(line, "modtest")) {
         extern int run_module(const char *name);
-        term_puts(c, "Loading kernel module from MiniFS...\n");
-        gui_redraw();
         run_module("MODTEST.BIN");
     } else if (starts_with(line, "mod ")) {
         extern int run_module(const char *name);
-        term_puts(c, "Loading kernel module from MiniFS...\n");
-        gui_redraw();
         run_module(line + 4);
-    } else if (streq(line, "calc")) {
-        launch_tool(c, "-m calc", "");
-    } else if (starts_with(line, "calc ")) {
-        launch_tool(c, "-m calc", line + 5);
-    } else if (streq(line, "top")) {
-        launch_tool(c, "-m top", "");
-    } else if (starts_with(line, "top -")) {
-        launch_tool(c, "-m top", line + 4);
-    } else if (streq(line, "snake")) {
-        launch_tool(c, "-m games", "snake");
-    } else if (streq(line, "life")) {
-        launch_tool(c, "-m games", "life");
-    } else if (streq(line, "games")) {
-        launch_tool(c, "-m games", "snake");
-    } else if (streq(line, "paint")) {
-        launch_tool(c, "-m paint", "");
-    } else if (starts_with(line, "paint ")) {
-        launch_tool(c, "-m paint", line + 6);
-    } else if (streq(line, "bench")) {
-        launch_tool(c, "-m bench", "");
-    } else if (streq(line, "demos") || streq(line, "plot")) {
-        launch_tool(c, "-m demos", "");
-    } else if (starts_with(line, "plot ")) {
-        launch_tool(c, "-m demos", line + 5);
-    } else if (starts_with(line, "ls | grep ")) {
-        kernel_pipe_reset(3);
-        kernel_pipe_ls(3);
-        char arg[80];
-        int n = 0;
-        const char *pat = line + 10;
-        const char *pre = "grep ";
-        while (*pre && n < 76)
-            arg[n++] = *pre++;
-        while (*pat && n < 76)
-            arg[n++] = *pat++;
-        arg[n] = 0;
-        launch_tool(c, "-m futil", arg);
-    } else if (streq(line, "futil")) {
-        launch_tool(c, "-m futil", "");
-    } else if (starts_with(line, "futil ")) {
-        launch_tool(c, "-m futil", line + 6);
-    } else if (streq(line, "df")) {
-        launch_tool(c, "-m futil df", "");
-    } else if (starts_with(line, "cat ")) {
-        launch_tool(c, "-m futil cat", line + 4);
-    } else if (starts_with(line, "cp ")) {
-        launch_tool(c, "-m futil cp", line + 3);
-    } else if (starts_with(line, "rm ")) {
-        launch_tool(c, "-m futil rm", line + 3);
-    } else if (starts_with(line, "grep ")) {
-        launch_tool(c, "-m futil grep", line + 5);
-    } else if (starts_with(line, "touch ")) {
-        launch_tool(c, "-m futil touch", line + 6);
-    } else if (starts_with(line, "xxd ")) {
-        launch_tool(c, "-m xxd", line + 4);
-    } else if (starts_with(line, "edit ")) {
-        launch_tool(c, "-m ed", line + 5);
-    } else if (*line == '=') {
-        run_python_expr(c, line + 1);
+    } else if (streq(line, "big512")) {
+        extern int run_user_module(const char *name);
+        if (!run_user_module("BIG512.BIN"))
+            term_puts(c, "big512 failed.\n");
+    } else if (streq(line, "utest")) {
+        extern int run_user_module(const char *name);
+        run_user_module("UMTEST.BIN");
+    } else if (streq(line, "uargs")) {
+        extern int run_user_module_args(const char *name, int argc,
+                                        const char *const *argv);
+        static const char *args[2] = { "alpha", "beta" };
+        if (!run_user_module_args("BIGARG.BIN", 2, args))
+            term_puts(c, "uargs failed.\n");
+    } else if (streq(line, "serial")) {
+        extern void serial_info(void);
+        serial_info();
+        term_puts(c, "COM1 115200 8N1 ready.\n");
+    } else if (starts_with(line, "uploadb ")) {
+        extern int serial_upload_binary(const char *name, u32 expected_size);
+        const char *p = line + 8;
+        char nm[16];
+        int nn = 0;
+        u32 sz = 0;
+        while (*p == ' ') p++;
+        while (*p && *p != ' ' && nn < 15) nm[nn++] = *p++;
+        nm[nn] = 0;
+        while (*p == ' ') p++;
+        while (*p >= '0' && *p <= '9') sz = sz * 10 + (u32)(*p++ - '0');
+        if (!nn || !sz)
+            term_puts(c, "usage: uploadb NAME SIZE\n");
+        else if (!serial_upload_binary(nm, sz))
+            term_puts(c, "Binary upload failed.\n");
+    } else if (starts_with(line, "upload ")) {
+        extern int serial_upload_file(const char *name);
+        if (!serial_upload_file(line + 7))
+            term_puts(c, "Upload failed.\n");
+    } else if (starts_with(line, "download ")) {
+        extern int serial_download_file(const char *name);
+        if (!serial_download_file(line + 9))
+            term_puts(c, "Download failed.\n");
     } else if (streq(line, "pystat")) {
         py_stats(c);
     } else if (streq(line, "pyntest")) {
         extern int run_demo_n(int n);
-        int self = (int)(c - consoles);
         while (console_count < 5)
-            if (!gui_new_console())
-                break;
+            if (!gui_new_console()) break;
         c = &consoles[self];
-        term_puts(c, "Launching pyN self-test (5)...\n");
         if (console_count < 5 || !run_demo_n(5))
             term_puts(c, "pyntest failed\n");
         else
             focus_window(consoles[self].win_id);
     } else if (streq(line, "py4test")) {
         extern int run_four_demo(void);
-        term_puts(c, "Launching py4 self-test...\n");
         if (!run_four_demo())
             term_puts(c, "py4 self-test failed.\n");
-    } else if (starts_with(line, "py4 ")) {
-        extern int run_four_python(const char *, const char *, const char *, const char *);
-        char names[4][32];
-        const char *p = line + 4;
-        for (int i = 0; i < 4; i++) {
-            int n = 0;
-            while (*p == ' ') p++;
-            while (*p && *p != ' ' && n < 31) names[i][n++] = *p++;
-            names[i][n] = 0;
+    } else if (streq(line, "gctest")) {
+        extern int prepare_gc_script(void);
+        if (!prepare_gc_script()) term_puts(c, "gctest: script failed\n");
+        else kdiag_bg_py(c, self, "GCTEST.PY", "gctest");
+    } else if (streq(line, "diskread")) {
+        extern int prepare_disk_script(void);
+        extern void fdc_invalidate(void);
+        fdc_invalidate();
+        if (!prepare_disk_script() || !launch_python(c, "DISKREAD.PY"))
+            term_puts(c, "diskread: failed\n");
+    } else if (streq(line, "diskreadbg")) {
+        extern int prepare_disk_script(void);
+        extern void fdc_invalidate(void);
+        fdc_invalidate();
+        if (!prepare_disk_script()) term_puts(c, "diskreadbg: script failed\n");
+        else kdiag_bg_py(c, self, "DISKREAD.PY", "diskreadbg");
+    } else if (streq(line, "locktestbg")) {
+        extern int prepare_locktest_script(void);
+        if (!prepare_locktest_script()) term_puts(c, "locktestbg: script failed\n");
+        else kdiag_bg_py(c, self, "LOCKTEST.PY", "locktestbg");
+    } else if (streq(line, "fdctestbg")) {
+        extern int prepare_fdctest_script(void);
+        if (!prepare_fdctest_script()) term_puts(c, "fdctestbg: script failed\n");
+        else kdiag_bg_py(c, self, "FDCTEST.PY", "fdctestbg");
+    } else if (streq(line, "fdcyield")) {
+        extern u32 kernel_task0_fdc_blocks(void);
+        term_puts(c, "task0 fdc yields: "); term_u32(c, kernel_task0_fdc_blocks()); term_puts(c, "\n");
+    } else if (streq(line, "fdcfault")) {
+        extern void fdc_inject_fault(void);
+        fdc_inject_fault();
+    } else if (streq(line, "fdchold")) {
+        extern void fdc_set_hold(int);
+        fdc_set_hold(1);
+    } else if (streq(line, "fdcrelease")) {
+        extern void fdc_release_hold(void);
+        extern void kernel_fdc_wake(void);
+        fdc_release_hold();
+        kernel_fdc_wake();
+    } else if (streq(line, "proctest")) {
+        extern int prepare_proc_scripts(void);
+        if (!prepare_proc_scripts() || !launch_python(c, "PARENT.PY"))
+            term_puts(c, "proctest: failed\n");
+    } else if (streq(line, "orphantest")) {
+        extern int prepare_proc_scripts(void);
+        if (!prepare_proc_scripts() || !launch_python(c, "PARENTO.PY"))
+            term_puts(c, "orphantest: failed\n");
+    } else if (streq(line, "cputest")) {
+        extern int prepare_cpu_scripts(void);
+        if (prepare_cpu_scripts()) {
+            kdiag_bg_py(c, self, "CPUA.PY", "cputest");
+            kdiag_bg_py(&consoles[self], self, "CPUB.PY", "cputest");
         }
-        if (names[0][0] && names[1][0] && names[2][0] && names[3][0]) {
-            term_puts(c, "Launching four Python consoles...\n");
-            run_four_python(names[0], names[1], names[2], names[3]);
-        } else {
-            term_puts(c, "usage: py4 A.PY B.PY C.PY D.PY\n");
-        }
-    } else if (starts_with(line, "py3 ")) {
-        extern int run_three_python(const char *a, const char *b, const char *c);
-        char names[3][32];
-        const char *p = line + 4;
-        for (int i = 0; i < 3; i++) {
-            int n = 0;
-            while (*p == ' ') p++;
-            while (*p && *p != ' ' && n < 31) names[i][n++] = *p++;
-            names[i][n] = 0;
-        }
-        if (names[0][0] && names[1][0] && names[2][0]) {
-            term_puts(c, "Launching three Python consoles...\n");
-            run_three_python(names[0], names[1], names[2]);
-        } else {
-            term_puts(c, "usage: py3 A.PY B.PY C.PY\n");
-        }
-    } else if (starts_with(line, "py2 ")) {
-        extern int run_two_python(const char *a, const char *b);
-        char a[32], b[32];
-        const char *p = line + 4;
+    } else if (streq(line, "pipedemo")) {
+        extern int prepare_pipe_scripts(void);
+        if (!prepare_pipe_scripts() || !launch_pipe_pair(c, "PPROD.PY", "PCONS.PY"))
+            term_puts(&consoles[self], "pipedemo: failed\n");
+    } else if (streq(line, "pipefull")) {
+        extern int prepare_full_scripts(void);
+        if (!prepare_full_scripts() || !launch_pipe_pair(c, "PFULLP.PY", "PFULLC.PY"))
+            term_puts(&consoles[self], "pipefull: failed\n");
+    } else if (streq(line, "longjob")) {
+        extern int prepare_long_script(void);
+        if (!prepare_long_script()) term_puts(c, "longjob: failed\n");
+        else kdiag_bg_py(c, self, "LONG.PY", "longjob");
+    } else if (streq(line, "windows")) {
+        list_open = 1;
+        list_sel = focus_win >= 0 ? focus_win : 0;
+        menu_open = 0;
+        gui_redraw();
+    } else if (streq(line, "close")) {
+        hide_window(c->win_id);
+    } else if (starts_with(line, "console ")) {
         int n = 0;
-        while (*p == ' ') p++;
-        while (*p && *p != ' ' && n < 31) a[n++] = *p++;
-        a[n] = 0;
-        while (*p == ' ') p++;
-        n = 0;
-        while (*p && *p != ' ' && n < 31) b[n++] = *p++;
-        b[n] = 0;
-        if (a[0] && b[0]) {
-            term_puts(c, "Launching two Python consoles...\n");
-            run_two_python(a, b);
-        } else {
-            term_puts(c, "usage: py2 A.PY B.PY\n");
+        for (const char *p = line + 8; *p >= '0' && *p <= '9'; p++)
+            n = n * 10 + (*p - '0');
+        if (n >= 1 && n <= console_count)
+            focus_window(consoles[n - 1].win_id);
+    } else if (streq(line, "sysinfo tasks")) {
+        sys_tab = 1;
+        focus_window(WIN_SYS);
+    } else if (streq(line, "theme classic")) {
+        gui_desktop_theme(0); term_puts(c, "Theme: Classic Teal\n");
+    } else if (streq(line, "theme midnight")) {
+        gui_theme(1); gui_desktop_theme(1); term_puts(c, "Theme: Midnight Dark\n");
+    } else if (streq(line, "theme amber")) {
+        gui_theme(0); gui_desktop_theme(2); term_puts(c, "Theme: Warm Amber\n");
+    } else if (streq(line, "theme light")) {
+        gui_theme(0); term_puts(c, "Theme: light\n");
+    } else if (streq(line, "theme dark")) {
+        gui_theme(1); term_puts(c, "Theme: dark\n");
+    } else if (starts_with(line, "fg ")) {
+        extern int kernel_task_snapshot(int, u32 *, int *, u32 *, u32 *, char *);
+        extern int task_bg_pid(u32 pid);
+        u32 want = 0, pid, state, pages;
+        int con;
+        char name[16];
+        for (const char *p = line + 3; *p >= '0' && *p <= '9'; p++)
+            want = want * 10 + (u32)(*p - '0');
+        for (int i = 0; want && kernel_task_snapshot(i, &pid, &con, &state, &pages, name); i++) {
+            int cc = con - 1;
+            if (pid == want && cc >= 0 && cc < console_count) {
+                task_bg_pid(pid);
+                focus_window(consoles[cc].win_id);
+                return 0;
+            }
         }
-    } else if (streq(line, "py") || streq(line, "python")) {
-        launch_python(c, "");
-    } else if (starts_with(line, "py ")) {
-        launch_python(c, line + 3);
-    } else if (starts_with(line, "python ")) {
-        launch_python(c, line + 7);
-    } else if (streq(line, "utest")) {
-        extern int run_user_module(const char *name);
-        term_puts(c, "Loading large Ring3 module from MiniFS...\n");
-        gui_redraw();
-        run_user_module("UMTEST.BIN");
-    } else if (streq(line, "ls")) {
-        extern void list_disk_files(void);
-        extern void list_ram_files(void);
-        list_disk_files();
-        list_ram_files();
-    } else if (streq(line, "cc") || starts_with(line, "cc ")) {
-        term_puts(c, "Launching MiniCC...\n");
-        gui_redraw();
-        launch_user_module_cmd(c, "CC.BIN", "cc", line + 2);
-    } else if (starts_with(line, "exec ")) {
-        extern int exec_file_args(const char *name, int argc,
-                                  const char *const *argv);
-        char namebuf[32];
-        char argbuf[512];
-        const char *argv[32];
-        int argc = 0;
-        int n = 0;
-        const char *p = line + 5;
-
-        while (*p == ' ')
-            p++;
-        while (*p && *p != ' ' && n < 31)
-            namebuf[n++] = *p++;
-        namebuf[n] = 0;
-        if (n == 0) {
-            term_puts(c, "usage: exec NAME [args...]\n");
-        } else {
-            argv[argc++] = namebuf;
-            argc = tokenize_args(p, argbuf, (int)sizeof(argbuf), argv, argc, 32);
-            term_puts(c, "Reading RAMFS/MiniFS...\n");
-            gui_redraw();
-            if (!exec_file_args(namebuf, argc, argv))
-                term_puts(c, "Exec failed.\n");
-        }
-    } else if (starts_with(line, "run ")) {
-        extern int run_pack_program(const char *name);
-        term_puts(c, "Loading from program pack...\n");
-        gui_redraw();
-        if (!run_pack_program(line + 4))
-            term_puts(c, "Run failed.\n");
-    } else if (streq(line, "reboot")) {
-        term_puts(c, "Rebooting...\n");
-        machine_reboot();
-    } else if (streq(line, "halt")) {
-        term_puts(c, "CPU halted.\n");
-        machine_halt();
+        term_puts(c, "fg: pid not found\n");
     } else {
-        term_puts(c, "\x1b[31mBad command or file name\x1b[0m\n");
+        return -1;
     }
-}
-
-static void term_key(struct console *c, char ch) {
-    u8 key = (u8)ch;
-    if (c->scroll)
-        mark_console_rect(c);
-    c->scroll = 0;
-    if (key == '\n') {
-        c->cmd_buf[c->cmd_len] = 0;
-        hist_add(c);
-        char command[128];
-        int i = 0;
-        while (i < 127 && c->cmd_buf[i]) {
-            command[i] = c->cmd_buf[i];
-            i++;
-        }
-        command[i] = 0;
-        c->cur = c->cmd_start + (5 + c->cmd_len) / c->cols;
-        c->col = (5 + c->cmd_len) % c->cols;
-        sys_output = c;
-        term_newline(c);
-        int cid = (int)(c - consoles);
-        run_command(c, command);
-        if (cid >= 0 && cid < console_count)
-            c = &consoles[cid];
-        extern int kernel_console_has_live(int cid);
-        if (cid >= 0 && cid < console_count && kernel_console_has_live(cid))
-            c->pending_prompt = 1;
-        else
-            term_prompt(c);
-        return;
-    }
-    if (key == 0x15) { /* Ctrl-U */
-        c->cmd_len = 0;
-        c->cmd_pos = 0;
-        c->cmd_buf[0] = 0;
-        c->hist_pos = -1;
-        cmd_render(c);
-        return;
-    }
-    if (key == 0x0C) { /* Ctrl-L */
-        char save[128];
-        int slen = c->cmd_len, spos = c->cmd_pos;
-        for (int i = 0; i <= slen; i++)
-            save[i] = c->cmd_buf[i];
-        term_clear(c);
-        term_prompt(c);
-        for (int i = 0; i <= slen; i++)
-            c->cmd_buf[i] = save[i];
-        c->cmd_len = slen;
-        c->cmd_pos = spos;
-        cmd_render(c);
-        return;
-    }
-    if (key == GUI_KEY_UP) {
-        int p = c->hist_pos < 0 ? 0 : c->hist_pos + 1;
-        if (p < c->hist_n)
-            hist_load(c, p);
-        return;
-    }
-    if (key == GUI_KEY_DOWN) {
-        int p = c->hist_pos - 1;
-        if (c->hist_pos < 0)
-            return;
-        hist_load(c, p);
-        return;
-    }
-    if (key == '\b') {
-        if (c->cmd_pos > 0) {
-            for (int i = c->cmd_pos - 1; i < c->cmd_len - 1; i++)
-                c->cmd_buf[i] = c->cmd_buf[i + 1];
-            c->cmd_len--;
-            c->cmd_pos--;
-            c->cmd_buf[c->cmd_len] = 0;
-            cmd_render(c);
-        }
-        return;
-    }
-    if (key == GUI_KEY_LEFT) {
-        if (c->cmd_pos > 0) {
-            c->cmd_pos--;
-            cmd_render(c);
-        }
-        return;
-    }
-    if (key == GUI_KEY_RIGHT) {
-        if (c->cmd_pos < c->cmd_len) {
-            c->cmd_pos++;
-            cmd_render(c);
-        }
-        return;
-    }
-    if (key == GUI_KEY_HOME) {
-        c->cmd_pos = 0;
-        cmd_render(c);
-        return;
-    }
-    if (key == GUI_KEY_END) {
-        c->cmd_pos = c->cmd_len;
-        cmd_render(c);
-        return;
-    }
-    if (key == GUI_KEY_DEL) {
-        if (c->cmd_pos < c->cmd_len) {
-            for (int i = c->cmd_pos; i < c->cmd_len - 1; i++)
-                c->cmd_buf[i] = c->cmd_buf[i + 1];
-            c->cmd_len--;
-            c->cmd_buf[c->cmd_len] = 0;
-            cmd_render(c);
-        }
-        return;
-    }
-    if (ch >= 32 && ch < 127 && c->cmd_len < 127) {
-        for (int i = c->cmd_len; i > c->cmd_pos; i--)
-            c->cmd_buf[i] = c->cmd_buf[i - 1];
-        c->cmd_buf[c->cmd_pos] = ch;
-        c->cmd_len++;
-        c->cmd_pos++;
-        c->cmd_buf[c->cmd_len] = 0;
-        cmd_render(c);
-    }
+    return 0;
 }
 
 static struct console *active_console(void) {
@@ -3152,22 +2325,55 @@ static void num_text(int x, int y, u32 v, u8 col) {
         draw_char(x + k * 8, y, b[n - 1 - k], col, 1);
 }
 
+static int name_ext_is(const char *name, const char *ext) {
+    int n = 0, e = 0;
+    while (name[n]) n++;
+    while (ext[e]) e++;
+    if (n < e)
+        return 0;
+    for (int i = 0; i < e; i++) {
+        char a = name[n - e + i];
+        char b = ext[i];
+        if (a >= 'a' && a <= 'z') a = (char)(a - 'a' + 'A');
+        if (b >= 'a' && b <= 'z') b = (char)(b - 'a' + 'A');
+        if (a != b)
+            return 0;
+    }
+    return 1;
+}
+
+/* Phase 2A/3B: first-class Files-window open behaviour via SHELL.MEX. */
+static void open_file_entry(const char *name) {
+    char cmd[64];
+    const char *pre = "";
+    if (name_ext_is(name, ".PY"))
+        pre = "py ";
+    else if (name_ext_is(name, ".SH"))
+        pre = "sh ";
+    else if (name_ext_is(name, ".C") || name_ext_is(name, ".H") ||
+             name_ext_is(name, ".TXT") || name_ext_is(name, ".MD") ||
+             name_ext_is(name, ".LOG"))
+        pre = "edit ";
+    else if (!name_ext_is(name, ".MEX"))
+        pre = "exec ";
+    int n = 0;
+    while (pre[n] && n < 16) {
+        cmd[n] = pre[n];
+        n++;
+    }
+    for (int i = 0; name[i] && n < 62; i++)
+        cmd[n++] = name[i];
+    cmd[n] = 0;
+    gui_shell_exec(cmd);
+}
+
 static void files_open_selected(void) {
     extern int kernel_readdir_gui(u32 index, char *name, u32 *size, u32 *kind);
-    extern int run_user_module(const char *name);
     char name[17];
     u32 size = 0, kind = 0;
     if (!kernel_readdir_gui((u32)(files_scroll + files_sel), name, &size, &kind))
         return;
-    int py = 0;
-    for (int i = 0; name[i]; i++)
-        if (name[i] == '.' && (name[i + 1] == 'P' || name[i + 1] == 'p'))
-            py = 1;
-    focus_window(WIN_C0);
-    if (py)
-        launch_python(&consoles[WIN_C0], name);
-    else
-        run_user_module(name);
+    open_file_entry(name);
 }
 
 static void draw_system(void) {
@@ -3459,26 +2665,32 @@ static void activate_context(int idx) {
         int win_id = c->win_id;
         if (idx == 0) term_scroll_by(c, TERM_ROWS);
         else if (idx == 1) term_scroll_by(c, -TERM_ROWS);
-        else if (idx == 2) { term_clear(c); term_prompt(c); }
-        else if (idx == 3) minimize_window(win_id);
+        else if (idx == 2) {
+            extern void kernel_kbd_inject(int cid, const char *s);
+            extern int kernel_console_has_shell(int cid);
+            if (kernel_console_has_shell(target))
+                kernel_kbd_inject(target, "\x0c");
+            else
+                term_clear(c);
+        } else if (idx == 3) minimize_window(win_id);
         else if (idx == 4) hide_window(win_id);
         else if (idx == 5) {
-            clipboard_len = c->cmd_len;
-            if (clipboard_len > 255) clipboard_len = 255;
-            for (int i = 0; i < clipboard_len; i++)
-                clipboard[i] = c->cmd_buf[i];
-        } else if (idx == 6) {
-            int n = c->cmd_len;
-            for (int i = 0; i < clipboard_len && n < 127; i++) {
-                for (int j = n; j > c->cmd_pos; j--)
-                    c->cmd_buf[j] = c->cmd_buf[j - 1];
-                c->cmd_buf[c->cmd_pos] = clipboard[i];
-                c->cmd_len++;
-                c->cmd_pos++;
-                n++;
+            const char *row = c->term[c->cur];
+            if (row[0] == 'C' && row[1] == ':' && row[2] == '\\' &&
+                row[3] == '>' && row[4] == ' ')
+                row += 5;
+            clipboard_len = 0;
+            while (row[clipboard_len] && clipboard_len < 255) {
+                clipboard[clipboard_len] = row[clipboard_len];
+                clipboard_len++;
             }
-            c->cmd_buf[c->cmd_len] = 0;
-            cmd_render(c);
+            clipboard[clipboard_len] = 0;
+        } else if (idx == 6) {
+            extern void kernel_kbd_inject(int cid, const char *s);
+            if (clipboard_len > 0) {
+                clipboard[clipboard_len] = 0;
+                kernel_kbd_inject(target, clipboard);
+            }
         }
         return;
     }
@@ -4941,18 +4153,15 @@ static void activate_hit(int hit) {
             return;
         int b = hit - HIT_FILES_BTN_BASE;
         if (b == 0) {
-            int py = 0;
-            for (int i = 0; name[i]; i++)
-                if (name[i] == '.' && (name[i + 1] == 'P' || name[i + 1] == 'p'))
-                    py = 1;
-            focus_window(WIN_C0);
-            if (py)
-                launch_python(&consoles[WIN_C0], name);
-            else
-                run_user_module(name);
+            open_file_entry(name);
         } else if (b == 1) {
-            focus_window(WIN_C0);
-            launch_tool(&consoles[WIN_C0], "-m xxd", name);
+            char cmd[32];
+            cmd[0] = 'x'; cmd[1] = 'x'; cmd[2] = 'd'; cmd[3] = ' ';
+            int cn = 4;
+            for (int i = 0; name[i] && cn < 30; i++)
+                cmd[cn++] = name[i];
+            cmd[cn] = 0;
+            gui_shell_exec(cmd);
         } else if (b == 2) {
             kernel_unlink_gui(name);
             mark_window(WIN_FILES);
@@ -5018,18 +4227,16 @@ static void activate_hit(int hit) {
         icon_sel = icon;
         if (last_icon == icon && (u32)(ticks - last_icon_tick) < 40) {
             last_icon = -1;
-            if (icon == 0 || icon == 1) {
+            if (icon == 0) {
                 focus_window(WIN_C0);
-                if (icon == 1)
-                    launch_python(&consoles[WIN_C0], "");
+            } else if (icon == 1) {
+                gui_shell_exec("py");
             } else if (icon == 2) {
                 focus_window(WIN_FILES);
             } else if (icon == 3) {
-                focus_window(WIN_C0);
-                launch_tool(&consoles[WIN_C0], "-m ed", "NOTES.TXT");
+                gui_shell_exec("edit NOTES.TXT");
             } else if (icon == 4) {
-                focus_window(WIN_C0);
-                launch_tool(&consoles[WIN_C0], "-m paint", "");
+                gui_shell_exec("paint");
             } else {
                 focus_window(WIN_SYS);
             }
@@ -5055,14 +4262,11 @@ static void activate_hit(int hit) {
             extern void machine_reboot(void);
             machine_reboot();
         } else if (idx == 7) {
-            focus_window(WIN_C0);
-            launch_tool(&consoles[WIN_C0], "-m paint", "");
+            gui_shell_exec("paint");
         } else if (idx == 8) {
-            focus_window(WIN_C0);
-            launch_tool(&consoles[WIN_C0], "-m demos", "");
+            gui_shell_exec("demos");
         } else {
-            focus_window(WIN_C0);
-            launch_tool(&consoles[WIN_C0], "-m games", "snake");
+            gui_shell_exec("snake");
         }
     }
 }
@@ -5372,8 +4576,13 @@ void gui_key(char ch) {
         } else if (ch == 'x' || ch == 'X') {
             char n[17]; u32 s, k;
             if (kernel_readdir_gui((u32)(files_scroll + files_sel), n, &s, &k)) {
-                focus_window(WIN_C0);
-                launch_tool(&consoles[WIN_C0], "-m xxd", n);
+                char cmd[32];
+                cmd[0] = 'x'; cmd[1] = 'x'; cmd[2] = 'd'; cmd[3] = ' ';
+                int cn = 4;
+                for (int i = 0; n[i] && cn < 30; i++)
+                    cmd[cn++] = n[i];
+                cmd[cn] = 0;
+                gui_shell_exec(cmd);
             }
         } else if (ch == 'd' || ch == 'D') {
             char n[17]; u32 s, k;
@@ -5388,11 +4597,6 @@ void gui_key(char ch) {
     }
     struct console *fck = console_for_window(focus_win);
     if (fck) {
-        if (ch == '\t') {
-            list_open = 1;
-            list_sel = focus_win;
-            return;
-        }
         if (key == GUI_KEY_PGUP) {
             term_scroll_by(fck, fck->rows - 1);
             return;
@@ -5401,7 +4605,6 @@ void gui_key(char ch) {
             term_scroll_by(fck, -(fck->rows - 1));
             return;
         }
-        term_key(fck, ch);
     }
 }
 
@@ -5466,11 +4669,9 @@ void gui_sys_write(const char *s, u32 len) {
 }
 
 void gui_prompt_console(int cid) {
-    if (cid < 0 || cid >= console_count)
-        return;
-    consoles[cid].pending_prompt = 0;
-    term_prompt(&consoles[cid]);
-    mark_console_rect(&consoles[cid]);
+    /* Ring-3 SHELL.MEX owns its own prompt; keep symbol for kernel callers. */
+    if (cid >= 0 && cid < console_count)
+        mark_console_rect(&consoles[cid]);
 }
 
 void gui_sys_print(const char *s) {

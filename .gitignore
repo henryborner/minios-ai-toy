@@ -2,6 +2,8 @@
 /build/
 /c/build/
 /c/mpy_port/build/
+/c/minicc/build/
+/c/minicc/gen/
 __pycache__/
 /kernel
 *.lst
@@ -9,10 +11,13 @@ __pycache__/
 
 # Local toolchain (NASM) and dev helpers
 /tools/*
-!/tools/push.py`r`n!/tools/smoke_test.py
+!/tools/push.py
+!/tools/smoke_test.py
 
 # Scratch files
 /screenshots/*.bin
+/MiniOS-C-paintc.img
+/platform.info
 *.log
 
 

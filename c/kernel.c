@@ -13,6 +13,7 @@
 #define SYS_ARG3(f) (((u32 *)(f))[5]) /* EDX */
 #define SYS_RET(f)  (((u32 *)(f))[7]) /* EAX */
 #include "fdc.h"
+#include "umpz.h"
 
 typedef unsigned char  u8;
 typedef unsigned short u16;
@@ -45,6 +46,9 @@ int task_stop_pid(u32 pid);
 int task_bg_pid(u32 pid);
 int task_kill_pid(u32 pid);
 static void task_signal_console(int cid, u8 sig);
+static int console_kill_fg_child(int cid);
+static int pipe_block_op(int id, int write, u8 *buf, u32 len);
+static int pipe_read(int id, u8 *buf, u32 max);
 static void wake_fdc_tasks(void);
 static void sched_yield(void);
 static int sched_block_current(void);
@@ -55,16 +59,18 @@ static u8 heap[64 * 1024];
 
 void *kernel_alloc_pages_zero(u32 pages);
 void kernel_free_pages_ptr(void *p, u32 pages);
-static volatile u8 (*kbd_buf)[64];
+#define KBD_BUF_SIZE 128u
+#define KBD_BUF_MASK 127u
+static volatile u8 (*kbd_buf)[KBD_BUF_SIZE];
 static volatile u8 *kbd_head, *kbd_tail;
 static int kbd_console_count;
 
 int kernel_kbd_resize(int n) {
     if (n <= kbd_console_count)
         return 1;
-    u32 buf_pages = ((u32)n * 64u + 4095u) / 4096u;
+    u32 buf_pages = ((u32)n * KBD_BUF_SIZE + 4095u) / 4096u;
     u32 vec_pages = ((u32)n + 4095u) / 4096u;
-    volatile u8 (*nb)[64] = (volatile u8 (*)[64])kernel_alloc_pages_zero(buf_pages);
+    volatile u8 (*nb)[KBD_BUF_SIZE] = (volatile u8 (*)[KBD_BUF_SIZE])kernel_alloc_pages_zero(buf_pages);
     volatile u8 *nh = (volatile u8 *)kernel_alloc_pages_zero(vec_pages);
     volatile u8 *nt = (volatile u8 *)kernel_alloc_pages_zero(vec_pages);
     if (!nb || !nh || !nt) {
@@ -76,19 +82,19 @@ int kernel_kbd_resize(int n) {
     u32 flags;
     __asm__ __volatile__("pushf; pop %0; cli" : "=r"(flags));
     int old = kbd_console_count;
-    volatile u8 (*ob)[64] = kbd_buf;
+    volatile u8 (*ob)[KBD_BUF_SIZE] = kbd_buf;
     volatile u8 *oh = kbd_head;
     volatile u8 *ot = kbd_tail;
     for (int i = 0; i < n; i++) {
         nh[i] = nt[i] = 0;
-        for (int j = 0; j < 64; j++)
+        for (u32 j = 0; j < KBD_BUF_SIZE; j++)
             nb[i][j] = 0;
     }
     if (ob) {
         for (int i = 0; i < old; i++) {
             nh[i] = oh[i];
             nt[i] = ot[i];
-            for (int j = 0; j < 64; j++)
+            for (u32 j = 0; j < KBD_BUF_SIZE; j++)
                 nb[i][j] = ob[i][j];
         }
     }
@@ -97,7 +103,7 @@ int kernel_kbd_resize(int n) {
     kbd_tail = nt;
     kbd_console_count = n;
     if (ob) {
-        kernel_free_pages_ptr((void *)ob, ((u32)old * 64u + 4095u) / 4096u);
+        kernel_free_pages_ptr((void *)ob, ((u32)old * KBD_BUF_SIZE + 4095u) / 4096u);
         kernel_free_pages_ptr((void *)oh, ((u32)old + 4095u) / 4096u);
         kernel_free_pages_ptr((void *)ot, ((u32)old + 4095u) / 4096u);
     }
@@ -494,15 +500,32 @@ void kernel_keyboard_led_poll(void) {
     __asm__ __volatile__("pushl %0; popfl" : : "r"(flags) : "memory", "cc");
 }
 
+void kernel_kbd_inject(int cid, const char *s) {
+    if (!s || cid < 0 || cid >= kbd_console_count)
+        return;
+    u32 flags = irq_save_flags();
+    while (*s) {
+        u8 next = (u8)((kbd_head[cid] + 1u) & KBD_BUF_MASK);
+        if (next == kbd_tail[cid])
+            break;
+        kbd_buf[cid][kbd_head[cid]] = (u8)*s++;
+        kbd_head[cid] = next;
+    }
+    wake_kbd_tasks(cid);
+    irq_restore_flags(flags);
+}
+
 static void kbd_push(u8 ch) {
     if (key_debug)
         key_debug_byte("KBD CH=", ch);
     int c = gui_focused_console();
-    if (ch == 3)
-        task_signal_console(c, SIGINT);
     if (c < 0 || c >= kbd_console_count)
         c = 0;
-    u8 next = (u8)((kbd_head[c] + 1) & 63);
+    if (ch == 28 && console_kill_fg_child(c))
+        return;
+    if (ch == 3)
+        task_signal_console(c, SIGINT);
+    u8 next = (u8)((kbd_head[c] + 1u) & KBD_BUF_MASK);
     if (next != kbd_tail[c]) {
         kbd_buf[c][kbd_head[c]] = ch;
         kbd_head[c] = next;
@@ -905,7 +928,7 @@ static void gui_poll_runtime(void) {
         (gui_runtime_keyboard_wanted() || !console_has_live_task(cid))) {
         while (kbd_tail[cid] != kbd_head[cid]) {
             u8 ch = kbd_buf[cid][kbd_tail[cid]];
-            kbd_tail[cid] = (u8)((kbd_tail[cid] + 1) & 63);
+            kbd_tail[cid] = (u8)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
             gui_key((char)ch);
             changed = 1;
         }
@@ -1345,6 +1368,10 @@ void list_disk_files(void) {
 #define MODULE_MAX  0x00100000u
 #define MODULE_HEAP 0x00200000u
 #define MODULE_HEAP_SIZE 0x00100000u
+/* M15: the 944 KiB staging window is BIG_CODE_PHYS (0x100000), declared with
+ * the task layout below.  Mirror the address here so the load helpers above
+ * that point can spot big-code loads and inflate out of place. */
+#define UMPZ_STAGE_PHYS 0x00100000u
 
 struct module_header {
     u8 magic[4];
@@ -1354,6 +1381,45 @@ struct module_header {
     u32 heap_size;
     u32 ro_size;
 } __attribute__((packed));
+
+/* Phase 2A: MiniOS executable format `MEX1`.  A 64-byte header is followed by
+ * the loadable payload, which loads at BIG_USER_CODE (0x00400000).  The payload
+ * is byte-compatible with a UMP1 image (including its 24-byte header), so the
+ * MiniCC runtime blobs need no relinking.  MEX1 files may additionally be
+ * wrapped in UMPZ; the normal VFS load path inflates them first. */
+#define MINIOS_ABI_VERSION 1u
+#define MEX_FLAG_CLI   0x00000001u
+#define MEX_FLAG_GUI   0x00000002u
+#define MEX_FLAG_SLIM  0x00000004u
+
+struct mex1_header {
+    u8  magic[4];          /* 0x00: "MEX1" */
+    u16 abi_ver;           /* 0x04: minimum required MiniOS ABI */
+    u16 header_size;       /* 0x06: 64 */
+    u32 flags;             /* 0x08: MEX_FLAG_* */
+    u32 entry_offset;      /* 0x0C: entry offset from 0x00400000 */
+    u32 image_size;        /* 0x10: loadable payload bytes after header */
+    u32 bss_size;          /* 0x14: zero-filled bytes after image */
+    u32 heap_size;         /* 0x18: initial heap hint */
+    u32 ro_size;           /* 0x1C: shared read-only prefix (0 = private) */
+    char app_name[16];     /* 0x20: NUL-terminated task/app name */
+    u32 payload_crc32;     /* 0x30: optional Adler-32/CRC32 (0 = unchecked) */
+    u32 reserved[3];       /* 0x34..0x3F: zero */
+} __attribute__((packed));
+
+_Static_assert(sizeof(struct mex1_header) == 64,
+               "MEX1 header must stay exactly 64 bytes");
+
+/* SYS_SPAWN_EX (39) request, mirrored by <minios.h>. */
+struct minios_spawn_req {
+    const char *name;
+    const char **argv;
+    u32 argc;
+    int console_id;        /* -1 = inherit caller's console */
+    int pipe_in;           /* -1 = none, 0..3 = pipe id */
+    int pipe_out;          /* -1 = none, 0..3 = pipe id */
+    u32 flags;             /* reserved, 0 */
+};
 
 struct minios_api {
     u32 version;
@@ -1395,12 +1461,25 @@ static int fs_load_file_to_locked(const char *name, u8 *dst, u32 max, u32 *out_s
     return 0;
 }
 
-static int fs_load_file_to(const char *name, u8 *dst, u32 max, u32 *out_size) {
+static int fs_load_file_to_raw(const char *name, u8 *dst, u32 max, u32 *out_size) {
     if (!kernel_fdc_lock())
         return 0;
     int r = fs_load_file_to_locked(name, dst, max, out_size);
     kernel_fdc_unlock();
     return r;
+}
+
+/* M12a: transparently expand UMPZ images on the module load path.  Plain
+ * files pass through umpz_maybe_inflate() untouched.  M15: big-code loads
+ * (the 944 KiB staging window) may not have room for orig+comp in place, so
+ * they stage the compressed payload in MODULE_HEAP instead. */
+static int fs_load_file_to(const char *name, u8 *dst, u32 max, u32 *out_size) {
+    if (!fs_load_file_to_raw(name, dst, max, out_size))
+        return 0;
+    if (dst == (u8 *)UMPZ_STAGE_PHYS)
+        return umpz_maybe_inflate_scratch(dst, max, (u8 *)MODULE_HEAP,
+                                          MODULE_HEAP_SIZE, out_size);
+    return umpz_maybe_inflate(dst, max, out_size);
 }
 
 static void module_puts(const char *s) {
@@ -1422,54 +1501,7 @@ static u32 module_ticks_ms(void) {
     return ticks * 10;
 }
 
-static int module_getchar(void) {
-    static u8 seq[4];
-    static u8 seq_pos, seq_len;
-    for (;;) {
-        if (seq_pos < seq_len)
-            return (int)seq[seq_pos++];
-        if (gui_canvas_keyboard()) {
-            sched_yield();
-            continue;
-        }
-        int cid = current_console_id();
-        if (cid < 0 || cid >= kbd_console_count)
-            cid = 0;
-        while (kbd_tail[cid] != kbd_head[cid]) {
-            u8 ch = kbd_buf[cid][kbd_tail[cid]];
-            kbd_tail[cid] = (u8)((kbd_tail[cid] + 1) & 63);
-            if (ch >= 0xF1 && ch <= 0xF6)
-                continue;
-            if (ch == KEY_PGUP || ch == KEY_PGDN)
-                continue;
-
-            seq_len = 0;
-            seq_pos = 0;
-            seq[0] = 27;
-            seq[1] = '[';
-            if (ch == KEY_UP) {
-                seq[2] = 'A'; seq_len = 3;
-            } else if (ch == KEY_DOWN) {
-                seq[2] = 'B'; seq_len = 3;
-            } else if (ch == KEY_RIGHT) {
-                seq[2] = 'C'; seq_len = 3;
-            } else if (ch == KEY_LEFT) {
-                seq[2] = 'D'; seq_len = 3;
-            } else if (ch == KEY_HOME) {
-                seq[2] = 'H'; seq_len = 3;
-            } else if (ch == KEY_END) {
-                seq[2] = 'F'; seq_len = 3;
-            } else if (ch == KEY_DEL) {
-                seq[2] = '3'; seq[3] = '~'; seq_len = 4;
-            } else {
-                return (int)ch;
-            }
-            seq_pos = 1;
-            return (int)seq[0];
-        }
-        module_wait_key(cid);
-    }
-}
+static int module_getchar(void);
 
 int run_module(const char *name) {
     u32 size = 0;
@@ -1532,9 +1564,17 @@ int run_module(const char *name) {
 
 /* One large Ring 3 task for the MicroPython-class layout. */
 #define BIG_CODE_PHYS    0x00100000u
-#define BIG_CODE_MAX     0x00080000u
+/* M13b: widen the UMP1 code window to 944 KiB (0x400000..0x4EC000).  The
+ * staging zone above stays the existing 1 MiB BIG_CODE_PHYS window, so the
+ * extra 432 KiB of user code needs zero additional physical memory.  The
+ * 64 KiB user stack moves up to 0x4F0000..0x500000, leaving a 16 KiB
+ * unmapped guard page range at 0x4EC000..0x4F0000 and ending exactly at
+ * HEAP_VIRT_BASE. */
+#define BIG_CODE_MAX     0x000EC000u
+_Static_assert(UMPZ_STAGE_PHYS == BIG_CODE_PHYS,
+               "UMPZ staging window drifted away from BIG_CODE_PHYS");
 #define BIG_USER_CODE    0x00400000u
-#define BIG_USER_STACK   0x00480000u
+#define BIG_USER_STACK   0x004F0000u
 #define BIG_USER_HEAP    0x00500000u
 #define HEAP_VIRT_BASE   0x00500000u
 #define USER_PT_COUNT    20
@@ -1590,6 +1630,13 @@ struct task {
     u8 wait_pipe_write;
     u8 pipe_w_id;
     u8 pipe_r_id;
+    u8 stdio_in_pipe;
+    u8 stdio_out_pipe;
+    u8 bg;
+    u8 is_shell;
+    u8 esc_seq[4];
+    u8 esc_pos;
+    u8 esc_len;
     u8 fpu[108];
 };
 
@@ -1599,7 +1646,86 @@ static int task_cap;
 static int current_task;
 static u32 quantum_ticks;
 static u8 task0_kstack[8192] __attribute__((aligned(16)));
-static u32 shared_ro_phys, shared_ro_pages, shared_ro_image, shared_ro_refs;
+
+static int module_getchar(void) {
+    static u8 fallback_seq[4];
+    static u8 fallback_pos, fallback_len;
+    u8 *seq = fallback_seq;
+    u8 *seq_pos = &fallback_pos;
+    u8 *seq_len = &fallback_len;
+    int has_task = scheduler_active && current_task > 0 && current_task < task_cap;
+    if (has_task) {
+        if (tasks[current_task].stdio_in_pipe != 0) {
+            u8 b = 0;
+            int r = pipe_block_op((int)tasks[current_task].stdio_in_pipe - 1, 0, &b, 1);
+            return (r == 1) ? (int)b : -1;
+        }
+        if (tasks[current_task].bg)
+            return -1;
+        seq = tasks[current_task].esc_seq;
+        seq_pos = &tasks[current_task].esc_pos;
+        seq_len = &tasks[current_task].esc_len;
+    }
+    for (;;) {
+        if (*seq_pos < *seq_len)
+            return (int)seq[(*seq_pos)++];
+        if (gui_canvas_keyboard()) {
+            sched_yield();
+            continue;
+        }
+        int cid = current_console_id();
+        if (cid < 0 || cid >= kbd_console_count)
+            cid = 0;
+        while (kbd_tail[cid] != kbd_head[cid]) {
+            u8 ch = kbd_buf[cid][kbd_tail[cid]];
+            kbd_tail[cid] = (u8)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
+            if (ch >= 0xF1 && ch <= 0xF6)
+                continue;
+            if (ch == KEY_PGUP || ch == KEY_PGDN)
+                continue;
+
+            *seq_len = 0;
+            *seq_pos = 0;
+            seq[0] = 27;
+            seq[1] = '[';
+            if (ch == KEY_UP) {
+                seq[2] = 'A'; *seq_len = 3;
+            } else if (ch == KEY_DOWN) {
+                seq[2] = 'B'; *seq_len = 3;
+            } else if (ch == KEY_RIGHT) {
+                seq[2] = 'C'; *seq_len = 3;
+            } else if (ch == KEY_LEFT) {
+                seq[2] = 'D'; *seq_len = 3;
+            } else if (ch == KEY_HOME) {
+                seq[2] = 'H'; *seq_len = 3;
+            } else if (ch == KEY_END) {
+                seq[2] = 'F'; *seq_len = 3;
+            } else if (ch == KEY_DEL) {
+                seq[2] = '3'; seq[3] = '~'; *seq_len = 4;
+            } else {
+                return (int)ch;
+            }
+            *seq_pos = 1;
+            return (int)seq[0];
+        }
+        module_wait_key(cid);
+    }
+}
+
+/* M20: up to four independent shared read-only module images.  A slot is in
+ * use while phys != 0; tasks[].shared_ro stores the 1-based slot index so a
+ * zero-initialised task naturally means "no shared mapping".  refs counts
+ * live tasks; a slot with refs == 0 may be reused for another module. */
+#define SHARED_RO_SLOTS 4
+struct shared_ro_slot {
+    char name[16];
+    u32 phys;
+    u32 pages;
+    u32 image;
+    u32 refs;
+};
+static struct shared_ro_slot shared_ro_slots[SHARED_RO_SLOTS];
+static int name16_eq(const char *a, const char *b);
 
 static void wake_fdc_tasks(void) {
     for (int t = 0; t < task_cap; t++) {
@@ -1825,7 +1951,9 @@ struct kpipe {
     u8 used;
 };
 static struct kpipe pipes[NPIPES];
-#define RAMFILE_MAX_PAGES 64
+/* M13b: 236 pages = 944 KiB, matching the widened UMP1 code window so a
+ * later stage can write a full stage-3 compiler image straight into RAMFS. */
+#define RAMFILE_MAX_PAGES 236
 struct ramfile {
     u8 used;
     char name[16];
@@ -2539,6 +2667,12 @@ static int task_create(const char *name, const u8 *src, const u8 *end) {
     tasks[slot].wait_pipe_write = 0;
     tasks[slot].pipe_w_id = 0;
     tasks[slot].pipe_r_id = 0;
+    tasks[slot].stdio_in_pipe = 0;
+    tasks[slot].stdio_out_pipe = 0;
+    tasks[slot].bg = 0;
+    tasks[slot].is_shell = 0;
+    tasks[slot].esc_pos = 0;
+    tasks[slot].esc_len = 0;
     tasks[slot].console_id = (u8)gui_focused_console();
     tasks[slot].kill_pending = 0;
     tasks[slot].sig_pending = 0;
@@ -2548,47 +2682,74 @@ static int task_create(const char *name, const u8 *src, const u8 *end) {
     tasks[slot].wait_fdc_lock = 0;
     fpu_task_default(tasks[slot].fpu);
     task_set_name(slot, name);
+    last_created_slot = slot;
     return slot;
 }
 
-static int task_create_big(const char *name, u32 image, u32 bss, u32 entry) {
+/* Phase 2A: create a large Ring-3 task from an explicit image pointer.  `src`
+ * points at the first loadable byte (the UMP1 image or the MEX1 payload), so
+ * MEX1 can share the exact UMP1 mapping/sharing machinery. */
+static int task_create_big_ex(const char *name, const u8 *src, u32 image,
+                              u32 bss, u32 entry, u32 ro_size) {
     int slot = task_alloc_slot();
     if (slot < 0)
         return -1;
-    if (image > BIG_CODE_MAX || bss > BIG_CODE_MAX - image)
+    if (image > BIG_CODE_MAX || bss > BIG_CODE_MAX - image || !src)
         return -1;
 
     u32 code_pages = (image + bss + 4095) / 4096;
     if (code_pages == 0 || code_pages > BIG_CODE_MAX / 4096)
         return -1;
-    struct module_header *mh = (struct module_header *)BIG_CODE_PHYS;
     u32 ro_pages = 0;
-    if (mh->magic[0] == 'U' && mh->magic[1] == 'M' &&
-        mh->magic[2] == 'P' && mh->magic[3] == '1' &&
-        mh->ro_size > 0 && mh->ro_size <= image)
-        ro_pages = (mh->ro_size + 4095) / 4096;
+    if (ro_size > 0 && ro_size <= image)
+        ro_pages = (ro_size + 4095) / 4096;
     if (ro_pages > code_pages)
         return -1;
     u32 data_pages = code_pages - ro_pages;
     int use_shared = ro_pages > 0;
-    if (use_shared && shared_ro_phys &&
-        (shared_ro_pages != ro_pages || shared_ro_image != image)) {
-        if (shared_ro_refs == 0) {
-            frame_free_pages(shared_ro_phys, shared_ro_pages);
-            shared_ro_phys = 0;
-            shared_ro_pages = 0;
-            shared_ro_image = 0;
-        } else {
-            /* Another MPY image is live: fall back to a private full copy. */
+    int sro = -1;
+    if (use_shared) {
+        /* 1. Reuse an identical live slot (same module name + layout). */
+        for (int s = 0; s < SHARED_RO_SLOTS; s++) {
+            if (shared_ro_slots[s].phys &&
+                shared_ro_slots[s].pages == ro_pages &&
+                shared_ro_slots[s].image == image &&
+                name16_eq(shared_ro_slots[s].name, name)) {
+                sro = s;
+                break;
+            }
+        }
+        /* 2. Otherwise take a free slot. */
+        if (sro < 0) {
+            for (int s = 0; s < SHARED_RO_SLOTS; s++) {
+                if (shared_ro_slots[s].phys == 0) {
+                    sro = s;
+                    break;
+                }
+            }
+        }
+        /* 3. Or evict an unreferenced slot, freeing its frames first. */
+        if (sro < 0) {
+            for (int s = 0; s < SHARED_RO_SLOTS; s++) {
+                if (shared_ro_slots[s].refs == 0) {
+                    if (shared_ro_slots[s].phys)
+                        frame_free_pages(shared_ro_slots[s].phys,
+                                         shared_ro_slots[s].pages);
+                    shared_ro_slots[s].phys = 0;
+                    shared_ro_slots[s].pages = 0;
+                    shared_ro_slots[s].image = 0;
+                    shared_ro_slots[s].name[0] = 0;
+                    sro = s;
+                    break;
+                }
+            }
+        }
+        /* 4. All four slots are live for other modules: private copy. */
+        if (sro < 0) {
             use_shared = 0;
             ro_pages = 0;
             data_pages = code_pages;
         }
-    }
-    if (use_shared && !shared_ro_phys && shared_ro_refs) {
-        use_shared = 0;
-        ro_pages = 0;
-        data_pages = code_pages;
     }
 
     u32 code = data_pages ? frame_alloc_pages(data_pages) : 0;
@@ -2603,22 +2764,24 @@ static int task_create_big(const char *name, u32 image, u32 bss, u32 entry) {
     tasks[slot].stack_pages = 0;
     tasks[slot].stack_phys = 0;
 
-    u8 *src = (u8 *)BIG_CODE_PHYS;
-    if (use_shared) {
-        if (!shared_ro_phys) {
-            shared_ro_phys = frame_alloc_pages(ro_pages);
-            if (!shared_ro_phys) {
-                if (code) frame_free_pages(code, data_pages);
-                task_free_frames(slot);
-                tasks[slot].state = TASK_FREE;
-                return -1;
-            }
-            for (u32 i = 0; i < ro_pages * 0x1000u; i++)
-                ((u8 *)direct_ptr(shared_ro_phys))[i] = src[i];
-            shared_ro_pages = ro_pages;
-            shared_ro_image = image;
-            shared_ro_refs = 0;
+    if (use_shared && shared_ro_slots[sro].phys == 0) {        shared_ro_slots[sro].phys = frame_alloc_pages(ro_pages);
+        if (!shared_ro_slots[sro].phys) {
+            if (code) frame_free_pages(code, data_pages);
+            task_free_frames(slot);
+            tasks[slot].state = TASK_FREE;
+            return -1;
         }
+        for (u32 i = 0; i < ro_pages * 0x1000u; i++)
+            ((u8 *)direct_ptr(shared_ro_slots[sro].phys))[i] = src[i];
+        int ni = 0;
+        while (ni < 15 && name[ni]) {
+            shared_ro_slots[sro].name[ni] = name[ni];
+            ni++;
+        }
+        shared_ro_slots[sro].name[ni] = 0;
+        shared_ro_slots[sro].pages = ro_pages;
+        shared_ro_slots[sro].image = image;
+        shared_ro_slots[sro].refs = 0;
     }
     if (data_pages) {
         u8 *codev = (u8 *)direct_ptr(code);
@@ -2631,8 +2794,9 @@ static int task_create_big(const char *name, u32 image, u32 bss, u32 entry) {
         }
     }
     for (u32 i = 0; i < ro_pages; i++) {
-        if (!user_map_page(slot, BIG_USER_CODE + i * 0x1000u,
-                           shared_ro_phys + i * 0x1000u, 0x005))
+        if (sro < 0 ||
+            !user_map_page(slot, BIG_USER_CODE + i * 0x1000u,
+                           shared_ro_slots[sro].phys + i * 0x1000u, 0x005))
             goto map_fail;
     }
     for (u32 i = 0; i < data_pages; i++) {
@@ -2684,9 +2848,11 @@ static int task_create_big(const char *name, u32 image, u32 bss, u32 entry) {
     tasks[slot].code_pages = (u16)data_pages;
     tasks[slot].stack_pages = BIG_STACK_PAGES;
     tasks[slot].heap_pages = BIG_HEAP_PAGES;
-    tasks[slot].shared_ro = ro_pages ? 1 : 0;
-    if (ro_pages)
-        shared_ro_refs++;
+    tasks[slot].shared_ro = (use_shared && ro_pages > 0 && sro >= 0)
+                                ? (u8)(sro + 1)
+                                : 0;
+    if (tasks[slot].shared_ro)
+        shared_ro_slots[sro].refs++;
     tasks[slot].state = TASK_READY;
     tasks[slot].reap_pending = 0;
     tasks[slot].frames_freed = 0;
@@ -2702,6 +2868,12 @@ static int task_create_big(const char *name, u32 image, u32 bss, u32 entry) {
     tasks[slot].wait_pipe_write = 0;
     tasks[slot].pipe_w_id = 0;
     tasks[slot].pipe_r_id = 0;
+    tasks[slot].stdio_in_pipe = 0;
+    tasks[slot].stdio_out_pipe = 0;
+    tasks[slot].bg = 0;
+    tasks[slot].is_shell = 0;
+    tasks[slot].esc_pos = 0;
+    tasks[slot].esc_len = 0;
     tasks[slot].console_id = (u8)gui_focused_console();
     tasks[slot].kill_pending = 0;
     tasks[slot].sig_pending = 0;
@@ -2719,8 +2891,35 @@ static int task_create_big(const char *name, u32 image, u32 bss, u32 entry) {
 map_fail:
     if (code) frame_free_pages(code, data_pages);
     task_free_frames(slot);
+    if (use_shared && sro >= 0 && shared_ro_slots[sro].phys &&
+        shared_ro_slots[sro].refs == 0) {
+        frame_free_pages(shared_ro_slots[sro].phys,
+                         shared_ro_slots[sro].pages);
+        shared_ro_slots[sro].phys = 0;
+        shared_ro_slots[sro].pages = 0;
+        shared_ro_slots[sro].image = 0;
+        shared_ro_slots[sro].name[0] = 0;
+    }
     tasks[slot].state = TASK_FREE;
     return -1;
+}
+
+/* Compatibility wrapper for UMP1 images staged at BIG_CODE_PHYS.  Only the
+ * 24-byte UMP1 header carries ro_size at offset 20.  Legacy 20-byte assembly
+ * modules (utest/big512/bigarg) point entry_offset at 20, so their first
+ * instruction would otherwise be misread as ro_size and a read-only alias
+ * would break their writable data. */
+static int task_create_big(const char *name, u32 image, u32 bss, u32 entry) {
+    const struct module_header *mh =
+        (const struct module_header *)BIG_CODE_PHYS;
+    u32 ro = 0;
+    if (mh->magic[0] == 'U' && mh->magic[1] == 'M' &&
+        mh->magic[2] == 'P' && mh->magic[3] == '1' &&
+        mh->entry_offset >= 24 &&
+        mh->ro_size > 0 && mh->ro_size <= image)
+        ro = mh->ro_size;
+    return task_create_big_ex(name, (const u8 *)BIG_CODE_PHYS, image, bss,
+                              entry, ro);
 }
 
 static void start_tasks(int first) {
@@ -2861,14 +3060,17 @@ static void task_free_frames(int slot) {
     }
     kernel_fdc_release_owner(slot);
     pipe_release_task(slot);
-    if (tasks[slot].shared_ro) {
-        if (shared_ro_refs)
-            shared_ro_refs--;
-        if (!shared_ro_refs && shared_ro_phys) {
-            frame_free_pages(shared_ro_phys, shared_ro_pages);
-            shared_ro_phys = 0;
-            shared_ro_pages = 0;
-            shared_ro_image = 0;
+    if (tasks[slot].shared_ro >= 1 &&
+        tasks[slot].shared_ro <= SHARED_RO_SLOTS) {
+        struct shared_ro_slot *sh = &shared_ro_slots[tasks[slot].shared_ro - 1];
+        if (sh->refs)
+            sh->refs--;
+        if (!sh->refs && sh->phys) {
+            frame_free_pages(sh->phys, sh->pages);
+            sh->phys = 0;
+            sh->pages = 0;
+            sh->image = 0;
+            sh->name[0] = 0;
         }
         tasks[slot].shared_ro = 0;
     }
@@ -3359,14 +3561,76 @@ int task_signal_pid(u32 pid, u8 sig) {
     return 1;
 }
 
-void task_signal_console(int cid, u8 sig) {
+static int console_fg_slot(int cid) {
+    int best_active = -1;
+    u32 best_active_pid = 0;
+    int best_any = -1;
+    u32 best_any_pid = 0;
     for (int t = 1; t < task_cap; t++) {
         if (tasks[t].state == TASK_FREE || tasks[t].state == TASK_DONE)
             continue;
-        if ((int)tasks[t].console_id == cid) {
-            task_signal_pid(tasks[t].pid, sig);
-            return;
+        if (tasks[t].bg || (int)tasks[t].console_id != cid)
+            continue;
+        if (tasks[t].pid >= best_any_pid) {
+            best_any = t;
+            best_any_pid = tasks[t].pid;
         }
+        if (tasks[t].waiting_pid == WAIT_NONE && tasks[t].pid >= best_active_pid) {
+            best_active = t;
+            best_active_pid = tasks[t].pid;
+        }
+    }
+    return best_active >= 0 ? best_active : best_any;
+}
+
+int kernel_console_has_fg_child(int cid) {
+    for (int t = 1; t < task_cap; t++) {
+        if (tasks[t].state == TASK_FREE || tasks[t].state == TASK_DONE)
+            continue;
+        if (!tasks[t].bg && !tasks[t].is_shell && (int)tasks[t].console_id == cid)
+            return 1;
+    }
+    return 0;
+}
+
+int kernel_console_has_shell(int cid) {
+    for (int t = 1; t < task_cap; t++) {
+        if (tasks[t].state == TASK_FREE || tasks[t].state == TASK_DONE)
+            continue;
+        if (tasks[t].is_shell && (int)tasks[t].console_id == cid)
+            return 1;
+    }
+    return 0;
+}
+
+static int console_kill_fg_child(int cid) {
+    int fg = console_fg_slot(cid);
+    if (fg <= 0 || tasks[fg].is_shell || tasks[fg].waiting_pid != WAIT_NONE)
+        return 0;
+    u32 pid = tasks[fg].pid;
+    if (task_kill_pid(pid)) {
+        gui_sys_print_console(cid, "^\\[killed]\n");
+        return 1;
+    }
+    return 0;
+}
+
+static void task_signal_console(int cid, u8 sig) {
+    int signaled = 0;
+    for (int t = 1; t < task_cap; t++) {
+        if (tasks[t].state == TASK_FREE || tasks[t].state == TASK_DONE)
+            continue;
+        if (tasks[t].bg || (int)tasks[t].console_id != cid)
+            continue;
+        if (tasks[t].waiting_pid == WAIT_NONE) {
+            task_signal_pid(tasks[t].pid, sig);
+            signaled = 1;
+        }
+    }
+    if (!signaled) {
+        int fg = console_fg_slot(cid);
+        if (fg > 0)
+            task_signal_pid(tasks[fg].pid, sig);
     }
 }
 
@@ -3409,12 +3673,9 @@ int task_kill_pid(u32 pid) {
 }
 
 int kernel_kill_console_task(int console) {
-    for (int t = 1; t < task_cap; t++) {
-        if (tasks[t].state == TASK_FREE || tasks[t].state == TASK_DONE)
-            continue;
-        if ((int)tasks[t].console_id == console)
-            return task_kill_pid(tasks[t].pid);
-    }
+    int fg = console_fg_slot(console);
+    if (fg > 0)
+        return task_kill_pid(tasks[fg].pid);
     return 0;
 }
 
@@ -3557,6 +3818,98 @@ static int ump1_header_ok(const struct module_header *h, u32 size) {
            h->bss_size <= BIG_CODE_MAX - h->image_size;
 }
 
+static int image_is_mex1(const u8 *p, u32 size) {
+    return size >= 64 && p[0] == 'M' && p[1] == 'E' &&
+           p[2] == 'X' && p[3] == '1';
+}
+
+static int mex1_header_ok(const struct mex1_header *h, u32 size) {
+    if (size < 64)
+        return 0;
+    if (h->magic[0] != 'M' || h->magic[1] != 'E' ||
+        h->magic[2] != 'X' || h->magic[3] != '1')
+        return 0;
+    if (h->abi_ver < 1 || h->abi_ver > MINIOS_ABI_VERSION)
+        return 0;
+    if (h->header_size < 64 || h->header_size > size)
+        return 0;
+    if (h->image_size == 0 || h->image_size > size - h->header_size)
+        return 0;
+    if (h->entry_offset >= h->image_size)
+        return 0;
+    if (h->image_size > BIG_CODE_MAX)
+        return 0;
+    if (h->bss_size > BIG_CODE_MAX - h->image_size)
+        return 0;
+    if (h->ro_size > h->image_size)
+        return 0;
+    return 1;
+}
+
+/* Shared loader for the four execution paths: the image is already staged at
+ * BIG_CODE_PHYS.  Recognises MEX1, UMP1 and legacy raw binaries (<= 4096 B). */
+static const char *staged_task_name(const struct mex1_header *mx,
+                                    const char *fallback) {
+    static char name[16];
+    if (!mx->app_name[0])
+        return fallback;
+    int i = 0;
+    while (i < 15 && mx->app_name[i]) {
+        name[i] = mx->app_name[i];
+        i++;
+    }
+    name[i] = 0;
+    return name;
+}
+
+static int task_create_staged(const char *name, u32 size, int *out_big,
+                              u32 *out_sb, u32 *out_st) {
+    u8 *base = (u8 *)BIG_CODE_PHYS;
+    int big = 1;
+    u32 sb = BIG_USER_STACK;
+    u32 st = BIG_USER_STACK + BIG_STACK_SIZE;
+    int slot = -1;
+
+    if (image_is_mex1(base, size)) {
+        struct mex1_header *mx = (struct mex1_header *)base;
+        if (!mex1_header_ok(mx, size)) {
+            if (mx->abi_ver > MINIOS_ABI_VERSION)
+                gui_sys_print("[mex] unsupported ABI version.\n");
+            else
+                gui_sys_print("[mex] bad header.\n");
+        } else {
+            slot = task_create_big_ex(staged_task_name(mx, name),
+                                      base + mx->header_size,
+                                      mx->image_size, mx->bss_size,
+                                      mx->entry_offset, mx->ro_size);
+        }
+    } else if (image_is_ump1(base, size)) {
+        struct module_header *h = (struct module_header *)base;
+        if (!ump1_header_ok(h, size)) {
+            gui_sys_print("[user-mod] bad UMP1 header.\n");
+        } else {
+            slot = task_create_big(name, h->image_size, h->bss_size,
+                                   h->entry_offset);
+        }
+    } else if (size <= FS_MAX_FILE) {
+        big = 0;
+        slot = task_create(name, base, base + size);
+        if (slot >= 0) {
+            sb = tasks[slot].stack_va;
+            st = tasks[slot].stack_va + tasks[slot].stack_pages * 0x1000u;
+        }
+    } else {
+        gui_sys_print("[disk] binary too large (need UMP1/MEX1).\n");
+    }
+    if (out_big)
+        *out_big = big;
+    if (out_sb)
+        *out_sb = sb;
+    if (out_st)
+        *out_st = st;
+    return slot;
+}
+
 static int name_is_py(const char *name) {
     int n = 0;
     while (name[n]) n++;
@@ -3589,15 +3942,9 @@ static int task_spawn_user(const char *name) {
     __asm__ __volatile__("cli");
     if (!ok || size == 0)
         return 0;
-    if (image_is_ump1(base, size)) {
-        struct module_header *h = (struct module_header *)base;
-        if (!ump1_header_ok(h, size))
-            return 0;
-        child = task_create_big(name, h->image_size, h->bss_size,
-                                h->entry_offset);
-    } else if (size <= FS_MAX_FILE) {
-        child = task_create(name, base, base + size);
-    }
+    int big;
+    u32 sb, st;
+    child = task_create_staged(name, size, &big, &sb, &st);
     if (child < 0)
         return 0;
     tasks[child].parent_pid = tasks[current_task].pid;
@@ -3617,12 +3964,12 @@ static int build_user_args_on_stack(int slot, u32 argc, u32 uargv,
 
     for (u32 i = 0; i < argc; i++) {
         u32 up = ((const u32 *)uargv)[i];
-        if (!user_str_ok(up, 64))
+        if (!user_str_ok(up, 256))
             return 0;
         int len = 0;
-        while (len < 64 && *(volatile u8 *)(up + (u32)len) != 0)
+        while (len < 256 && *(volatile u8 *)(up + (u32)len) != 0)
             len++;
-        if (len == 64)
+        if (len == 256)
             return 0;
         sp -= (u32)len + 1;
         if (sp < stack_base + 64)
@@ -3659,33 +4006,22 @@ static int build_user_args_on_stack(int slot, u32 argc, u32 uargv,
     return 1;
 }
 
+static int stage_module_for_spawn(const char *name, u32 *out_size);
+
 static int task_spawn_args(const char *name, u32 argv, u32 argc) {
     if (!scheduler_active || current_task < 0 || current_task >= task_cap)
         return 0;
-    if (argc > 32 || argv < 0x400000 || argv >= 0x800000)
+    if (argc > 32 || (argc > 0 && (argv < 0x400000 || argv >= USER_END)))
         return 0;
     u32 size = 0;
-    u8 *base = (u8 *)BIG_CODE_PHYS;
-    __asm__ __volatile__("sti");
-    int ok = vfs_load_file_to(name, base, BIG_CODE_MAX, &size, 0);
-    __asm__ __volatile__("cli");
-    if (!ok || size == 0)
+    if (!stage_module_for_spawn(name, &size) || size == 0)
         return 0;
 
     int child = -1;
-    u32 stack_base = 0x00401000u;
-    u32 stack_top = 0x00402000u;
-    if (image_is_ump1(base, size)) {
-        struct module_header *h = (struct module_header *)base;
-        if (!ump1_header_ok(h, size))
-            return 0;
-        child = task_create_big(name, h->image_size, h->bss_size,
-                                h->entry_offset);
-        stack_base = BIG_USER_STACK;
-        stack_top = BIG_USER_STACK + BIG_STACK_SIZE;
-    } else if (size <= FS_MAX_FILE) {
-        child = task_create(name, base, base + size);
-    }
+    u32 stack_base = BIG_USER_STACK;
+    u32 stack_top = BIG_USER_STACK + BIG_STACK_SIZE;
+    int big;
+    child = task_create_staged(name, size, &big, &stack_base, &stack_top);
     if (child < 0)
         return 0;
     tasks[child].parent_pid = tasks[current_task].pid;
@@ -3826,9 +4162,9 @@ static int build_args_on_stack(int slot, u32 argc, const char *const *argv,
         if (!s)
             return 0;
         int len = 0;
-        while (len < 128 && s[len])
+        while (len < 256 && s[len])
             len++;
-        if (len == 128)
+        if (len == 256)
             return 0;
         sp -= (u32)len + 1;
         if (sp < stack_base + 64)
@@ -3865,7 +4201,7 @@ static int build_args_on_stack(int slot, u32 argc, const char *const *argv,
     return 1;
 }
 
-#define WARM_CACHE_SLOTS 2
+#define WARM_CACHE_SLOTS 4
 struct warm_module {
     u8 used;
     char name[16];
@@ -3935,6 +4271,80 @@ static void warm_copy(int slot, u32 size) {
         dst[i] = src[i];
 }
 
+static int warm_cache_eligible(const char *name) {
+    return warm_name_eq(name, "MPY.BIN") ||
+           warm_name_eq(name, "CC.BIN") ||
+           warm_name_eq(name, "SHELL.MEX");
+}
+
+/* Stage a module into BIG_CODE_PHYS under cli, using warm_modules for the
+ * core system binaries while always giving RAMFS priority. */
+static int stage_module_for_spawn(const char *name, u32 *out_size) {
+    u32 size = 0;
+    int from_ramfs = 0;
+    if (ramfile_find(name) >= 0) {
+        __asm__ __volatile__("sti");
+        int ok = ramfs_load_file_to(name, (u8 *)BIG_CODE_PHYS, BIG_CODE_MAX, &size);
+        __asm__ __volatile__("cli");
+        if (!ok || size == 0)
+            return 0;
+        from_ramfs = 1;
+    } else {
+        int cache = warm_find(name);
+        if (cache >= 0) {
+            size = warm_modules[cache].size;
+            warm_copy(cache, size);
+        } else {
+            __asm__ __volatile__("sti");
+            int ok = fs_load_file_to(name, (u8 *)BIG_CODE_PHYS, BIG_CODE_MAX, &size);
+            __asm__ __volatile__("cli");
+            if (!ok || size == 0)
+                return 0;
+            if (!from_ramfs && warm_cache_eligible(name))
+                warm_store(name, size);
+        }
+    }
+    *out_size = size;
+    return 1;
+}
+
+int kernel_spawn_shell(int cid, int is_login) {
+    if (!scheduler_active || cid < 0 || cid >= kbd_console_count)
+        return 0;
+    u32 flags = irq_save_flags();
+    __asm__ __volatile__("cli");
+    u32 size = 0;
+    if (!stage_module_for_spawn("SHELL.MEX", &size) || size == 0) {
+        irq_restore_flags(flags);
+        return 0;
+    }
+    int big;
+    u32 sb, st;
+    int slot = task_create_staged("SHELL.MEX", size, &big, &sb, &st);
+    if (slot < 0) {
+        irq_restore_flags(flags);
+        return 0;
+    }
+    tasks[slot].parent_pid = 0;
+    tasks[slot].console_id = (u8)cid;
+    tasks[slot].is_shell = 1;
+    tasks[slot].bg = 0;
+    const char *argv[2];
+    argv[0] = "shell";
+    int argc = 1;
+    if (is_login)
+        argv[argc++] = "--login";
+    if (!build_args_on_stack(slot, (u32)argc, argv, sb, st)) {
+        tasks[slot].state = TASK_FREE;
+        task_free_frames(slot);
+        irq_restore_flags(flags);
+        return 0;
+    }
+    int pid = (int)tasks[slot].pid;
+    irq_restore_flags(flags);
+    return pid;
+}
+
 static int run_user_module_ex(const char *name, int argc,
                               const char *const *argv) {
     u32 start_ticks = ticks;
@@ -3969,16 +4379,10 @@ static int run_user_module_ex(const char *name, int argc,
         cache_hit = 1;
     }
 
-    struct module_header *h = (struct module_header *)BIG_CODE_PHYS;
-    if (h->magic[0] != 'U' || h->magic[1] != 'M' ||
-        h->magic[2] != 'P' || h->magic[3] != '1') {
-        gui_sys_print("[user-mod] bad UMP1 header.\n");
-        __asm__ __volatile__("sti");
-        return 0;
-    }
-    if (h->image_size > size || h->entry_offset >= h->image_size ||
-        h->image_size > BIG_CODE_MAX || h->bss_size > BIG_CODE_MAX - h->image_size) {
-        gui_sys_print("[user-mod] bad sizes.\n");
+    u8 *base = (u8 *)BIG_CODE_PHYS;
+    if (!image_is_mex1(base, size) && !image_is_ump1(base, size) &&
+        size > FS_MAX_FILE) {
+        gui_sys_print("[user-mod] bad header.\n");
         __asm__ __volatile__("sti");
         return 0;
     }
@@ -3986,15 +4390,16 @@ static int run_user_module_ex(const char *name, int argc,
     if (!cache_hit && !from_ramfs)
         warm_store(name, size);
 
-    int slot = task_create_big(name, h->image_size, h->bss_size, h->entry_offset);
+    int big;
+    u32 sb, st;
+    int slot = task_create_staged(name, size, &big, &sb, &st);
     if (slot < 0) {
-        gui_sys_print("[user-mod] cannot create big task.\n");
+        gui_sys_print("[user-mod] cannot create task.\n");
         __asm__ __volatile__("sti");
         return 0;
     }
     if (argc > 0 &&
-        !build_args_on_stack(slot, (u32)argc, argv, BIG_USER_STACK,
-                             BIG_USER_STACK + BIG_STACK_SIZE)) {
+        !build_args_on_stack(slot, (u32)argc, argv, sb, st)) {
         tasks[slot].state = TASK_FREE;
         task_free_frames(slot);
         gui_sys_print("[user-mod] argv does not fit.\n");
@@ -4218,33 +4623,19 @@ int exec_file_args(const char *name, int argc, const char *const *argv) {
     /* Task 0 already owns scheduler state; do not clear peers. */
 
     int slot = -1;
-    if (image_is_ump1(base, size)) {
-        struct module_header *h = (struct module_header *)base;
-        if (!ump1_header_ok(h, size)) {
-            gui_sys_print("[disk] bad UMP1 header.\n");
-            __asm__ __volatile__("sti");
-            return 0;
-        }
-        slot = task_create_big(name, h->image_size, h->bss_size,
-                               h->entry_offset);
-        if (slot >= 0 && argc > 0 &&
-            !build_args_on_stack(slot, (u32)argc, argv, BIG_USER_STACK,
-                                 BIG_USER_STACK + BIG_STACK_SIZE)) {
-            tasks[slot].state = TASK_FREE;
-            task_free_frames(slot);
-            gui_sys_print("[disk] argv does not fit.\n");
-            __asm__ __volatile__("sti");
-            return 0;
-        }
-    } else if (size <= FS_MAX_FILE) {
-        slot = task_create(name, base, base + size);
-    } else {
-        gui_sys_print("[disk] binary too large (need UMP1).\n");
+    int big;
+    u32 sb, st;
+    slot = task_create_staged(name, size, &big, &sb, &st);
+    if (slot >= 0 && argc > 0 &&
+        !build_args_on_stack(slot, (u32)argc, argv, sb, st)) {
+        tasks[slot].state = TASK_FREE;
+        task_free_frames(slot);
+        gui_sys_print("[disk] argv does not fit.\n");
         __asm__ __volatile__("sti");
         return 0;
     }
     if (slot < 0) {
-        gui_sys_print("[task] no free task slot.\n");
+        gui_sys_print("[task] no free task slot or bad image.\n");
         __asm__ __volatile__("sti");
         return 0;
     }
@@ -4395,6 +4786,8 @@ static void pipe_release_task(int slot) {
         pipe_close_read((int)r - 1);
     tasks[slot].pipe_w_id = 0;
     tasks[slot].pipe_r_id = 0;
+    tasks[slot].stdio_in_pipe = 0;
+    tasks[slot].stdio_out_pipe = 0;
 }
 
 static int pipe_block_op(int id, int write, u8 *buf, u32 len) {
@@ -4522,7 +4915,11 @@ static int ramfs_load_file_to(const char *name, u8 *dst, u32 max,
     if (n && ramfile_rw(r, 0, dst, n, 0) != (int)n)
         return 0;
     *out_size = n;
-    return 1;
+    /* M15: same out-of-place UMPZ path as fs_load_file_to(). */
+    if (dst == (u8 *)UMPZ_STAGE_PHYS)
+        return umpz_maybe_inflate_scratch(dst, max, (u8 *)MODULE_HEAP,
+                                          MODULE_HEAP_SIZE, out_size);
+    return umpz_maybe_inflate(dst, max, out_size);
 }
 
 static int vfs_load_file_to(const char *name, u8 *dst, u32 max, u32 *out_size,
@@ -4537,6 +4934,29 @@ static int vfs_load_file_to(const char *name, u8 *dst, u32 max, u32 *out_size,
         return 1;
     }
     return fs_load_file_to(name, dst, max, out_size);
+}
+
+/* Phase 2A: RAMFS-first existence probe that never loads file bytes. */
+int vfs_file_exists(const char *name) {
+    if (!name || !name[0])
+        return 0;
+    if (ramfile_find(name) >= 0)
+        return 1;
+    if (!kernel_fdc_lock())
+        return 0;
+    int found = 0;
+    if (fs_load_dir()) {
+        struct fs_header *h = (struct fs_header *)fs_dir;
+        struct fs_entry *entries = (struct fs_entry *)(fs_dir + sizeof(*h));
+        for (int i = 0; i < h->count; i++) {
+            if (fs_name_eq(&entries[i], name)) {
+                found = 1;
+                break;
+            }
+        }
+    }
+    kernel_fdc_unlock();
+    return found;
 }
 
 static int ramfile_create(const char *name) {
@@ -4906,8 +5326,97 @@ int serial_upload_file(const char *name) {
     return 1;
 }
 
-int serial_download_file(const char *name) {
+static int serial_u32_buf(char *b, int i, u32 v) {
+    char t[12];
+    int n = 0;
+    do {
+        t[n++] = (char)('0' + v % 10);
+        v /= 10;
+    } while (v);
+    while (n)
+        b[i++] = t[--n];
+    return i;
+}
+
+static int serial_hex_buf(char *b, int i, u32 v) {
+    static const char hx[] = "0123456789abcdef";
+    for (int s = 28; s >= 0; s -= 4)
+        b[i++] = hx[(v >> s) & 0xFu];
+    return i;
+}
+
+/* Phase 2A: binary-safe serial upload.  Reads exactly `expected_size` raw
+ * bytes from COM1 (0x1A is just data) and stores them in RAMFS while computing
+ * the Adler-32 checksum.  The host `minios-sdk.py push` waits for READY. */
+int serial_upload_binary(const char *name, u32 expected_size) {
+    if (!name || !name[0] || expected_size == 0 ||
+        expected_size > RAMFILE_MAX_PAGES * 0x1000u)
+        return 0;
     int idx = ramfile_find(name);
+    if (idx < 0)
+        idx = ramfile_create(name);
+    if (idx < 0)
+        return 0;
+    struct ramfile *r = &ramfiles[idx];
+    ramfile_free_from(r, 0);
+    r->size = 0;
+
+    char msg[80];
+    int mi = 0;
+    const char *p = "[serial] ready binary ";
+    while (*p)
+        msg[mi++] = *p++;
+    mi = serial_u32_buf(msg, mi, expected_size);
+    msg[mi++] = '\n';
+    msg[mi] = 0;
+    gui_sys_print(msg);
+    serial_puts("[serial] READY\n");
+
+    u8 tmp[256];
+    u32 n = 0, tn = 0;
+    u32 s1 = 1, s2 = 0;
+    u8 old_busy = runtime_busy;
+    runtime_busy = 1;
+    while (n + tn < expected_size) {
+        int ch = serial_getc();
+        if (ch < 0)
+            break;
+        u8 byte = (u8)ch;
+        s1 = (s1 + byte) % 65521u;
+        s2 = (s2 + s1) % 65521u;
+        tmp[tn++] = byte;
+        if (tn == sizeof(tmp)) {
+            if (ramfile_rw(r, n, tmp, tn, 1) != (int)tn)
+                break;
+            n += tn;
+            tn = 0;
+        }
+    }
+    if (tn && ramfile_rw(r, n, tmp, tn, 1) == (int)tn)
+        n += tn;
+    runtime_busy = old_busy;
+    r->size = n;
+
+    u32 adler = (s2 << 16) | s1;
+    int ok = (n == expected_size);
+    mi = 0;
+    p = ok ? "[serial] uploadb OK " : "[serial] uploadb FAIL ";
+    while (*p)
+        msg[mi++] = *p++;
+    for (int j = 0; j < 15 && name[j]; j++)
+        msg[mi++] = name[j];
+    msg[mi++] = ' ';
+    mi = serial_u32_buf(msg, mi, n);
+    msg[mi++] = ' ';
+    mi = serial_hex_buf(msg, mi, adler);
+    msg[mi++] = '\n';
+    msg[mi] = 0;
+    gui_sys_print(msg);
+    serial_puts(msg);
+    return ok;
+}
+
+int serial_download_file(const char *name) {    int idx = ramfile_find(name);
     if (idx < 0)
         return 0;
     struct ramfile *r = &ramfiles[idx];
@@ -5902,8 +6411,25 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
 
     if (number == 1) {
         int cid = current_console_id();
-        if (user_str_ok(arg, 4096))
-            gui_sys_print_console(cid, (const char *)arg);
+        if (user_str_ok(arg, 4096)) {
+            if (scheduler_active && current_task > 0 && current_task < task_cap &&
+                tasks[current_task].stdio_out_pipe != 0) {
+                const char *s = (const char *)arg;
+                u32 len = 0;
+                while (len < 4096 && s[len])
+                    len++;
+                int pid_ = (int)tasks[current_task].stdio_out_pipe - 1;
+                u32 sent = 0;
+                while (sent < len) {
+                    int w = pipe_block_op(pid_, 1, (u8 *)s + sent, len - sent);
+                    if (w <= 0)
+                        break;
+                    sent += (u32)w;
+                }
+            } else {
+                gui_sys_print_console(cid, (const char *)arg);
+            }
+        }
     } else if (number == 2) {
         if (scheduler_active) {
             gui_sys_print("[task] exit; scheduler.\n");
@@ -5920,8 +6446,23 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
         u32 ptr = SYS_ARG1(frame);
         u32 len = SYS_ARG2(frame);
         int ok = user_ptr_ok(ptr, len) && len <= BIG_HEAP_SIZE;
-        if (ok)
-            gui_sys_write_console(current_console_id(), (const char *)ptr, len);
+        if (ok) {
+            if (scheduler_active && current_task > 0 && current_task < task_cap &&
+                tasks[current_task].stdio_out_pipe != 0) {
+                int pid_ = (int)tasks[current_task].stdio_out_pipe - 1;
+                u32 sent = 0;
+                while (sent < len) {
+                    int w = pipe_block_op(pid_, 1, (u8 *)ptr + sent, len - sent);
+                    if (w <= 0) {
+                        ok = 0;
+                        break;
+                    }
+                    sent += (u32)w;
+                }
+            } else {
+                gui_sys_write_console(current_console_id(), (const char *)ptr, len);
+            }
+        }
         SYS_RET(frame) = ok ? len : 0xFFFFFFFFu;
     } else if (number == 5) {
         SYS_RET(frame) = (u32)module_getchar();
@@ -5935,7 +6476,7 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
         if (user_str_ok(name, 256) && max <= BIG_HEAP_SIZE &&
             user_ptr_writable(dst, max)) {
             __asm__ __volatile__("sti");
-            int ok = fs_load_file_to((const char *)name, (u8 *)dst, max, &size);
+            int ok = fs_load_file_to_raw((const char *)name, (u8 *)dst, max, &size);
             __asm__ __volatile__("cli");
             SYS_RET(frame) = ok ? size : 0;
         } else {
@@ -6160,11 +6701,11 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
         u8 t = kbd_tail[cid];
         while (t != kbd_head[cid]) {
             if (kbd_buf[cid][t] == 3) {
-                kbd_tail[cid] = (u8)((t + 1) & 63);
+                kbd_tail[cid] = (u8)((t + 1u) & KBD_BUF_MASK);
                 found = 1;
                 break;
             }
-            t = (u8)((t + 1) & 63);
+            t = (u8)((t + 1u) & KBD_BUF_MASK);
         }
         SYS_RET(frame) = (u32)found;
     } else if (number == 30) {
@@ -6176,15 +6717,25 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
             SYS_RET(frame) = 0xFFFFFFFFu;
         }
     } else if (number == 31) {
-        int cid = current_console_id();
-        if (cid < 0 || cid >= kbd_console_count)
-            cid = 0;
-        if (kbd_tail[cid] == kbd_head[cid]) {
+        if (scheduler_active && current_task > 0 && current_task < task_cap &&
+            tasks[current_task].stdio_in_pipe != 0) {
+            u8 b = 0;
+            int r = pipe_read((int)tasks[current_task].stdio_in_pipe - 1, &b, 1);
+            SYS_RET(frame) = (r == 1) ? (u32)b : 0xFFFFFFFFu;
+        } else if (scheduler_active && current_task > 0 && current_task < task_cap &&
+                   tasks[current_task].bg) {
             SYS_RET(frame) = 0xFFFFFFFFu;
         } else {
-            u8 ch = kbd_buf[cid][kbd_tail[cid]];
-            kbd_tail[cid] = (u8)((kbd_tail[cid] + 1) & 63);
-            SYS_RET(frame) = ch;
+            int cid = current_console_id();
+            if (cid < 0 || cid >= kbd_console_count)
+                cid = 0;
+            if (kbd_tail[cid] == kbd_head[cid]) {
+                SYS_RET(frame) = 0xFFFFFFFFu;
+            } else {
+                u8 ch = kbd_buf[cid][kbd_tail[cid]];
+                kbd_tail[cid] = (u8)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
+                SYS_RET(frame) = ch;
+            }
         }
     } else if (number == 32) {
         u32 out = SYS_ARG1(frame);
@@ -6287,6 +6838,141 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
             r = 0;
         }
         SYS_RET(frame) = (u32)r;
+    } else if (number == 37) {
+        /* SYS_PROC_CTL: op = EBX, arg1 = ECX. */
+        u32 op = SYS_ARG1(frame);
+        u32 a1 = SYS_ARG2(frame);
+        int r = 0;
+        if (op == 0) {
+            r = task_kill_pid(a1) ? 1 : 0;
+        } else if (op == 1) {
+            r = task_stop_pid(a1) ? 1 : 0;
+        } else if (op == 2) {
+            r = task_bg_pid(a1);
+        } else if (op == 3) {
+            r = (current_task > 0 && current_task < task_cap)
+                    ? (int)tasks[current_task].pid : 0;
+        } else if (op == 4) {
+            r = (current_task > 0 && current_task < task_cap)
+                    ? (int)tasks[current_task].console_id : 0;
+        }
+        SYS_RET(frame) = (u32)r;
+    } else if (number == 38) {
+        /* SYS_SYS_CTL: op = EBX, arg1 = ECX. */
+        u32 op = SYS_ARG1(frame);
+        u32 a1 = SYS_ARG2(frame);
+        int r = 0;
+        if (op == 0) {
+            r = (int)MINIOS_ABI_VERSION;
+        } else if (op == 1) {
+            __asm__ __volatile__("sti");
+            machine_reboot();
+        } else if (op == 2) {
+            __asm__ __volatile__("sti");
+            machine_halt();
+        } else if (op == 3) {
+            gui_theme((int)a1);
+            r = 0;
+        } else if (op == 4) {
+            gui_open_syswin((int)a1);
+            r = 0;
+        } else if (op == 5) {
+            r = gui_console_new();
+        } else if (op == 6) {
+            r = gui_console_size(current_console_id());
+        } else if (op == 7) {
+            if (user_str_ok(a1, 256)) {
+                char kcmd[256];
+                const char *src = (const char *)a1;
+                int ki = 0;
+                while (ki < 255 && src[ki]) {
+                    kcmd[ki] = src[ki];
+                    ki++;
+                }
+                kcmd[ki] = 0;
+                int cid = current_console_id();
+                __asm__ __volatile__("sti");
+                r = gui_kdiag(cid, kcmd);
+                __asm__ __volatile__("cli");
+            } else {
+                r = -1;
+            }
+        } else {
+            r = -1;
+        }
+        SYS_RET(frame) = (u32)r;
+    } else if (number == 39) {
+        /* SYS_SPAWN_EX: EBX = struct minios_spawn_req *. */
+        u32 reqp = SYS_ARG1(frame);
+        int pid = 0;
+        if (user_ptr_ok(reqp, sizeof(struct minios_spawn_req))) {
+            struct minios_spawn_req req;
+            const u8 *src = (const u8 *)reqp;
+            u8 *dst = (u8 *)&req;
+            for (u32 i = 0; i < sizeof(req); i++)
+                dst[i] = src[i];
+            int valid = req.name && (req.flags & ~1u) == 0 && req.argc <= 32 &&
+                        user_str_ok((u32)req.name, 256) &&
+                        (req.argc == 0 ||
+                         user_ptr_ok((u32)req.argv, req.argc * 4));
+            for (u32 i = 0; valid && i < req.argc; i++) {
+                if (!user_str_ok(((const u32 *)req.argv)[i], 256))
+                    valid = 0;
+            }
+            if (valid) {
+                int child = -1;
+                if (name_is_py((const char *)req.name)) {
+                    /* Atomic staging: configure parent/console/pipes before child runs. */
+                    u32 size = 0;
+                    if (stage_module_for_spawn("MPY.BIN", &size) && size > 0) {
+                        int big;
+                        u32 sb = BIG_USER_STACK;
+                        u32 st = BIG_USER_STACK + BIG_STACK_SIZE;
+                        child = task_create_staged("MPY.BIN", size, &big, &sb, &st);
+                        if (child >= 0) {
+                            const char *av[34];
+                            av[0] = "py";
+                            av[1] = (const char *)req.name;
+                            for (u32 i = 0; i < req.argc; i++)
+                                av[2 + i] = (const char *)((const u32 *)req.argv)[i];
+                            if (!build_args_on_stack(child, 2 + req.argc, av, sb, st)) {
+                                tasks[child].state = TASK_FREE;
+                                task_free_frames(child);
+                                child = -1;
+                            } else {
+                                pid = (int)tasks[child].pid;
+                            }
+                        }
+                    }
+                } else {
+                    pid = task_spawn_args((const char *)req.name,
+                                          (u32)req.argv, req.argc);
+                    child = last_created_slot;
+                }
+                if (pid > 0 && child > 0 && child < task_cap) {
+                    int cur = (current_task > 0 && current_task < task_cap)
+                                  ? current_task : 0;
+                    tasks[child].parent_pid = tasks[cur].pid;
+                    tasks[child].bg = (req.flags & 1u) ? 1 : 0;
+                    if (req.console_id >= 0 &&
+                        req.console_id < kbd_console_count)
+                        tasks[child].console_id = (u8)req.console_id;
+                    else
+                        tasks[child].console_id = tasks[cur].console_id;
+                    if (req.pipe_in >= 0 && req.pipe_in < NPIPES &&
+                        pipes[req.pipe_in].used) {
+                        tasks[child].pipe_r_id = (u8)(req.pipe_in + 1);
+                        tasks[child].stdio_in_pipe = (u8)(req.pipe_in + 1);
+                    }
+                    if (req.pipe_out >= 0 && req.pipe_out < NPIPES &&
+                        pipes[req.pipe_out].used) {
+                        tasks[child].pipe_w_id = (u8)(req.pipe_out + 1);
+                        tasks[child].stdio_out_pipe = (u8)(req.pipe_out + 1);
+                    }
+                }
+            }
+        }
+        SYS_RET(frame) = (u32)pid;
     } else {
         gui_sys_print("[ring3] unknown syscall.\n");
     }
@@ -6386,6 +7072,7 @@ void kmain(void) {
     sched_init_task0();
     kernel_protections_on();
     savefs_restore();
+    gui_shell_boot(ctrl_seen || ctrl_down);
     int autoexec_pending = ramfile_find("AUTOEXEC.PY") >= 0;
     u32 autoexec_at = ticks + 300;
     gui_redraw();
@@ -6395,6 +7082,7 @@ void kmain(void) {
     for (;;) {
         int event = 0;
         task_reap_done();
+        gui_shell_poll();
         kernel_keyboard_led_poll();
         if (autoexec_pending && (int)(ticks - autoexec_at) >= 0) {
             autoexec_pending = 0;
@@ -6418,7 +7106,7 @@ void kmain(void) {
         if (gui_runtime_keyboard_wanted() || !console_has_live_task(cid)) {
             while (kbd_tail[cid] != kbd_head[cid]) {
                 u8 ch = kbd_buf[cid][kbd_tail[cid]];
-                kbd_tail[cid] = (u8)((kbd_tail[cid] + 1) & 63);
+                kbd_tail[cid] = (u8)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
                 gui_key((char)ch);
                 event = 1;
             }

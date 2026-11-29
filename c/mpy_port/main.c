@@ -24,6 +24,31 @@ extern void nlr_jump_asm(nlr_buf_t *top) __attribute__((noreturn));
 extern void minios_gc_collect_regs(uintptr_t stack_top);
 
 static uintptr_t saved_stack_top;
+static int repl_exit_code;
+
+static void mpy_quitter_print(const mp_print_t *print, mp_obj_t self_in, mp_print_kind_t kind) {
+    (void)self_in;
+    (void)kind;
+    mp_print_str(print, "Use exit() or Ctrl-D to exit");
+}
+
+static mp_obj_t mpy_quitter_call(mp_obj_t self_in, size_t n_args, size_t n_kw, const mp_obj_t *args) {
+    (void)self_in;
+    mp_arg_check_num(n_args, n_kw, 0, 1, false);
+    repl_exit_code = (n_args == 1 && args[0] != mp_const_none) ? (int)mp_obj_get_int(args[0]) : 0;
+    mp_raise_type(&mp_type_SystemExit);
+    return mp_const_none;
+}
+
+static MP_DEFINE_CONST_OBJ_TYPE(
+    mpy_quitter_type,
+    MP_QSTR_object,
+    MP_TYPE_FLAG_NONE,
+    print, mpy_quitter_print,
+    call, mpy_quitter_call
+);
+
+static const mp_obj_base_t mpy_quitter_obj = { &mpy_quitter_type };
 
 NORETURN void nlr_jump(void *val) {
     MP_NLR_JUMP_HEAD(val, top)
@@ -93,6 +118,9 @@ int mpy_main(int argc, char **argv) {
     mp_obj_list_init(MP_OBJ_TO_PTR(mp_sys_argv), 0);
 
     mp_hal_set_interrupt_char(3); /* Ctrl-C */
+    repl_exit_code = 0;
+    mp_store_global(qstr_from_str("exit"), MP_OBJ_FROM_PTR(&mpy_quitter_obj));
+    mp_store_global(qstr_from_str("quit"), MP_OBJ_FROM_PTR(&mpy_quitter_obj));
 
     int status = 0;
 
@@ -102,6 +130,9 @@ int mpy_main(int argc, char **argv) {
             mp_obj_list_append(mp_sys_argv, mp_obj_new_str(argv[i], strlen(argv[i])));
         }
         status = exec_str(argv[2], MP_PARSE_FILE_INPUT, false);
+        if (status == 0 && repl_exit_code != 0) {
+            status = repl_exit_code;
+        }
     } else if (argc >= 3 && strcmp(argv[1], "-e") == 0) {
         status = exec_str(argv[2], MP_PARSE_EVAL_INPUT, true);
     } else if (argc >= 3 && strcmp(argv[1], "-m") == 0) {
@@ -118,7 +149,9 @@ int mpy_main(int argc, char **argv) {
         int r = pyexec_file(argv[1]);
         status = (r == 1) ? 0 : 1;
     } else {
+        mp_hal_stdout_tx_str("MiniOS Python: type exit(), quit(), or Ctrl-D to return to shell.\r\n");
         pyexec_friendly_repl();
+        status = repl_exit_code;
     }
 
     mp_deinit();

@@ -22,7 +22,7 @@ OUT_BIN = BUILD / "mpy.bin"
 FROZEN_DIR = BUILD / "frozen"
 FROZEN_C = BUILD / "frozen_content.c"
 
-BIG_CODE_MAX = 0x00080000  # 512 KB virtual window (0x400000..0x480000)
+BIG_CODE_MAX = 0x000EC000  # 944 KB virtual window (0x400000..0x4EC000)
 
 
 def find_tool(names: list[str], extra: list[Path]) -> str:

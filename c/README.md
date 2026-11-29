@@ -49,7 +49,7 @@ image:   1,474,560 B
 
 - 4 KB paging; 32-bit flat segments, DPL3 user descriptors and a TSS.
 - Kernel at `0x300000`; low staging at `0x10000`.
-- User code at `0x400000`, stack at `0x480000`, heap at `0x500000`.
+- User code at `0x400000` (window up to `0x4EC000`), stack at `0x4F0000`, heap at `0x500000`.
 - Frame pool `5..16 MB`, direct-mapped at `16..28 MB`.
 - VBE LFB mapped at `0xE0000000`.
 - `sched_safe_pd` and per-task page directories keep the kernel mapped
@@ -203,6 +203,71 @@ The smoke test:
 - compares warmed free-frame counts.
 
 It is a regression test, not a cold-start absolute leak proof.
+
+## MiniCC (on-device ISO C23 compiler)
+
+`CC.BIN` is a 100% MIT self-hosting ISO/IEC 9899:2024 (`__STDC_VERSION__ == 202311L`)
+x86 compiler packed into MiniFS with transparent `UMPZ` (raw DEFLATE) decompression
+via `c/umpz.c` (using `MODULE_HEAP` `0x200000..0x300000` for out-of-place 944 KiB staging).
+
+- **Standard library coverage**: 30 / 31 ISO C23 headers (synced between `c/minicc/src/builtin_inc.c` and `c/minicc/rt/include/`; only `<threads.h>` exempt via `__STDC_NO_THREADS__ == 1`), 440 runtime exports (`rt_blob.bin` = `59,600 B <= 65,536 B`), exact pure-integer IEEE-754 Dragon4 `printf`/`snprintf` float formatting, `_Complex` + `<complex.h>`, `_BitInt(1..256)`, hardware x87 `<fenv.h>`.
+- **M19 dual-syntax assembler**: one table-driven 4,392-line encoder (`c/minicc/src/asm_x86.c`) serves GNU extended inline assembly (`asm`/`__asm__`, `asm goto`, `%[name]` operands, clobbers) and file-scope `asm("...")` in **both AT&T and Intel syntax**, selectable per file with `-masm=att|-masm=intel` or per block with `.att_syntax` / `.intel_syntax`. Raw `.s` and preprocessed `.S` files are accepted as standalone translation units, and the same encoder backs both the `UMP1` executable and `-c ELF32` paths: ALU/shift/rotate/bit ops, SIB addressing, `cmovcc`/`setcc`, `lock`-prefixed RMW, string ops, port I/O, `mov crN`, segment registers, `pushf/popf`, `cpuid/rdtsc/rdmsr/wrmsr` and the full x87 stack semantics. Verified against Clang's integrated assembler: **1,077 distinct instruction forms** (541 AT&T + 536 Intel), zero `(bad)` bytes, byte-exact semantic match.
+- **Verification suites** (all external corpora cached strictly under `%TEMP%\minicc-ext-cache\`, never in git):
+  ```bash
+  python c/minicc/build_minicc.py --test-frontend          # 1,598 checks + 0 warnings (host + freestanding i386)
+  python c/tests/minicc_test.py                            # host 29/29 + in-guest E2E + SaveFS
+  python c/tests/torture_diff_test.py --oracle both        # 356/356: Clang == WSL GCC/GLIBC 2.43 == MiniCC
+  python c/tests/matrix_diff_test.py                       # 88,818 boundary ops vs Clang
+  python c/tests/c23_fuzz_diff_test.py --ubsan             # 2,500+ random C23 combo funcs vs WSL GCC + UBSan
+  python c/tests/fuzz_diff_test.py                         # 10,000+ Mini-Csmith random funcs vs Clang
+  python c/tests/c_testsuite_diff_test.py                  # 213/213 applicable upstream C23 tests
+  python c/tests/realworld_diff_test.py                    # 5/5 (incl. unmodified c/umpz.c)
+  python c/tests/sqlite_diff_test.py                       # SQLite 3.54.1 (271k lines) + 3.7.17 in-guest
+  python c/tests/sqllogictest_diff_test.py --limit 100000 --oltp 5000 --jobs 6  # 105,012 SQL + 94,416 Golden MD5
+  python c/tests/bootstrap_stage3_test.py                  # bit-identical in-guest CC2 == CC3 fixed-point
+  python c/tests/bootstrap_stage3_test.py --opt -O1         # 13-file -O1 fixed point: CC2 == CC3 = 814,160 B
+  python c/tests/asm_diff_test.py                          # 1,077 asm forms vs Clang + 332 live QEMU asm cases
+  python c/tests/kernel_minicc_test.py                     # 100% MiniCC-compiled MiniOS kernel live QEMU boot (VBE + VGA + selftest + MPY + CC)
+  ```
+
+  Latest verified numbers: `--test-frontend` **1,598 / 1,598**; `asm_diff_test.py` **1,077 forms** (541 AT&T + 536 Intel, 0 `(bad)`) + **83 × 4 = 332** live MiniOS QEMU cases + **78 × 4 = 312** host Clang cases; `bootstrap_stage3_test.py --opt -O1` fixed point `CC2 == CC3 = 814,160 B` (`SHA-256: ae47d1b6...`); `torture_diff_test.py --oracle both --opt -O1` **356 / 356**; `kernel_minicc_test.py --opt -O1` 100 % MiniCC kernel (`255,748 B`, stub `87,508 B`) live QEMU boot PASS; `MiniOS-C.img` = `1,474,560 B` (`SHA-256: fe0d3862...`), `CC.BIN` raw `452,352 B` -> `UMPZ 212,855 B`, `tools/smoke_test.py` **SMOKE PASS**.
+- **Continuous bug hunting**: `tools/MiniCC_Colab_Fuzzer.ipynb` runs a multi-core Csmith differential fuzzer (`gcc -m32` + UBSan oracle, `-O0`/`-O1` MiniCC objects) and a dual-syntax inline-asm/encoder fuzzer (Clang `-m32` oracle, `objdump -d -M intel` `(bad)` scan, native run comparison) on Google Colab, saving every reproducer to Drive and minimizing it with `cvise`.
+
+## MiniOS SDK v1 (`.MEX` apps)
+
+`sdk/` is the host SDK for native applications. `sdk/minios-sdk.py`
+(Python 3 stdlib only) compiles C with the host MiniCC, wraps the `MEX1`
+image in `UMPZ`, verifies images, pushes files over QEMU TCP serial, and boots
+apps from a private floppy copy:
+
+```bash
+python sdk/minios-sdk.py build sdk/templates/cli_sysinfo/main.c -o CLIINFO.MEX
+python sdk/minios-sdk.py inspect CLIINFO.MEX
+python sdk/minios-sdk.py run sdk/templates/gui_bounce/main.c --gui --timeout 30
+python sdk/minios-sdk.py push CLIINFO.MEX --name REMOTE.MEX --port 5555 --wait-ready
+python sdk/minios-sdk.py sync-headers   # c/minicc/rt/include -> sdk/include
+```
+
+- **`MEX1` format**: 64-byte header (`abi_ver=1`, `header_size=64`,
+  `CLI`/`GUI`/`SLIM` flags, entry/image/BSS/heap/ro sizes, 16-byte app name,
+  Adler-32 payload checksum) followed by the UMP1 runtime image. Files are
+  normally wrapped in the 16-byte `UMPZ` container (raw DEFLATE, Adler-32);
+  the kernel inflates them transparently. Future ABI versions are rejected
+  cleanly with `[mex] unsupported ABI version`.
+- **Official `DEMO.MEX`**: `c/build_c.py` builds
+  `sdk/templates/gui_bounce/main.c` with the host MiniCC and packs the
+  6,860-byte `UMPZ` app into MiniFS; run it from the shell with `demo` or
+  `demo --selftest`.
+- **Defaults**: `--slim` runtime, `-O1`, `UMPZ` level 9. `--full` selects the
+  complete 440-export ISO C23 runtime; `--no-compress` keeps a raw `MEX1`.
+- **Constraints**: flat uppercase filenames `<= 15` chars, one SaveFS budget
+  of `66,048 B` per file, `944 KiB` maximum load window, `1,474,560`-byte
+  floppy always.
+- **Docs & tests**: full API/palette guide in `sdk/README.md`; live coverage
+  in `c/tests/sdk_mex_test.py` (build/inspect, bare commands, full ABI suite
+  with native MEX pipe IPC + `minios_kill` + canvas, binary-safe `uploadb`
+  containing `0x1A`, in-guest `cc --mex`, and bad-ABI rejection with zero
+  frame leak).
 
 ## Known gaps
 

@@ -8,6 +8,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import zlib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -28,6 +29,13 @@ FS_LBA = 328
 FS_OFFSET = FS_LBA * 512
 SAVEFS_LBA = 2560
 FS_MAX_BYTES = (SAVEFS_LBA - FS_LBA) * 512
+# In-place UMPZ expansion happens inside the 1 MiB BIG_CODE_PHYS staging
+# window, so orig_size + comp_size must fit below the 944 KiB code cap.
+UMPZ_LOAD_MAX = 0x000EC000
+# M15: when orig + comp does not fit in place the kernel stages the compressed
+# payload in MODULE_HEAP (0x200000..0x300000, 1 MiB) and inflates straight into
+# BIG_CODE_PHYS, so the payload only has to fit the scratch window.
+UMPZ_SCRATCH_MAX = 0x00100000
 
 
 def build_minifs(files: list[tuple[str, Path]]) -> bytes:
@@ -78,6 +86,36 @@ def build_pack(files: list[tuple[str, Path]]) -> bytes:
         raise SystemExit(f"program pack too large: {len(pack)} > {PACK_BYTES}")
     pack += bytes(PACK_BYTES - len(pack))
     return bytes(pack)
+
+
+def compress_umpz(src_path: Path, dst_path: Path) -> tuple[int, int]:
+    """Wrap `src_path` in the MiniOS UMPZ container (raw RFC 1951 deflate)."""
+    raw = src_path.read_bytes()
+    compressor = zlib.compressobj(level=9, wbits=-15)
+    payload = compressor.compress(raw) + compressor.flush()
+    header = b"UMPZ" + struct.pack("<III", len(raw), len(payload),
+                                   zlib.adler32(raw) & 0xFFFFFFFF)
+    dst_path.write_bytes(header + payload)
+    return len(raw), len(payload)
+
+
+def print_umpz(label: str, raw_size: int, comp_size: int) -> None:
+    packed = 16 + comp_size
+    # M15: the inflated image lives in the 944 KiB BIG_CODE_PHYS window while
+    # the compressed payload is staged in MODULE_HEAP (1 MiB), so the two are
+    # no longer forced to share a single buffer.
+    if raw_size > UMPZ_LOAD_MAX:
+        raise SystemExit(
+            f"[umpz] {label}: raw {raw_size:,} exceeds the 944 KiB code "
+            f"window 0x{UMPZ_LOAD_MAX:x}")
+    if comp_size > UMPZ_SCRATCH_MAX:
+        raise SystemExit(
+            f"[umpz] {label}: compressed payload {comp_size:,} exceeds the "
+            f"1 MiB scratch window 0x{UMPZ_SCRATCH_MAX:x}")
+    saved = raw_size - packed
+    pct = 100.0 * saved / raw_size
+    print(f"[umpz] {label}: raw {raw_size:,} B -> UMPZ {packed:,} B "
+          f"(payload {comp_size:,} B, saved {saved:,} B, {pct:.1f}%)")
 
 
 def find_tool(names: list[str], extra: list[Path]) -> str:
@@ -144,12 +182,14 @@ def main() -> int:
     dir_test_bin = BUILD / "dir_test.bin"
     spin_test_bin = BUILD / "spin_test.bin"
     big512_bin = BUILD / "big512.bin"
+    brk_bin = BUILD / "brk_test.bin"
     crash_test_bin = BUILD / "crash_test.bin"
     div0_test_bin = BUILD / "div0_test.bin"
     sched_o = BUILD / "sched.o"
     gui_o = BUILD / "gui.o"
     fdc_o = BUILD / "fdc.o"
     kernel_o = BUILD / "kernel.o"
+    umpz_o = BUILD / "umpz.o"
     kernel_elf = BUILD / "kernel.elf"
     kernel_bin = BUILD / "kernel.bin"
 
@@ -181,6 +221,7 @@ def main() -> int:
     run([nasm, "-f", "bin", "-o", str(dir_test_bin), "dir_test.asm"])
     run([nasm, "-f", "bin", "-o", str(spin_test_bin), "spin_test.asm"])
     run([nasm, "-f", "bin", "-o", str(big512_bin), "big512.asm"])
+    run([nasm, "-f", "bin", "-o", str(brk_bin), "brk_test.asm"])
     run([nasm, "-f", "bin", "-o", str(crash_test_bin), "crash_test.asm"])
     run([nasm, "-f", "bin", "-o", str(div0_test_bin), "div0_test.asm"])
     run([nasm, "-f", "elf32", "-o", str(sched_o), "sched.asm"])
@@ -190,6 +231,13 @@ def main() -> int:
         "-fno-builtin", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
         "-mno-sse", "-mno-mmx", "-mno-80387", "-msoft-float",
         "-Oz", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "kernel.c", "-o", str(kernel_o),
+    ])
+    run([
+        clang, "--target=i386-unknown-none-elf", "-m32", "-march=i586",
+        "-ffreestanding", "-fno-pic", "-fno-pie", "-fno-stack-protector",
+        "-fno-builtin", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
+        "-mno-sse", "-mno-mmx", "-mno-80387", "-msoft-float",
+        "-Oz", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "umpz.c", "-o", str(umpz_o),
     ])
     run([
         clang, "--target=i386-unknown-none-elf", "-m32", "-march=i586",
@@ -209,7 +257,7 @@ def main() -> int:
         ld, "-m", "elf_i386", "-T", "linker.ld",
         "--gc-sections", "-Map", str(BUILD / "kernel.map"), "-o", str(kernel_elf), str(entry), str(interrupts_o),
         str(usermode_o), str(sched_o), str(user_blob_o),
-        str(kernel_o), str(gui_o), str(fdc_o),
+        str(kernel_o), str(umpz_o), str(gui_o), str(fdc_o),
     ])
     run([objcopy, "-O", "binary", str(kernel_elf), str(kernel_bin)])
     kernel_data = kernel_bin.read_bytes()
@@ -237,6 +285,54 @@ def main() -> int:
     from build_mpy import build_mpy
     mpy_bin = build_mpy(stage_to_c_build=True)
 
+    # Milestone M5: cross-compile the in-guest self-hosted MiniCC compiler.
+    sys.path.insert(0, str(CDIR / "minicc"))
+    from build_minicc import build_cc, build_host
+    cc_bin = build_cc(stage_to_c_build=True)
+    print(f"[minicc] CC.BIN size {cc_bin.stat().st_size:,} bytes "
+          f"(staged at {(CDIR / 'build' / 'cc.bin').relative_to(ROOT)})")
+
+    # Phase 2B: the official SDK demo application.  The host MiniCC emits a
+    # 64-byte `MEX1` header plus the shared MiniCC runtime payload; the SDK
+    # then wraps it in the same `UMPZ` (raw DEFLATE) container as MPY/CC so a
+    # polished GUI app costs only ~7 KB of the 1.44 MB floppy.
+    host_cc = build_host()
+    demo_mex = BUILD / "demo.mex"
+    run([
+        sys.executable, str(ROOT / "sdk" / "minios-sdk.py"), "build",
+        str(ROOT / "sdk" / "templates" / "gui_bounce" / "main.c"),
+        "-o", str(demo_mex), "--gui", "--slim", "-O1",
+        "--name", "Bounce Demo", "--cc", str(host_cc),
+    ])
+    print(f"[demo]  DEMO.MEX {demo_mex.stat().st_size:,} bytes "
+          f"(MEX1 payload inside UMPZ)")
+
+    # Phase 3: Ring-3 interactive shell built with MiniOS SDK v1.
+    shell_mex = BUILD / "shell.mex"
+    run([
+        sys.executable, str(ROOT / "sdk" / "minios-sdk.py"), "build",
+        str(ROOT / "sdk" / "apps" / "shell" / "main.c"),
+        "-o", str(shell_mex), "--slim", "-O1",
+        "--name", "MiniOS Shell", "--cc", str(host_cc),
+    ])
+    print(f"[shell] SHELL.MEX {shell_mex.stat().st_size:,} bytes "
+          f"(MEX1 payload inside UMPZ)")
+
+    # M12a: pack compressed CC.BIN / MPY.BIN into MiniFS.  The kernel inflates
+    # them transparently on cold load; warm cache hits stay uncompressed.
+    mpy_umpz = BUILD / "mpy.umpz"
+    cc_umpz = BUILD / "cc.umpz"
+    big512_umpz = BUILD / "big512.umpz"
+    umtest_umpz = BUILD / "umtest.umpz"
+    print_umpz("MPY.BIN", *compress_umpz(CDIR / "build" / "mpy.bin", mpy_umpz))
+    print_umpz("CC.BIN", *compress_umpz(CDIR / "build" / "cc.bin", cc_umpz))
+    # M20 slimming: the two large plain MiniFS test payloads compress so well
+    # that storing them as UMPZ frees ~300 KB of the 1.44 MB floppy.  The
+    # kernel inflates them transparently in fs_load_file_to(), exactly like
+    # MPY.BIN / CC.BIN above, so the guest command names stay unchanged.
+    print_umpz("BIG512.BIN", *compress_umpz(big512_bin, big512_umpz))
+    print_umpz("UMTEST.BIN", *compress_umpz(umtest_bin, umtest_umpz))
+
     pack = build_pack([
         ("A.BIN", task_a_bin),
         ("B.BIN", task_b_bin),
@@ -251,8 +347,8 @@ def main() -> int:
         ("DISK.BIN", disk_task_bin),
         ("HELLO.BIN", user_bin),
         ("MODTEST.BIN", modtest_bin),
-        ("UMTEST.BIN", umtest_bin),
-        ("MPY.BIN", mpy_bin),
+        ("UMTEST.BIN", umtest_umpz),
+        ("MPY.BIN", mpy_umpz),
         ("PARENT.BIN", parent_bin),
         ("PARENT2.BIN", parent_block_bin),
         ("FD.BIN", fd_test_bin),
@@ -267,15 +363,29 @@ def main() -> int:
         ("BIGWRITE.BIN", bigwrite_bin),
         ("DIR.BIN", dir_test_bin),
         ("SPIN.BIN", spin_test_bin),
-        ("BIG512.BIN", big512_bin),
+        ("BIG512.BIN", big512_umpz),
+        ("BRK.BIN", brk_bin),
         ("CRASH.BIN", crash_test_bin),
         ("DIV0.BIN", div0_test_bin),
         ("TEST.TXT", CDIR / "test.txt"),
+        ("DEMO.MEX", demo_mex),
+        ("SHELL.MEX", shell_mex),
+        ("CC.BIN", cc_umpz),
+        ("HELLO.C", CDIR / "minicc" / "examples" / "HELLO.C"),
+        ("DRAW.C", CDIR / "minicc" / "examples" / "DRAW.C"),
     ])
     image[PACK_OFFSET:PACK_OFFSET + len(pack)] = pack
     image[STAGE2_OFFSET:STAGE2_OFFSET + STAGE2_SIZE] = stage2_data
     image[FS_OFFSET:FS_OFFSET + len(fs)] = fs
+    if len(image) != FLOPPY_SIZE:
+        raise SystemExit(
+            f"[image] internal image buffer is {len(image)} bytes, "
+            f"expected {FLOPPY_SIZE}")
     IMAGE.write_bytes(image)
+    if IMAGE.stat().st_size != FLOPPY_SIZE:
+        raise SystemExit(
+            f"[image] {IMAGE.name} is {IMAGE.stat().st_size} bytes, "
+            f"expected {FLOPPY_SIZE}")
 
     digest = hashlib.sha256(image).hexdigest()
     print(f"[boot]   {len(boot_data):>6} bytes (LBA 0)")
@@ -283,6 +393,11 @@ def main() -> int:
     print(f"[pack]   {len(pack):>6} bytes at offset {PACK_OFFSET} (LBA {1+KERNEL_SECTORS}..{KERNEL_SECTORS+PACK_SECTORS})")
     print(f"[stage2] {len(stage2_data):>6} bytes at offset {STAGE2_OFFSET} (LBA {STAGE2_LBA})")
     print(f"[minifs] {len(fs):>6} bytes at offset {FS_OFFSET} (LBA {FS_LBA}..{FS_LBA + len(fs)//512 - 1})")
+    fs_sectors_total = SAVEFS_LBA - FS_LBA
+    fs_sectors_used = len(fs) // 512
+    fs_sectors_free = fs_sectors_total - fs_sectors_used
+    print(f"[minifs] used {fs_sectors_used} sectors, free {fs_sectors_free} sectors "
+          f"({fs_sectors_free * 512:,} bytes) before SAVEFS_LBA {SAVEFS_LBA}")
     print(f"[savefs] {260*512:>6} bytes reserved at LBA {SAVEFS_LBA}..2819")
     print(f"[image]  {IMAGE.name}: {len(image):,} bytes")
     print(f"[sha256] {digest}")

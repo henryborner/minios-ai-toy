@@ -39,6 +39,9 @@
 #define SYS_SIGNAL       34
 #define SYS_FDC_TEST     35
 #define SYS_FDC_LOCK_TEST 36
+#define SYS_PROC_CTL     37
+#define SYS_SYS_CTL      38
+#define SYS_SPAWN_EX     39
 
 struct minios_taskinfo {
     uint32_t pid;

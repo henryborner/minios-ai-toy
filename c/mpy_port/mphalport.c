@@ -68,6 +68,9 @@ int mp_hal_stdin_rx_chr(void) {
     for (;;) {
         mp_handle_pending(true);
         int c = sys_getchar();
+        if (c < 0) {
+            return 4; /* EOF -> Ctrl-D so piped REPL exits cleanly */
+        }
         if (c == mp_interrupt_char) {
             /* readline consumes Ctrl-C while a line is being edited; do not
                raise NLR here, because the REPL read path has no NLR frame. */
