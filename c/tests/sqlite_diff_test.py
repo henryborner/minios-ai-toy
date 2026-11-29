@@ -335,7 +335,8 @@ def build_guest_level_b(td: Path, sdir: Path, defs: list[str]
 def run_guest(td: Path, binary: Path) -> bytes:
     files = read_minifs(IMAGE)
     for name in list(files):
-        files.pop(name, None)
+        if name != "SHELL.MEX":
+            files.pop(name, None)
     files["SQLITE.BIN"] = binary.read_bytes()
     fs = build_minifs(files)
     data = bytearray(IMAGE.read_bytes())

@@ -313,9 +313,10 @@ def guest_run(td: Path, bins: dict[str, Path]) -> dict[str, bytes]:
     if not IMAGE.exists() or IMAGE.stat().st_size != FLOPPY_SIZE:
         raise RwFailure("MiniOS-C.img is missing or has an unexpected size")
     files = read_minifs(IMAGE)
-    # The private floppy is disposable: keep only the five test binaries.
+    # The private floppy is disposable: keep SHELL.MEX and the five test binaries.
     for name in list(files):
-        files.pop(name, None)
+        if name != "SHELL.MEX":
+            files.pop(name, None)
     for name, path in bins.items():
         fname = name.upper() + ".BIN"
         files[fname] = path.read_bytes()

@@ -99,6 +99,38 @@ def compress_umpz(src_path: Path, dst_path: Path) -> tuple[int, int]:
     return len(raw), len(payload)
 
 
+def wrap_mex1_umpz(src_ump1: Path, dst_mex: Path, app_name: str,
+                   flags: int = 1) -> tuple[int, int]:
+    """Wrap a validated UMP1 image in a 64-byte MEX1 header + UMPZ container."""
+    raw = src_ump1.read_bytes()
+    if len(raw) < 24 or raw[:4] != b"UMP1":
+        raise SystemExit(f"[mex1] {src_ump1} has no valid UMP1 header")
+    entry_off, image_size, bss_size, heap_size, ro_size = struct.unpack_from(
+        "<IIIII", raw, 4)
+    if image_size == 0 or image_size > len(raw) or entry_off >= image_size:
+        raise SystemExit(
+            f"[mex1] {src_ump1} invalid UMP1 dims: image={image_size} "
+            f"entry={entry_off} file={len(raw)}")
+    payload = raw[:image_size]
+    name_bytes = app_name.encode("ascii")[:15].ljust(16, b"\0")
+    crc = zlib.adler32(payload) & 0xFFFFFFFF
+    mex_hdr = (
+        b"MEX1"
+        + struct.pack("<HHIIIIII", 1, 64, flags, entry_off, image_size,
+                      bss_size, heap_size, ro_size)
+        + name_bytes
+        + struct.pack("<IIII", crc, 0, 0, 0)
+    )
+    assert len(mex_hdr) == 64
+    mex_raw = mex_hdr + payload
+    compressor = zlib.compressobj(level=9, wbits=-15)
+    comp = compressor.compress(mex_raw) + compressor.flush()
+    umpz_hdr = b"UMPZ" + struct.pack("<III", len(mex_raw), len(comp),
+                                     zlib.adler32(mex_raw) & 0xFFFFFFFF)
+    dst_mex.write_bytes(umpz_hdr + comp)
+    return len(mex_raw), len(comp)
+
+
 def print_umpz(label: str, raw_size: int, comp_size: int) -> None:
     packed = 16 + comp_size
     # M15: the inflated image lives in the 944 KiB BIG_CODE_PHYS window while
@@ -318,14 +350,38 @@ def main() -> int:
     print(f"[shell] SHELL.MEX {shell_mex.stat().st_size:,} bytes "
           f"(MEX1 payload inside UMPZ)")
 
-    # M12a: pack compressed CC.BIN / MPY.BIN into MiniFS.  The kernel inflates
-    # them transparently on cold load; warm cache hits stay uncompressed.
+    # Phase 4A/4B: Native C Ring-3 system utilities & GUI apps replacing Python pylib tools.
+    edit_mex = BUILD / "edit.mex"
+    xxd_mex = BUILD / "xxd.mex"
+    top_mex = BUILD / "top.mex"
+    paint_mex = BUILD / "paint.mex"
+    games_mex = BUILD / "games.mex"
+    bench_mex = BUILD / "bench.mex"
+    for src_rel, out_path, app_name, extra in [
+        ("sdk/apps/edit/main.c", edit_mex, "MiniOS Edit", []),
+        ("sdk/apps/xxd/main.c", xxd_mex, "MiniOS Hex", []),
+        ("sdk/apps/top/main.c", top_mex, "MiniOS Top", []),
+        ("sdk/apps/paint/main.c", paint_mex, "MiniOS Paint", ["--gui"]),
+        ("sdk/apps/games/main.c", games_mex, "MiniOS Games", ["--gui"]),
+        ("sdk/apps/bench/main.c", bench_mex, "MiniOS Bench", []),
+    ]:
+        run([
+            sys.executable, str(ROOT / "sdk" / "minios-sdk.py"), "build",
+            str(ROOT / src_rel), "-o", str(out_path), "--slim", "-O1",
+            "--name", app_name, "--cc", str(host_cc), *extra,
+        ])
+        print(f"[mex]   {out_path.name.upper()} {out_path.stat().st_size:,} bytes (MEX1+UMPZ)")
+
+    # M12a / Phase 4C: pack compressed MPY.BIN + CC.MEX (MEX1+UMPZ) into MiniFS.
+    # The kernel inflates them transparently on cold load; warm cache hits stay
+    # uncompressed.
     mpy_umpz = BUILD / "mpy.umpz"
-    cc_umpz = BUILD / "cc.umpz"
+    cc_mex = BUILD / "cc.mex"
     big512_umpz = BUILD / "big512.umpz"
     umtest_umpz = BUILD / "umtest.umpz"
     print_umpz("MPY.BIN", *compress_umpz(CDIR / "build" / "mpy.bin", mpy_umpz))
-    print_umpz("CC.BIN", *compress_umpz(CDIR / "build" / "cc.bin", cc_umpz))
+    print_umpz("CC.MEX", *wrap_mex1_umpz(CDIR / "build" / "cc.bin", cc_mex,
+                                         "MiniCC", flags=1))
     # M20 slimming: the two large plain MiniFS test payloads compress so well
     # that storing them as UMPZ frees ~300 KB of the 1.44 MB floppy.  The
     # kernel inflates them transparently in fs_load_file_to(), exactly like
@@ -370,7 +426,13 @@ def main() -> int:
         ("TEST.TXT", CDIR / "test.txt"),
         ("DEMO.MEX", demo_mex),
         ("SHELL.MEX", shell_mex),
-        ("CC.BIN", cc_umpz),
+        ("EDIT.MEX", edit_mex),
+        ("XXD.MEX", xxd_mex),
+        ("TOP.MEX", top_mex),
+        ("PAINT.MEX", paint_mex),
+        ("GAMES.MEX", games_mex),
+        ("BENCH.MEX", bench_mex),
+        ("CC.MEX", cc_mex),
         ("HELLO.C", CDIR / "minicc" / "examples" / "HELLO.C"),
         ("DRAW.C", CDIR / "minicc" / "examples" / "DRAW.C"),
     ])

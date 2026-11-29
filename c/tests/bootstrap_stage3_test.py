@@ -555,6 +555,7 @@ def assemble_floppy(td: Path, names: list[str]) -> tuple[Path, bytes, int]:
 
     src = td / "src"
     files: list[tuple[str, Path]] = [
+        ("SHELL.MEX", ROOT / "c" / "build" / "shell.mex"),
         ("CC.BIN", td / "CC2.UMPZ"),
         ("RT_BLOB.BIN", src / "RT_BLOB.BIN"),
         ("RT_SLIM.BIN", src / "RT_SLIM.BIN"),

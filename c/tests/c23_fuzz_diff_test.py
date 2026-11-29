@@ -1002,7 +1002,7 @@ def minicc_build(td: Path, src: Path, out: Path) -> int:
 def prepare_base(td: Path) -> tuple[Path, dict[str, bytes]]:
     """Private temp floppy with CC.BIN/MPY.BIN/BIG512.BIN dropped."""
     files = read_minifs(IMAGE)
-    for name in ("CC.BIN", "MPY.BIN", "BIG512.BIN"):
+    for name in ("CC.BIN", "CC.MEX", "MPY.BIN", "BIG512.BIN"):
         files.pop(name, None)
     fs = build_minifs(files)
     data = bytearray(IMAGE.read_bytes())

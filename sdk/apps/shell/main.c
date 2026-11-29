@@ -1248,7 +1248,11 @@ static int resolve_external(struct stage *st, struct resolved_exec *rx) {
     }
 
     if (ci_eq(cmd, "cc")) {
-        strcpy(rx->bin_name, "CC.BIN");
+        struct minios_stat st;
+        if (minios_stat("CC.BIN", &st) == 0)
+            strcpy(rx->bin_name, "CC.BIN");
+        else
+            strcpy(rx->bin_name, "CC.MEX");
         rx->argv[0] = "cc";
         rx->argc = 1;
         for (int i = 1; i < argc && rx->argc < ARGV_MAX; i++)
@@ -1256,20 +1260,33 @@ static int resolve_external(struct stage *st, struct resolved_exec *rx) {
         return 1;
     }
 
-    /* MicroPython frozen tool shortcuts (preserving 100% of MiniOS commands) */
+    /* Native .MEX shortcuts that need an implicit subcommand */
+    if (ci_eq(cmd, "snake")) {
+        strcpy(rx->bin_name, "GAMES.MEX");
+        rx->argv[0] = "games";
+        rx->argv[1] = "snake";
+        rx->argc = 2;
+        for (int i = 1; i < argc && rx->argc < ARGV_MAX; i++)
+            rx->argv[rx->argc++] = argv[i];
+        return 1;
+    }
+    if (ci_eq(cmd, "life")) {
+        strcpy(rx->bin_name, "GAMES.MEX");
+        rx->argv[0] = "games";
+        rx->argv[1] = "life";
+        rx->argc = 2;
+        for (int i = 1; i < argc && rx->argc < ARGV_MAX; i++)
+            rx->argv[rx->argc++] = argv[i];
+        return 1;
+    }
+
+    /* MicroPython frozen tool shortcuts (migrated tools auto-resolve to .MEX) */
     const char *mod = NULL;
     const char *sub = NULL;
     if (ci_eq(cmd, "calc")) { mod = "calc"; }
-    else if (ci_eq(cmd, "top")) { mod = "top"; }
-    else if (ci_eq(cmd, "snake") || ci_eq(cmd, "games")) { mod = "games"; sub = "snake"; }
-    else if (ci_eq(cmd, "life")) { mod = "games"; sub = "life"; }
-    else if (ci_eq(cmd, "paint")) { mod = "paint"; }
-    else if (ci_eq(cmd, "bench")) { mod = "bench"; }
     else if (ci_eq(cmd, "demos") || ci_eq(cmd, "plot")) { mod = "demos"; }
     else if (ci_eq(cmd, "futil")) { mod = "futil"; }
     else if (ci_eq(cmd, "df")) { mod = "futil"; sub = "df"; }
-    else if (ci_eq(cmd, "xxd")) { mod = "xxd"; }
-    else if (ci_eq(cmd, "edit")) { mod = "ed"; }
 
     if (mod) {
         strcpy(rx->bin_name, "MPY.BIN");

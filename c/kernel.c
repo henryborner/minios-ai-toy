@@ -4274,6 +4274,7 @@ static void warm_copy(int slot, u32 size) {
 static int warm_cache_eligible(const char *name) {
     return warm_name_eq(name, "MPY.BIN") ||
            warm_name_eq(name, "CC.BIN") ||
+           warm_name_eq(name, "CC.MEX") ||
            warm_name_eq(name, "SHELL.MEX");
 }
 

@@ -286,7 +286,8 @@ def build_mpy(stage_to_c_build: bool = False) -> Path:
 
     print("[mpy] freezing c/pylib tools...")
     FROZEN_DIR.mkdir(parents=True, exist_ok=True)
-    frozen_names = ["calc", "top", "demos", "xxd", "ed", "futil", "bench", "art", "paint", "games"]
+    # Phase 4C: ed, xxd, top, paint, games, bench migrated to native Ring-3 .MEX apps.
+    frozen_names = ["calc", "demos", "futil", "art"]
     frozen_mpys = []
     for name in frozen_names:
         src = CDIR / "pylib" / (name + ".py")

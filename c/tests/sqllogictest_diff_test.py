@@ -953,7 +953,7 @@ _SESSION_LOCK = threading.Lock()
 
 def guest_image(td: Path, sid: int, umpz_bin: bytes, pak: bytes) -> Path:
     files = read_minifs(IMAGE)
-    for drop in ("CC.BIN", "MPY.BIN"):
+    for drop in ("CC.BIN", "CC.MEX", "MPY.BIN"):
         files.pop(drop, None)
     files["SQLSLT.BIN"] = umpz_bin
     files["SLT.PAK"] = pak

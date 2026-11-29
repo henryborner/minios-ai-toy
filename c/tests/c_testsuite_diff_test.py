@@ -377,6 +377,7 @@ def prepare_base(td: Path) -> Path:
     files = read_minifs(IMAGE)
     files.pop("BIG512.BIN", None)
     files.pop("CC.BIN", None)
+    files.pop("CC.MEX", None)
     files.pop("MPY.BIN", None)
     fs = build_minifs(files)
     data = bytearray(IMAGE.read_bytes())
