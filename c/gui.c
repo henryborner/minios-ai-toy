@@ -290,7 +290,7 @@ static int observer_ready;
 static int prev_pointer_x, prev_pointer_y;
 static int prev_cursor_valid;
 static int prev_cursor_x, prev_cursor_y, prev_cursor_shape;
-static int prev_buttons, prev_pressed_hit;
+static int prev_buttons, prev_pressed_hit, prev_hover_hit;
 static int prev_focus_win = -1;
 static int prev_icon_sel = -1;
 static int prev_menu_open, prev_list_open, prev_ctx_open;
@@ -703,8 +703,8 @@ static void draw_shadow(int x, int y, int w, int h) {
             /* Smooth 4-layer alpha-blended Win10 card elevation shadow */
             static const u8 alphas[4] = { 64, 42, 24, 12 };
             for (int i = 0; i < 4; i++) {
-                blend_rect32(x + w + i, y + 3 + i, 1, h - 1, 0x00000000u, alphas[i]);
-                blend_rect32(x + 3 + i, y + h + i, w - 1 + i, 1, 0x00000000u, alphas[i]);
+                blend_rect32(x + w + i, y + 3 + i, 1, h - 3, 0x00000000u, alphas[i]);
+                blend_rect32(x + 3 + i, y + h + i, w - 2, 1, 0x00000000u, alphas[i]);
             }
             return;
         }
@@ -1570,7 +1570,7 @@ void gui_theme(int dark) {
         }
     }
     for (int i = 0; i < console_count; i++)
-        mark_console_rect(&consoles[i]);
+        mark_window(consoles[i].win_id);
 }
 
 static void term_u32(struct console *c, u32 v) {
@@ -4356,6 +4356,7 @@ static void gui_observe(void) {
         prev_cursor_valid = 1;
         prev_buttons = last_buttons;
         prev_pressed_hit = pressed_hit;
+        prev_hover_hit = hit_test(pointer_x, pointer_y);
         prev_focus_win = focus_win;
         prev_icon_sel = icon_sel;
         prev_menu_open = menu_open;
@@ -4444,12 +4445,12 @@ static void gui_observe(void) {
          (prev_pointer_y >= TASKBAR_Y || pointer_y >= TASKBAR_Y ||
           is_taskbar_hit(prev_pressed_hit) || is_taskbar_hit(pressed_hit))))
         mark_taskbar();
-    if (UI_HI && pointer_moved) {
-        int h0 = hit_test(prev_pointer_x, prev_pointer_y);
+    if (UI_HI) {
         int h1 = hit_test(pointer_x, pointer_y);
-        if (h0 != h1) {
-            mark_hover_hit(h0);
+        if (prev_hover_hit != h1) {
+            mark_hover_hit(prev_hover_hit);
             mark_hover_hit(h1);
+            prev_hover_hit = h1;
         }
     }
 
@@ -4595,7 +4596,7 @@ static void gui_compose_rect(struct rect r) {
         else if (id == WIN_FILES)
             draw_files();
     }
-    clip_full();
+    clip_set(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
     draw_snap_preview();
     draw_menu();
     draw_list();

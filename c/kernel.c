@@ -1068,6 +1068,7 @@ static u8 gdt_ready;
 #define VBE_VIRT_BASE 0xE0000000u
 #define VBE_PDE_INDEX (VBE_VIRT_BASE >> 22)
 static u32 vbe_pde_entry;
+static u32 vbe_pde_entry2;
 int vbe_wc;
 
 struct vbe_boot_info {
@@ -1184,8 +1185,11 @@ static void paging_install(void) {
         page_directory[LOW_DIRECT_PDE + i] = (u32)direct_pt[i] | 0x003;
     install_high_pse(page_directory);
     enable_pse();
-    if (vbe_active)
+    if (vbe_active) {
         page_directory[VBE_PDE_INDEX] = vbe_pde_entry;
+        if (vbe_pde_entry2)
+            page_directory[VBE_PDE_INDEX + 1] = vbe_pde_entry2;
+    }
 
     for (int i = 0; i < 1024; i++) {
         page_table0[i] = (u32)(i * 0x1000) | 0x003;
@@ -2288,8 +2292,11 @@ static void task_system_init(void) {
         enable_pse();
         sched_safe_ready = 1;
     }
-    if (vbe_active)
+    if (vbe_active) {
         sched_safe_pd[VBE_PDE_INDEX] = vbe_pde_entry;
+        if (vbe_pde_entry2)
+            sched_safe_pd[VBE_PDE_INDEX + 1] = vbe_pde_entry2;
+    }
     set_cr3((u32)sched_safe_pd);
 
     for (int i = 0; i < 1024; i++)
@@ -2522,8 +2529,11 @@ static int task_fill_pd(int slot) {
     for (u32 i = 0; i < LOW_DIRECT_PT_COUNT; i++)
         tasks[slot].pd[LOW_DIRECT_PDE + i] = (u32)direct_pt[i] | 0x003;
     install_high_pse(tasks[slot].pd);
-    if (vbe_active)
+    if (vbe_active) {
         tasks[slot].pd[VBE_PDE_INDEX] = vbe_pde_entry;
+        if (vbe_pde_entry2)
+            tasks[slot].pd[VBE_PDE_INDEX + 1] = vbe_pde_entry2;
+    }
     return 1;
 }
 
@@ -2536,6 +2546,7 @@ static void vbe_init(void) {
     vbe_pitch = 320;
     vbe_phys_base = 0x000A0000u;
     vbe_pde_entry = 0;
+    vbe_pde_entry2 = 0;
     scr_w = 320;
     scr_h = 200;
 
@@ -2548,15 +2559,22 @@ static void vbe_init(void) {
         u32 map_base = vi->phys_base & 0xFFC00000u;
         u32 map_off = vi->phys_base - map_base;
         u32 pitch = vi->pitch ? (u32)vi->pitch : (u32)vi->width * bpp_bytes;
-        if (map_off + pitch * (u32)vi->height <= 0x00400000u) {
+        u32 fb_bytes = pitch * (u32)vi->height;
+        if (map_off + fb_bytes <= 0x00800000u) {
             u32 cr4;
             __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
-            cr4 |= 0x00000010u; /* CR4.PSE for 4 MB supervisor LFB page */
+            cr4 |= 0x00000010u; /* CR4.PSE for 4 MB supervisor LFB page(s) */
             __asm__ __volatile__("mov %0, %%cr4" : : "r"(cr4));
 
             vbe_wc = mtrr_wc_4m(map_base);
             vbe_pde_entry = map_base | (vbe_wc ? 0x083u : 0x09Bu);
             sched_safe_pd[VBE_PDE_INDEX] = vbe_pde_entry;
+            if (map_off + fb_bytes > 0x00400000u) {
+                u32 map_base2 = map_base + 0x00400000u;
+                int wc2 = mtrr_wc_4m(map_base2);
+                vbe_pde_entry2 = map_base2 | (wc2 ? 0x083u : 0x09Bu);
+                sched_safe_pd[VBE_PDE_INDEX + 1] = vbe_pde_entry2;
+            }
             set_cr3((u32)sched_safe_pd);
 
             vbe_active = 1;

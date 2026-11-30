@@ -6,7 +6,7 @@ object (the test translation unit) replaces gui.o, a temporary kernel image
 is linked with the same flags/order as c/build_c.py, and two temporary
 floppy images are booted in private QEMU processes:
 
-  * 640x480 VBE (normal stage 2)
+  * 1024x768 VBE (normal stage 2)
   * 320x200 VGA (stage 2 force_vga byte at LBA 321 + 0x1fd patched to 1)
 
 Only the QEMU processes started here are terminated, after COM1 reports
@@ -49,7 +49,7 @@ CFLAGS = [
 
 OBJECTS = [
     "entry.o", "interrupts.o", "usermode.o", "sched.o", "user_blob.o",
-    "kernel.o", "fdc.o",
+    "kernel.o", "umpz.o", "fdc.o",
 ]
 
 
@@ -115,7 +115,7 @@ def classify(label: str, text: str) -> str:
     if not pass_line:
         tail = "\n".join(text.splitlines()[-20:])
         raise SystemExit(f"[{label}] no PASS on COM1; last serial output:\n{tail}")
-    want_mode, want_res = ("VBE", "640x480") if label == "vbe" else ("VGA", "320x200")
+    want_mode, want_res = ("VBE", "1024x768") if label == "vbe" else ("VGA", "320x200")
     if f"mode={want_mode}" not in pass_line or f"resolution={want_res}" not in pass_line:
         raise SystemExit(
             f"[{label}] wrong video mode: {pass_line.strip()} "

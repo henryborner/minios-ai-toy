@@ -20,6 +20,7 @@
 """
 from __future__ import annotations
 
+import os
 import re
 import socket
 import subprocess
@@ -30,7 +31,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 IMAGE = ROOT / "MiniOS-C.img"
-QEMU = r"C:\msys64\ucrt64\bin\qemu-system-i386.exe"
+QEMU = os.environ.get(
+    "MINIOS_QEMU",
+    r"C:\msys64\ucrt64\bin\qemu-system-i386.exe" if os.name == "nt"
+    else "qemu-system-i386",
+)
 
 KEYMAP = {
     " ": "spc", "\n": "ret", "\t": "tab", "-": "minus", ".": "dot",
@@ -290,7 +295,9 @@ def main() -> int:
             assert m1 == m2, f"8) frame leak in SHELL.MEX cycle: {m1} -> {m2}"
             print(f"[PASS] 8. Tab + sh + selftest + 0-frame-leak ({m1[0]} == {m2[0]} free frames)", flush=True)
 
-            h.cmd("screendump E:/VibeCoding/ostest/screenshots/phase3b-shell.ppm")
+            shots = ROOT / "screenshots"
+            shots.mkdir(parents=True, exist_ok=True)
+            h.cmd(f"screendump {(shots / 'phase3b-shell.ppm').as_posix()}")
             time.sleep(0.3)
             print("\nSHELL_MEX_TEST: ALL 8 CHECKS PASSED!", flush=True)
             return 0

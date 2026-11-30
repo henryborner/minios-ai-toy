@@ -83,14 +83,19 @@ static void tdt_fail_pixel(const char *where, int x, int y, u8 exp, u8 act) {
 /* Physical framebuffer snapshot                                             */
 /* ------------------------------------------------------------------------- */
 
+static u32 tdt_bpp_bytes(void) {
+    return (vbe_active && vbe_bpp == 32) ? 4u : 1u;
+}
+
 static int tdt_screen_setup(void) {
-    u32 bytes = (u32)scr_w * (u32)scr_h;
+    u32 row_bytes = (u32)scr_w * tdt_bpp_bytes();
+    u32 bytes = row_bytes * (u32)scr_h;
     if (vbe_active && !vbe_lfb) {
         tdt_fail_msg("screen-setup", "VBE active without LFB");
         return 0;
     }
-    if (vbe_active && vbe_pitch < (u32)scr_w) {
-        tdt_fail_msg("screen-setup", "VBE pitch shorter than width");
+    if (vbe_active && vbe_pitch < row_bytes) {
+        tdt_fail_msg("screen-setup", "VBE pitch shorter than row bytes");
         return 0;
     }
     tdt_snap_pages = (bytes + 4095u) / 4096u;
@@ -102,25 +107,15 @@ static int tdt_screen_setup(void) {
     return 1;
 }
 
-static u8 tdt_screen_read(int x, int y) {
-    if (vbe_active && vbe_lfb)
-        return vbe_lfb[(u32)y * vbe_pitch + (u32)x];
-    return ((volatile u8 *)0x000A0000)[(u32)y * (u32)scr_w + (u32)x];
-}
-
 static void tdt_screen_capture(void) {
+    u32 row_bytes = (u32)scr_w * tdt_bpp_bytes();
     for (int y = 0; y < scr_h; y++) {
-        u8 *d = tdt_snap + (u32)y * (u32)scr_w;
-        if (vbe_active && vbe_lfb) {
-            const volatile u8 *s = vbe_lfb + (u32)y * vbe_pitch;
-            for (int x = 0; x < scr_w; x++)
-                d[x] = s[x];
-        } else {
-            const volatile u8 *s = (const volatile u8 *)0x000A0000 +
-                                   (u32)y * (u32)scr_w;
-            for (int x = 0; x < scr_w; x++)
-                d[x] = s[x];
-        }
+        u8 *d = tdt_snap + (u32)y * row_bytes;
+        const volatile u8 *s = (vbe_active && vbe_lfb)
+            ? (vbe_lfb + (u32)y * vbe_pitch)
+            : ((const volatile u8 *)0x000A0000 + (u32)y * row_bytes);
+        for (u32 x = 0; x < row_bytes; x++)
+            d[x] = s[x];
     }
 }
 
@@ -142,12 +137,17 @@ static int tdt_step(const char *where) {
         tdt_fail_msg(where, "damage queue not drained by full redraw");
         return 0;
     }
+    u32 bpp = tdt_bpp_bytes();
+    u32 row_bytes = (u32)scr_w * bpp;
     for (int y = 0; y < scr_h; y++) {
-        const u8 *e = tdt_snap + (u32)y * (u32)scr_w;
-        for (int x = 0; x < scr_w; x++) {
-            u8 a = tdt_screen_read(x, y);
-            if (a != e[x]) {
-                tdt_fail_pixel(where, x, y, e[x], a);
+        const u8 *e = tdt_snap + (u32)y * row_bytes;
+        const volatile u8 *s = (vbe_active && vbe_lfb)
+            ? (vbe_lfb + (u32)y * vbe_pitch)
+            : ((const volatile u8 *)0x000A0000 + (u32)y * row_bytes);
+        for (u32 bx = 0; bx < row_bytes; bx++) {
+            u8 a = s[bx];
+            if (a != e[bx]) {
+                tdt_fail_pixel(where, (int)(bx / bpp), y, e[bx], a);
                 return 0;
             }
         }
@@ -184,22 +184,20 @@ static void tdt_drag(int sx, int sy, int ex, int ey) {
 }
 
 static int tdt_taskbar_y(void) {
-    return scr_h - 14;
+    return TASKBAR_Y;
 }
 
 static int tdt_menu_item_cy(int index) {
-    /* Mirrors the ten-item Start menu: MENU_H = 10*12+4, four px above bar. */
-    int menu_h = 10 * 12 + 4;
-    return tdt_taskbar_y() - menu_h - 4 + 2 + index * 12 + 6;
+    return MENU_Y + MENU_HDR_H + (UI_HI ? 6 : 2) + index * MENU_ITEM_H + MENU_ITEM_H / 2;
 }
 
 static void tdt_context_pos(int x, int y, int items, int *cx, int *cy) {
     /* Mirrors open_context's placement/clamping. */
     int px = x + 2;
     int py = y + 2;
-    int height = items * 12 + 4;
-    if (px + 128 > scr_w)
-        px = scr_w - 128;
+    int height = items * CTX_ITEM_H + (UI_HI ? 8 : 4);
+    if (px + CTX_W > scr_w)
+        px = scr_w - CTX_W;
     if (py + height > tdt_taskbar_y() - 2)
         py = tdt_taskbar_y() - 2 - height;
     if (px < 0)
@@ -365,7 +363,7 @@ static void tdt_run(void) {
         tdt_right_click(x + wins[1].w / 2, y + wins[1].h / 2);
         TDT_STEP("context-open");
         tdt_context_pos(x + wins[1].w / 2, y + wins[1].h / 2, 7, &cx, &cy);
-        tdt_click(cx + 4, cy + 2 + 3 * 12 + 6);
+        tdt_click(cx + 4, cy + (UI_HI ? 4 : 2) + 3 * CTX_ITEM_H + CTX_ITEM_H / 2);
         TDT_STEP("context-minimize");
         gui_special(5);
         TDT_STEP("context-minimize-restore");
@@ -438,12 +436,12 @@ static void tdt_run(void) {
         tdt_right_click(x, y);
         TDT_STEP("context-desktop-open");
         tdt_context_pos(x, y, 11, &cx, &cy);
-        tdt_click(cx + 4, cy + 2 + 9 * 12 + 6);
+        tdt_click(cx + 4, cy + (UI_HI ? 4 : 2) + 9 * CTX_ITEM_H + CTX_ITEM_H / 2);
         TDT_STEP("context-theme-midnight");
         tdt_right_click(x, y);
         TDT_STEP("context-desktop-open-2");
         tdt_context_pos(x, y, 11, &cx, &cy);
-        tdt_click(cx + 4, cy + 2 + 8 * 12 + 6);
+        tdt_click(cx + 4, cy + (UI_HI ? 4 : 2) + 8 * CTX_ITEM_H + CTX_ITEM_H / 2);
         TDT_STEP("context-theme-classic");
     }
 
@@ -568,8 +566,8 @@ static void tdt_run(void) {
                         ev.type == GUI_EV_KEY && ev.key == 'Q',
                         "canvas-key-event", "key event missing");
         }
-        tdt_mouse(wins[cid].x + 10, wins[cid].y + 20, 1);
-        tdt_mouse(wins[cid].x + 10, wins[cid].y + 20, 0);
+        tdt_mouse(wins[cid].x + 10, wins[cid].y + TITLE_H + 10, 1);
+        tdt_mouse(wins[cid].x + 10, wins[cid].y + TITLE_H + 10, 0);
         {
             struct gui_canvas_event ev;
             TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
