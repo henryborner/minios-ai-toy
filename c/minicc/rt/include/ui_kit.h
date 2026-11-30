@@ -1,0 +1,1305 @@
+/* MiniOS 2.0 Interactive UI Toolkit (sdk/include/ui_kit.h)
+ * 100% original MIT code. Header-only, integer-only, MiniCC --slim -O1 safe.
+ *
+ * Built on top of <ui_card.h>, providing an immediate-mode UI context (UiCtx)
+ * and a complete theme-aware interactive widget suite:
+ *   - Layout & chrome: ui_toolbar, ui_groupbox, ui_label, ui_label_sec
+ *   - Buttons:         ui_btn, ui_btn_ex, ui_tool_btn (with press-down feedback)
+ *   - Choices:         ui_checkbox, ui_radio, ui_toggle, ui_tabs
+ *   - Ranges & scroll: ui_slider, ui_scrollbar_v
+ *   - Text & lists:    ui_textbox, ui_list_row (single + double-click)
+ *   - Overlays:        ui_dropdown / ui_dropdown_popup, ui_modal_confirm
+ */
+#ifndef MINIOS_SDK_UI_KIT_H
+#define MINIOS_SDK_UI_KIT_H
+
+#include <ui_card.h>
+
+/* Thin 2-tone bevel (1px edges) for compact buttons / scrollbar arrows */
+static inline void ui_bevel_thin(int x, int y, int w, int h, int sunken, uint32_t face) {
+    if (w < 3 || h < 3)
+        return;
+    uint32_t tl = sunken ? UI_COL_CL_SHADOW : UI_COL_WHITE;
+    uint32_t br = sunken ? UI_COL_WHITE     : UI_COL_CL_SHADOW;
+    minios_canvas_rect(x, y, w, h, face);
+    minios_canvas_rect(x, y, w, 1, tl);
+    minios_canvas_rect(x, y, 1, h, tl);
+    minios_canvas_rect(x, y + h - 1, w, 1, br);
+    minios_canvas_rect(x + w - 1, y, 1, h, br);
+}
+
+/* Crisp pixel arrows (dir: 0=up, 1=down, 2=left, 3=right) */
+static inline void ui_arrow(int cx, int cy, int dir, uint32_t col) {
+    if (dir == 0) {
+        minios_canvas_rect(cx, cy - 2, 1, 1, col);
+        minios_canvas_rect(cx - 1, cy - 1, 3, 1, col);
+        minios_canvas_rect(cx - 2, cy, 5, 1, col);
+        minios_canvas_rect(cx - 3, cy + 1, 7, 1, col);
+    } else if (dir == 1) {
+        minios_canvas_rect(cx - 3, cy - 1, 7, 1, col);
+        minios_canvas_rect(cx - 2, cy, 5, 1, col);
+        minios_canvas_rect(cx - 1, cy + 1, 3, 1, col);
+        minios_canvas_rect(cx, cy + 2, 1, 1, col);
+    } else if (dir == 2) {
+        minios_canvas_rect(cx - 2, cy, 1, 1, col);
+        minios_canvas_rect(cx - 1, cy - 1, 1, 3, col);
+        minios_canvas_rect(cx, cy - 2, 1, 5, col);
+        minios_canvas_rect(cx + 1, cy - 3, 1, 7, col);
+    } else {
+        minios_canvas_rect(cx - 1, cy - 3, 1, 7, col);
+        minios_canvas_rect(cx, cy - 2, 1, 5, col);
+        minios_canvas_rect(cx + 1, cy - 1, 1, 3, col);
+        minios_canvas_rect(cx + 2, cy, 1, 1, col);
+    }
+}
+
+/* Crisp 7x7 checkmark glyph */
+static inline void ui_checkmark(int x, int y, uint32_t col) {
+    minios_canvas_rect(x,     y + 3, 1, 2, col);
+    minios_canvas_rect(x + 1, y + 4, 1, 2, col);
+    minios_canvas_rect(x + 2, y + 5, 1, 2, col);
+    minios_canvas_rect(x + 3, y + 4, 1, 2, col);
+    minios_canvas_rect(x + 4, y + 3, 1, 2, col);
+    minios_canvas_rect(x + 5, y + 2, 1, 2, col);
+    minios_canvas_rect(x + 6, y + 1, 1, 2, col);
+}
+
+/* Theme-aware titled groupbox (Classic etched border with title cutout!) */
+static inline void ui_groupbox(int x, int y, int w, int h, const char *title) {
+    if (w <= 8 || h <= 16)
+        return;
+    if (g_ui_theme == 3) {
+        int gy = y + 4;
+        int gh = h - 4;
+        minios_canvas_rect(x, gy, w, gh, UI_COL_CL_FACE);
+        minios_canvas_box(x + 1, gy + 1, w - 1, gh - 1, UI_COL_WHITE);
+        minios_canvas_box(x, gy, w - 1, gh - 1, UI_COL_CL_SHADOW);
+        if (title && title[0]) {
+            int tw = (int)strlen(title) * UI_CHAR_W + 8;
+            if (tw > w - 16) tw = w - 16;
+            minios_canvas_rect(x + 8, y, tw, 10, UI_COL_CL_FACE);
+            ui_text_clip(x + 12, y + 1, title, tw - 8, UI_COL_CL_DARK);
+        }
+    } else {
+        ui_card(x, y, w, h, ui_surf(), ui_bdr());
+        if (title && title[0]) {
+            ui_text_clip(x + 10, y + 7, title, w - 20, ui_accent());
+            ui_divider(x + 10, y + 19, w - 20);
+        }
+    }
+}
+
+/* Theme-aware top toolbar strip */
+static inline void ui_toolbar(int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0)
+        return;
+    if (g_ui_theme == 3) {
+        minios_canvas_rect(x, y, w, h, UI_COL_CL_FACE);
+        minios_canvas_rect(x, y + h - 2, w, 1, UI_COL_CL_SHADOW);
+        minios_canvas_rect(x, y + h - 1, w, 1, UI_COL_WHITE);
+    } else {
+        minios_canvas_rect(x, y, w, h, ui_surf());
+        minios_canvas_rect(x, y + h - 1, w, 1, ui_bdr());
+    }
+}
+
+static inline void ui_label(int x, int y, const char *s, int max_px) {
+    ui_text_clip(x, y, s, max_px, ui_pri());
+}
+
+static inline void ui_label_sec(int x, int y, const char *s, int max_px) {
+    ui_text_clip(x, y, s, max_px, ui_sec());
+}
+
+/* Theme-aware stateless button (with optional pressed state) */
+static inline void ui_button_state(int x, int y, int w, int h,
+                                   const char *label, int primary,
+                                   int hovered, int pressed) {
+    if (g_ui_theme == 3) {
+        ui_bevel(x, y, w, h, pressed ? 1 : 0,
+                 (!pressed && hovered) ? UI_COL_CL_LIGHT : UI_COL_CL_FACE);
+        if (primary && !pressed && w > 8 && h > 8)
+            minios_canvas_box(x + 3, y + 3, w - 6, h - 6, UI_COL_CL_DARK);
+        if (label) {
+            int len = (int)strlen(label);
+            int tx = x + (w - len * UI_CHAR_W) / 2 + (pressed ? 1 : 0);
+            int ty = y + (h - UI_CHAR_H) / 2 + (pressed ? 1 : 0);
+            if (tx < x + 4) tx = x + 4;
+            ui_text_clip(tx, ty, label, w - 8, UI_COL_CL_DARK);
+        }
+        return;
+    }
+    uint32_t bg, bdr, fg;
+    if (primary) {
+        bg = pressed ? UI_COL_ACCENT : (hovered ? UI_COL_ACCENT_HOV : ui_accent());
+        bdr = bg;
+        fg = UI_COL_WHITE;
+    } else {
+        bg = pressed ? ui_sel_bg() : (hovered ? ui_hov() : ui_surf());
+        bdr = (hovered || pressed) ? ui_accent() : ui_bdr();
+        fg = pressed ? ui_sel_fg() : ui_pri();
+    }
+    ui_button_ex(x, y, w, h, label, bg, bdr, fg);
+}
+
+/* ============================================================================
+ * Immediate-Mode Interactive UI Context & Complete Widget API
+ * ============================================================================ */
+
+typedef struct UiCtx {
+    int w, h;
+    int mx, my;
+    int mouse_down;
+    int mouse_pressed;
+    int mouse_released;
+    int key;
+    int closed;
+    int dirty;
+    int hot_id;
+    int active_id;
+    int focus_id;
+    int cursor_pos;
+    int scroll_x;
+    int open_popup_id;
+    int modal_active;
+    int last_click_id;
+    uint32_t last_click_ms;
+    int drag_anchor;
+    uint32_t frame_ms;
+} UiCtx;
+
+static inline void ui_ctx_init(UiCtx *u) {
+    memset(u, 0, sizeof(UiCtx));
+    u->mx = -1;
+    u->my = -1;
+    u->dirty = 1;
+    minios_canvas_size(&u->w, &u->h);
+}
+
+static inline void ui_ctx_event(UiCtx *u, const struct minios_canvas_event *ev) {
+    if (!u || !ev)
+        return;
+    if (ev->closed || ev->type == MINIOS_EV_CLOSE) {
+        u->closed = 1;
+        return;
+    }
+    if (ev->type == MINIOS_EV_RESIZE) {
+        if (ev->width > 0 && ev->height > 0) {
+            u->w = (int)ev->width;
+            u->h = (int)ev->height;
+        }
+        u->dirty = 1;
+    } else if (ev->type == MINIOS_EV_MOUSE_MOVE) {
+        u->mx = (int)ev->x;
+        u->my = (int)ev->y;
+        u->dirty = 1;
+    } else if (ev->type == MINIOS_EV_MOUSE_DOWN) {
+        u->mx = (int)ev->x;
+        u->my = (int)ev->y;
+        u->mouse_down = 1;
+        u->mouse_pressed = 1;
+        u->dirty = 1;
+    } else if (ev->type == MINIOS_EV_MOUSE_UP) {
+        u->mx = (int)ev->x;
+        u->my = (int)ev->y;
+        u->mouse_down = 0;
+        u->mouse_released = 1;
+        u->dirty = 1;
+    } else if (ev->type == MINIOS_EV_KEY) {
+        u->key = (int)ev->key;
+        u->dirty = 1;
+    }
+}
+
+static inline void ui_ctx_begin_frame(UiCtx *u) {
+    u->frame_ms = minios_ticks_ms();
+    ui_theme_sync();
+    minios_canvas_clear(ui_bg());
+    u->hot_id = 0;
+    u->dirty = 0;
+}
+
+static inline void ui_ctx_end_frame(UiCtx *u) {
+    if (u->mouse_released)
+        u->active_id = 0;
+    u->mouse_pressed = 0;
+    u->mouse_released = 0;
+    u->key = 0;
+    minios_canvas_present();
+}
+
+static inline int ui_ctx_can_interact(const UiCtx *u, int is_overlay) {
+    if (u->modal_active && !is_overlay)
+        return 0;
+    if (u->open_popup_id != 0 && !is_overlay)
+        return 0;
+    return 1;
+}
+
+/* ---- Interactive Push Button (returns 1 on click) ---- */
+static inline int ui_btn_ex(UiCtx *u, int id, int x, int y, int w, int h,
+                            const char *label, int primary, int is_overlay) {
+    int can = ui_ctx_can_interact(u, is_overlay);
+    int hov = can && ui_hit(u->mx, u->my, x, y, w, h);
+    int clicked = 0;
+    if (hov) {
+        u->hot_id = id;
+        if (u->mouse_pressed) {
+            u->active_id = id;
+            u->focus_id = id;
+        }
+    }
+    if (u->active_id == id && u->mouse_released) {
+        if (hov) clicked = 1;
+    }
+    int pressed = (u->active_id == id && hov && u->mouse_down);
+    ui_button_state(x, y, w, h, label, primary, hov, pressed);
+    return clicked;
+}
+
+static inline int ui_btn(UiCtx *u, int id, int x, int y, int w, int h,
+                         const char *label, int primary) {
+    return ui_btn_ex(u, id, x, y, w, h, label, primary, 0);
+}
+
+/* ---- Interactive Toolbar Button (flat until hovered or toggled) ---- */
+static inline int ui_tool_btn(UiCtx *u, int id, int x, int y, int w, int h,
+                              const char *label, int toggled) {
+    int can = ui_ctx_can_interact(u, 0);
+    int hov = can && ui_hit(u->mx, u->my, x, y, w, h);
+    int clicked = 0;
+    if (hov) {
+        u->hot_id = id;
+        if (u->mouse_pressed) u->active_id = id;
+    }
+    if (u->active_id == id && u->mouse_released && hov)
+        clicked = 1;
+    int pressed = (u->active_id == id && hov && u->mouse_down);
+    int sunken = pressed || toggled;
+
+    if (g_ui_theme == 3) {
+        if (sunken)
+            ui_bevel_thin(x, y, w, h, 1, UI_COL_CL_LIGHT);
+        else if (hov)
+            ui_bevel_thin(x, y, w, h, 0, UI_COL_CL_FACE);
+        if (label) {
+            int len = (int)strlen(label);
+            int tx = x + (w - len * UI_CHAR_W) / 2 + (sunken ? 1 : 0);
+            int ty = y + (h - UI_CHAR_H) / 2 + (sunken ? 1 : 0);
+            ui_text_clip(tx, ty, label, w - 6, UI_COL_CL_DARK);
+        }
+    } else {
+        if (sunken)
+            ui_card(x, y, w, h, ui_sel_bg(), ui_accent());
+        else if (hov)
+            ui_card(x, y, w, h, ui_hov(), ui_bdr());
+        if (label) {
+            int len = (int)strlen(label);
+            int tx = x + (w - len * UI_CHAR_W) / 2;
+            int ty = y + (h - UI_CHAR_H) / 2;
+            ui_text_clip(tx, ty, label, w - 6, sunken ? ui_sel_fg() : ui_pri());
+        }
+    }
+    return clicked;
+}
+
+/* ---- Interactive Checkbox (returns 1 when toggled) ---- */
+static inline int ui_checkbox(UiCtx *u, int id, int x, int y,
+                              const char *label, int *checked) {
+    int lw = label ? ((int)strlen(label) * UI_CHAR_W) : 0;
+    int hit_w = 18 + lw;
+    int can = ui_ctx_can_interact(u, 0);
+    int hov = can && ui_hit(u->mx, u->my, x, y, hit_w, 16);
+    int changed = 0;
+    if (hov) {
+        u->hot_id = id;
+        if (u->mouse_pressed) {
+            u->active_id = id;
+            u->focus_id = id;
+        }
+    }
+    if (u->active_id == id && u->mouse_released && hov) {
+        *checked = !(*checked);
+        changed = 1;
+    }
+
+    int bx = x, by = y + 1;
+    if (g_ui_theme == 3) {
+        ui_bevel(bx, by, 14, 14, 1, UI_COL_WHITE);
+        if (*checked)
+            ui_checkmark(bx + 4, by + 3, UI_COL_CL_DARK);
+    } else {
+        if (*checked) {
+            ui_card(bx, by, 14, 14, ui_accent(), ui_accent());
+            ui_checkmark(bx + 4, by + 3, UI_COL_WHITE);
+        } else {
+            ui_card(bx, by, 14, 14, ui_surf_well(), hov ? ui_accent() : ui_bdr());
+        }
+    }
+    if (label)
+        minios_canvas_text(x + 20, y + 4, label, ui_pri());
+    return changed;
+}
+
+/* ---- Interactive Radio Button (returns 1 when selected) ---- */
+static inline int ui_radio(UiCtx *u, int id, int x, int y,
+                           const char *label, int *value, int option_val) {
+    int lw = label ? ((int)strlen(label) * UI_CHAR_W) : 0;
+    int hit_w = 18 + lw;
+    int can = ui_ctx_can_interact(u, 0);
+    int hov = can && ui_hit(u->mx, u->my, x, y, hit_w, 16);
+    int changed = 0;
+    if (hov) {
+        u->hot_id = id;
+        if (u->mouse_pressed) {
+            u->active_id = id;
+            u->focus_id = id;
+        }
+    }
+    if (u->active_id == id && u->mouse_released && hov) {
+        if (*value != option_val) {
+            *value = option_val;
+            changed = 1;
+        }
+    }
+
+    int sel = (*value == option_val);
+    int cx = x + 7, cy = y + 8;
+    if (g_ui_theme == 3) {
+        minios_canvas_circle(cx, cy, 6, UI_COL_WHITE, 1);
+        minios_canvas_circle(cx, cy, 6, UI_COL_CL_SHADOW, 0);
+        if (sel)
+            minios_canvas_circle(cx, cy, 2, UI_COL_CL_DARK, 1);
+    } else {
+        minios_canvas_circle(cx, cy, 6, ui_surf_well(), 1);
+        minios_canvas_circle(cx, cy, 6, (sel || hov) ? ui_accent() : ui_bdr(), 0);
+        if (sel)
+            minios_canvas_circle(cx, cy, 3, ui_accent(), 1);
+    }
+    if (label)
+        minios_canvas_text(x + 20, y + 4, label, ui_pri());
+    return changed;
+}
+
+/* ---- Interactive Toggle Switch (returns 1 when toggled) ---- */
+static inline int ui_toggle(UiCtx *u, int id, int x, int y,
+                            const char *label, int *on) {
+    int lw = label ? ((int)strlen(label) * UI_CHAR_W) : 0;
+    int hit_w = 36 + (lw ? (8 + lw) : 0);
+    int can = ui_ctx_can_interact(u, 0);
+    int hov = can && ui_hit(u->mx, u->my, x, y, hit_w, 18);
+    int changed = 0;
+    if (hov) {
+        u->hot_id = id;
+        if (u->mouse_pressed) {
+            u->active_id = id;
+            u->focus_id = id;
+        }
+    }
+    if (u->active_id == id && u->mouse_released && hov) {
+        *on = !(*on);
+        changed = 1;
+    }
+
+    if (g_ui_theme == 3) {
+        ui_bevel(x, y + 1, 34, 16, 1, *on ? UI_COL_CL_NAVY : UI_COL_CL_SHADOW);
+        int kx = *on ? (x + 18) : (x + 2);
+        ui_bevel(kx, y + 3, 14, 12, 0, UI_COL_CL_FACE);
+    } else {
+        uint32_t track = *on ? ui_accent() : ui_hov();
+        uint32_t tbdr = *on ? ui_accent() : (hov ? ui_accent() : ui_bdr());
+        ui_card(x, y + 1, 34, 16, track, tbdr);
+        int kx = *on ? (x + 19) : (x + 3);
+        uint32_t knob = *on ? UI_COL_WHITE : ui_sec();
+        minios_canvas_rect(kx, y + 4, 12, 10, knob);
+    }
+    if (label)
+        minios_canvas_text(x + 42, y + 5, label, ui_pri());
+    return changed;
+}
+
+/* ---- Interactive Tab Bar (returns 1 on tab switch) ---- */
+static inline int ui_tabs(UiCtx *u, int id, int x, int y, int w, int h,
+                          const char *const *labels, int count,
+                          int *active, int tab_w) {
+    int can = ui_ctx_can_interact(u, 0);
+    int hov = -1;
+    int changed = 0;
+    if (can && ui_hit(u->mx, u->my, x, y, w, h)) {
+        int rel = u->mx - (x + 10);
+        if (rel >= 0 && tab_w > 0) {
+            int idx = rel / tab_w;
+            if (idx >= 0 && idx < count) {
+                hov = idx;
+                u->hot_id = id;
+                if (u->mouse_pressed && *active != idx) {
+                    *active = idx;
+                    changed = 1;
+                }
+            }
+        }
+    }
+    ui_tab_bar(x, y, w, h, labels, count, *active, hov, tab_w);
+    return changed;
+}
+
+/* ---- Interactive Horizontal Slider (returns 1 when value changes) ---- */
+static inline int ui_slider(UiCtx *u, int id, int x, int y, int w,
+                            int min_v, int max_v, int *val) {
+    if (w < 24 || max_v <= min_v)
+        return 0;
+    int h = 18;
+    int can = ui_ctx_can_interact(u, 0);
+    int hov = can && ui_hit(u->mx, u->my, x, y, w, h);
+    int changed = 0;
+    if (hov) {
+        u->hot_id = id;
+        if (u->mouse_pressed) {
+            u->active_id = id;
+            u->focus_id = id;
+        }
+    }
+    if (u->active_id == id && u->mouse_down) {
+        int usable = w - 12;
+        int rel = u->mx - (x + 6);
+        if (rel < 0) rel = 0;
+        if (rel > usable) rel = usable;
+        int nv = min_v + (rel * (max_v - min_v) + usable / 2) / usable;
+        if (nv < min_v) nv = min_v;
+        if (nv > max_v) nv = max_v;
+        if (nv != *val) {
+            *val = nv;
+            changed = 1;
+        }
+    }
+
+    int cur = *val;
+    if (cur < min_v) cur = min_v;
+    if (cur > max_v) cur = max_v;
+    int usable = w - 12;
+    int thumb_x = x + ((cur - min_v) * usable) / (max_v - min_v);
+    int track_y = y + 7;
+
+    if (g_ui_theme == 3) {
+        ui_bevel(x, track_y, w, 4, 1, UI_COL_CL_FACE);
+        ui_bevel(thumb_x, y + 1, 12, 16, 0,
+                 (hov || u->active_id == id) ? UI_COL_CL_LIGHT : UI_COL_CL_FACE);
+    } else {
+        minios_canvas_rect(x, track_y, w, 4, ui_hov());
+        minios_canvas_box(x, track_y, w, 4, ui_bdr());
+        int fill_w = thumb_x - x + 6;
+        if (fill_w > 2)
+            minios_canvas_rect(x + 1, track_y + 1, fill_w - 1, 2, ui_accent());
+        uint32_t tcol = (u->active_id == id || hov) ? UI_COL_ACCENT_HOV : ui_accent();
+        ui_card(thumb_x, y + 2, 12, 14, tcol, UI_COL_WHITE);
+    }
+    return changed;
+}
+
+/* ---- Interactive Vertical Scrollbar (returns 1 when *scroll changes) ---- */
+static inline int ui_scrollbar_v(UiCtx *u, int id, int x, int y, int h,
+                                 int total, int visible, int *scroll) {
+    int w = 16;
+    if (h < 48)
+        return 0;
+    int max_scroll = total - visible;
+    if (max_scroll < 0) max_scroll = 0;
+    if (*scroll < 0) *scroll = 0;
+    if (*scroll > max_scroll) *scroll = max_scroll;
+
+    int btn_h = 16;
+    int track_y = y + btn_h;
+    int track_h = h - btn_h * 2;
+    int thumb_h = track_h;
+    if (total > visible && total > 0) {
+        thumb_h = (track_h * visible) / total;
+        if (thumb_h < 18) thumb_h = 18;
+        if (thumb_h > track_h) thumb_h = track_h;
+    }
+    int thumb_y = track_y;
+    if (max_scroll > 0)
+        thumb_y = track_y + ((*scroll) * (track_h - thumb_h)) / max_scroll;
+
+    int can = ui_ctx_can_interact(u, 0);
+    int hov = can && ui_hit(u->mx, u->my, x, y, w, h);
+    int changed = 0;
+    int up_pressed = 0, dn_pressed = 0;
+
+    if (hov) {
+        u->hot_id = id;
+        if (u->mouse_pressed) {
+            if (u->my < track_y) {
+                if (*scroll > 0) { (*scroll)--; changed = 1; }
+                up_pressed = 1;
+            } else if (u->my >= y + h - btn_h) {
+                if (*scroll < max_scroll) { (*scroll)++; changed = 1; }
+                dn_pressed = 1;
+            } else if (u->my >= thumb_y && u->my < thumb_y + thumb_h) {
+                u->active_id = id;
+                u->drag_anchor = u->my - thumb_y;
+            } else if (u->my < thumb_y) {
+                int ns = *scroll - (visible > 1 ? visible - 1 : 1);
+                if (ns < 0) ns = 0;
+                if (ns != *scroll) { *scroll = ns; changed = 1; }
+            } else {
+                int ns = *scroll + (visible > 1 ? visible - 1 : 1);
+                if (ns > max_scroll) ns = max_scroll;
+                if (ns != *scroll) { *scroll = ns; changed = 1; }
+            }
+        }
+    }
+    if (u->active_id == id && u->mouse_down && max_scroll > 0 && track_h > thumb_h) {
+        int ny = u->my - u->drag_anchor - track_y;
+        int span = track_h - thumb_h;
+        if (ny < 0) ny = 0;
+        if (ny > span) ny = span;
+        int ns = (ny * max_scroll + span / 2) / span;
+        if (ns < 0) ns = 0;
+        if (ns > max_scroll) ns = max_scroll;
+        if (ns != *scroll) {
+            *scroll = ns;
+            changed = 1;
+            thumb_y = track_y + ((*scroll) * span) / max_scroll;
+        }
+    }
+
+    if (g_ui_theme == 3) {
+        minios_canvas_rect(x, track_y, w, track_h, UI_COL_CL_LIGHT);
+        ui_bevel(x, y, w, btn_h, up_pressed, UI_COL_CL_FACE);
+        ui_arrow(x + 8, y + 8, 0, UI_COL_CL_DARK);
+        ui_bevel(x, y + h - btn_h, w, btn_h, dn_pressed, UI_COL_CL_FACE);
+        ui_arrow(x + 8, y + h - btn_h + 8, 1, UI_COL_CL_DARK);
+        if (max_scroll > 0)
+            ui_bevel(x, thumb_y, w, thumb_h, 0, UI_COL_CL_FACE);
+    } else {
+        minios_canvas_rect(x, y, w, h, ui_bg());
+        minios_canvas_rect(x, y, 1, h, ui_div());
+        ui_arrow(x + 8, y + 8, 0, ui_sec());
+        ui_arrow(x + 8, y + h - btn_h + 8, 1, ui_sec());
+        if (max_scroll > 0) {
+            uint32_t tcol = (u->active_id == id || hov) ? ui_accent() : ui_bdr();
+            minios_canvas_rect(x + 3, thumb_y, w - 6, thumb_h, tcol);
+        }
+    }
+    return changed;
+}
+
+/* ---- Interactive Single-Line Textbox (returns 1=Enter, 2=Edited, 0=None) ---- */
+static inline int ui_textbox(UiCtx *u, int id, int x, int y, int w, int h,
+                             char *buf, int cap, const char *placeholder) {
+    if (!buf || cap < 2 || w < 24 || h < 16)
+        return 0;
+    int can = ui_ctx_can_interact(u, 0);
+    int hov = can && ui_hit(u->mx, u->my, x, y, w, h);
+    int len = (int)strlen(buf);
+    int res = 0;
+
+    if (hov) u->hot_id = id;
+    if (can && u->mouse_pressed) {
+        if (hov) {
+            u->focus_id = id;
+            int click_col = (u->mx - (x + 6)) / UI_CHAR_W + u->scroll_x;
+            if (click_col < 0) click_col = 0;
+            if (click_col > len) click_col = len;
+            u->cursor_pos = click_col;
+        } else if (u->focus_id == id) {
+            u->focus_id = 0;
+        }
+    }
+
+    int focused = (u->focus_id == id);
+    if (focused) {
+        if (u->cursor_pos > len) u->cursor_pos = len;
+        if (u->cursor_pos < 0) u->cursor_pos = 0;
+        if (can && u->key != 0) {
+            int k = u->key;
+            if (k == '\r' || k == '\n') {
+                res = 1;
+            } else if (k == '\b' || k == 127) {
+                if (u->cursor_pos > 0) {
+                    memmove(buf + u->cursor_pos - 1, buf + u->cursor_pos,
+                            (size_t)(len - u->cursor_pos + 1));
+                    u->cursor_pos--;
+                    len--;
+                    res = 2;
+                }
+            } else if (k == MINIOS_KEY_DEL) {
+                if (u->cursor_pos < len) {
+                    memmove(buf + u->cursor_pos, buf + u->cursor_pos + 1,
+                            (size_t)(len - u->cursor_pos));
+                    len--;
+                    res = 2;
+                }
+            } else if (k == MINIOS_KEY_LEFT) {
+                if (u->cursor_pos > 0) u->cursor_pos--;
+            } else if (k == MINIOS_KEY_RIGHT) {
+                if (u->cursor_pos < len) u->cursor_pos++;
+            } else if (k == MINIOS_KEY_HOME) {
+                u->cursor_pos = 0;
+            } else if (k == MINIOS_KEY_END) {
+                u->cursor_pos = len;
+            } else if (k >= 32 && k < 127 && len + 1 < cap) {
+                memmove(buf + u->cursor_pos + 1, buf + u->cursor_pos,
+                        (size_t)(len - u->cursor_pos + 1));
+                buf[u->cursor_pos] = (char)k;
+                u->cursor_pos++;
+                len++;
+                res = 2;
+            }
+        }
+    }
+
+    /* Draw frame */
+    if (g_ui_theme == 3) {
+        ui_bevel(x, y, w, h, 1, UI_COL_WHITE);
+    } else {
+        uint32_t bdr = focused ? ui_accent() : (hov ? ui_sec() : ui_bdr());
+        ui_card(x, y, w, h, ui_surf_well(), bdr);
+        if (focused)
+            minios_canvas_rect(x + 1, y + h - 2, w - 2, 1, ui_accent());
+    }
+
+    int vis_chars = (w - 12) / UI_CHAR_W;
+    if (vis_chars < 1) vis_chars = 1;
+    int sx = 0;
+    if (focused) {
+        if (u->cursor_pos < u->scroll_x)
+            u->scroll_x = u->cursor_pos;
+        if (u->cursor_pos > u->scroll_x + vis_chars)
+            u->scroll_x = u->cursor_pos - vis_chars;
+        sx = u->scroll_x;
+    }
+
+    int ty = y + (h - UI_CHAR_H) / 2;
+    if (len == 0 && !focused && placeholder) {
+        ui_text_clip(x + 6, ty, placeholder, w - 12, ui_sec());
+    } else if (len > sx) {
+        char tmp[96];
+        int n = len - sx;
+        if (n > vis_chars) n = vis_chars;
+        if (n > 95) n = 95;
+        memcpy(tmp, buf + sx, (size_t)n);
+        tmp[n] = '\0';
+        minios_canvas_text(x + 6, ty, tmp, ui_pri());
+    }
+
+    if (focused) {
+        int cx = x + 6 + (u->cursor_pos - sx) * UI_CHAR_W;
+        if (cx >= x + 4 && cx <= x + w - 4)
+            minios_canvas_rect(cx, y + 4, 1, h - 8, ui_pri());
+    }
+    return res;
+}
+
+/* ---- Interactive List Row (returns 1=click, 2=double-click, 0=none) ---- */
+static inline int ui_list_row(UiCtx *u, int id, int x, int y, int w, int h,
+                              const char *left, const char *right, int selected) {
+    int can = ui_ctx_can_interact(u, 0);
+    int hov = can && ui_hit(u->mx, u->my, x, y, w, h);
+    int res = 0;
+    if (hov) {
+        u->hot_id = id;
+        if (u->mouse_pressed) {
+            if (u->last_click_id == id && (u->frame_ms - u->last_click_ms) < 400u) {
+                res = 2;
+                u->last_click_id = 0;
+            } else {
+                res = 1;
+                u->last_click_id = id;
+                u->last_click_ms = u->frame_ms;
+            }
+        }
+    }
+
+    if (selected)
+        minios_canvas_rect(x, y, w, h, ui_sel_bg());
+    else if (hov)
+        minios_canvas_rect(x, y, w, h, ui_hov());
+
+    int ty = y + (h - UI_CHAR_H) / 2;
+    int rw = 0;
+    if (right && right[0]) {
+        rw = (int)strlen(right) * UI_CHAR_W + 10;
+        minios_canvas_text(x + w - rw + 4, ty, right,
+                           selected ? ui_sel_fg() : ui_sec());
+    }
+    if (left)
+        ui_text_clip(x + 8, ty, left, w - rw - 14,
+                     selected ? ui_sel_fg() : ui_pri());
+    return res;
+}
+
+/* ---- Interactive Dropdown (Combo Box) ----
+ * Call ui_dropdown() in layout order, then call ui_dropdown_popup() at the end
+ * of the frame (before ui_ctx_end_frame) so the menu renders on top.
+ */
+static inline void ui_dropdown(UiCtx *u, int id, int x, int y, int w, int h,
+                               const char *const *items, int count, int *selected) {
+    int open = (u->open_popup_id == id);
+    int can = (!u->modal_active && (u->open_popup_id == 0 || open));
+    int hov = can && ui_hit(u->mx, u->my, x, y, w, h);
+    if (hov) {
+        u->hot_id = id;
+        if (u->mouse_pressed) {
+            u->open_popup_id = open ? 0 : id;
+            u->focus_id = id;
+        }
+    }
+
+    int btn_w = 18;
+    if (g_ui_theme == 3) {
+        ui_bevel(x, y, w, h, 1, UI_COL_WHITE);
+        ui_bevel(x + w - btn_w - 2, y + 2, btn_w, h - 4, open ? 1 : 0, UI_COL_CL_FACE);
+        ui_arrow(x + w - btn_w / 2 - 2, y + h / 2, 1, UI_COL_CL_DARK);
+    } else {
+        ui_card(x, y, w, h, ui_surf_well(), (open || hov) ? ui_accent() : ui_bdr());
+        ui_arrow(x + w - 10, y + h / 2, 1, ui_sec());
+    }
+    if (items && *selected >= 0 && *selected < count)
+        ui_text_clip(x + 6, y + (h - UI_CHAR_H) / 2, items[*selected],
+                     w - btn_w - 12, ui_pri());
+}
+
+static inline int ui_dropdown_popup(UiCtx *u, int id, int x, int y, int w,
+                                    int item_h, const char *const *items,
+                                    int count, int *selected) {
+    if (u->open_popup_id != id || !items || count <= 0)
+        return 0;
+    int ph = count * item_h + 4;
+    int py = y;
+    if (py + ph > u->h - 4 && y - ph > 4)
+        py = y - ph;
+
+    if (g_ui_theme == 3) {
+        minios_canvas_rect(x, py, w, ph, UI_COL_WHITE);
+        minios_canvas_box(x, py, w, ph, UI_COL_CL_DARK);
+    } else {
+        ui_card(x, py, w, ph, ui_surf_well(), ui_accent());
+    }
+
+    int changed = 0;
+    int in_popup = ui_hit(u->mx, u->my, x, py, w, ph);
+    for (int i = 0; i < count; i++) {
+        int iy = py + 2 + i * item_h;
+        int ihov = ui_hit(u->mx, u->my, x + 2, iy, w - 4, item_h);
+        int isel = (i == *selected);
+        if (ihov) {
+            minios_canvas_rect(x + 2, iy, w - 4, item_h, ui_sel_bg());
+            ui_text_clip(x + 8, iy + (item_h - UI_CHAR_H) / 2, items[i],
+                         w - 14, ui_sel_fg());
+            if (u->mouse_pressed) {
+                if (*selected != i) {
+                    *selected = i;
+                    changed = 1;
+                }
+                u->open_popup_id = 0;
+            }
+        } else {
+            if (isel)
+                minios_canvas_rect(x + 2, iy, w - 4, item_h, ui_hov());
+            ui_text_clip(x + 8, iy + (item_h - UI_CHAR_H) / 2, items[i],
+                         w - 14, ui_pri());
+        }
+    }
+    if (u->mouse_pressed && !in_popup && u->hot_id != id)
+        u->open_popup_id = 0;
+    if (u->key == MINIOS_KEY_ESC)
+        u->open_popup_id = 0;
+    return changed;
+}
+
+/* ---- Modal Confirm / Alert Dialog ----
+ * Call at the end of frame when active. Sets u->modal_active = 1.
+ * Returns: 1 = OK/Enter, -1 = Cancel/Esc, 0 = still open.
+ */
+static inline int ui_modal_confirm(UiCtx *u, int id, const char *title,
+                                   const char *line1, const char *line2,
+                                   const char *ok_label, const char *cancel_label) {
+    u->modal_active = 1;
+    int mw = 344;
+    int mh = (line2 && line2[0]) ? 122 : 106;
+    if (mw > u->w - 24) mw = u->w - 24;
+    int mx = (u->w - mw) / 2;
+    int my = (u->h - mh) / 2;
+
+    /* Drop shadow */
+    minios_canvas_rect(mx + 4, my + 4, mw, mh, UI_COL_CL_DARK);
+
+    if (g_ui_theme == 3) {
+        ui_bevel(mx, my, mw, mh, 0, UI_COL_CL_FACE);
+        minios_canvas_rect(mx + 3, my + 3, mw - 6, 20, UI_COL_CL_NAVY);
+        ui_text_clip(mx + 8, my + 9, title ? title : "Dialog", mw - 20, UI_COL_WHITE);
+    } else {
+        ui_card(mx, my, mw, mh, ui_surf(), ui_accent());
+        minios_canvas_rect(mx, my, mw, 3, ui_accent());
+        ui_text_clip(mx + 14, my + 10, title ? title : "Dialog", mw - 28, ui_pri());
+        ui_divider(mx + 12, my + 25, mw - 24);
+    }
+
+    int ty = my + 34;
+    if (line1 && line1[0])
+        ui_text_clip(mx + 14, ty, line1, mw - 28, ui_pri());
+    if (line2 && line2[0])
+        ui_text_clip(mx + 14, ty + 16, line2, mw - 28, ui_sec());
+
+    int by = my + mh - 34;
+    int res = 0;
+    if (cancel_label && cancel_label[0]) {
+        if (ui_btn_ex(u, id + 1, mx + mw - 176, by, 78, 24, ok_label ? ok_label : "OK", 1, 1))
+            res = 1;
+        if (ui_btn_ex(u, id + 2, mx + mw - 90, by, 78, 24, cancel_label, 0, 1))
+            res = -1;
+    } else {
+        if (ui_btn_ex(u, id + 1, mx + mw - 90, by, 78, 24, ok_label ? ok_label : "OK", 1, 1))
+            res = 1;
+    }
+    if (u->key == '\r' || u->key == '\n') res = 1;
+    if (u->key == MINIOS_KEY_ESC) res = -1;
+    return res;
+}
+
+
+/* ---- Tiny integer formatter (no sprintf needed) ---- */
+static inline void ui_fmt_i32(char *out, int v) {
+    char tmp[16];
+    int n = 0, neg = 0, p = 0;
+    if (v < 0) { neg = 1; v = -v; }
+    if (v == 0) { out[0] = '0'; out[1] = '\0'; return; }
+    while (v > 0 && n < 14) {
+        tmp[n++] = (char)('0' + (v % 10));
+        v /= 10;
+    }
+    if (neg) out[p++] = '-';
+    while (n > 0) out[p++] = tmp[--n];
+    out[p] = '\0';
+}
+
+/* ---- Interactive Numeric SpinBox (returns 1 when *val changes) ---- */
+static inline int ui_spinbox(UiCtx *u, int id, int x, int y, int w, int h,
+                             int min_v, int max_v, int step, int *val) {
+    if (w < 48 || h < 18 || step <= 0)
+        return 0;
+    if (*val < min_v) *val = min_v;
+    if (*val > max_v) *val = max_v;
+
+    int bw = 18;
+    int can = ui_ctx_can_interact(u, 0);
+    int dec_x = x + w - bw * 2;
+    int inc_x = x + w - bw;
+    int hov_dec = can && ui_hit(u->mx, u->my, dec_x, y, bw, h);
+    int hov_inc = can && ui_hit(u->mx, u->my, inc_x, y, bw, h);
+    int changed = 0;
+
+    if (hov_dec) {
+        u->hot_id = id;
+        if (u->mouse_pressed) u->active_id = id * 2;
+    } else if (hov_inc) {
+        u->hot_id = id;
+        if (u->mouse_pressed) u->active_id = id * 2 + 1;
+    }
+
+    int prs_dec = (u->active_id == id * 2 && hov_dec && u->mouse_down);
+    int prs_inc = (u->active_id == id * 2 + 1 && hov_inc && u->mouse_down);
+
+    if (u->active_id == id * 2 && u->mouse_released && hov_dec) {
+        int nv = *val - step;
+        if (nv < min_v) nv = min_v;
+        if (nv != *val) { *val = nv; changed = 1; }
+    }
+    if (u->active_id == id * 2 + 1 && u->mouse_released && hov_inc) {
+        int nv = *val + step;
+        if (nv > max_v) nv = max_v;
+        if (nv != *val) { *val = nv; changed = 1; }
+    }
+
+    int field_w = w - bw * 2;
+    if (g_ui_theme == 3) {
+        ui_bevel(x, y, field_w, h, 1, UI_COL_WHITE);
+        ui_bevel(dec_x, y, bw, h, prs_dec, hov_dec ? UI_COL_CL_LIGHT : UI_COL_CL_FACE);
+        ui_bevel(inc_x, y, bw, h, prs_inc, hov_inc ? UI_COL_CL_LIGHT : UI_COL_CL_FACE);
+        minios_canvas_text(dec_x + 5 + (prs_dec ? 1 : 0), y + (h - UI_CHAR_H) / 2 + (prs_dec ? 1 : 0), "-", UI_COL_CL_DARK);
+        minios_canvas_text(inc_x + 5 + (prs_inc ? 1 : 0), y + (h - UI_CHAR_H) / 2 + (prs_inc ? 1 : 0), "+", UI_COL_CL_DARK);
+    } else {
+        ui_card(x, y, w, h, ui_surf_well(), (hov_dec || hov_inc) ? ui_accent() : ui_bdr());
+        minios_canvas_rect(dec_x, y + 1, 1, h - 2, ui_div());
+        minios_canvas_rect(inc_x, y + 1, 1, h - 2, ui_div());
+        if (prs_dec) minios_canvas_rect(dec_x + 1, y + 1, bw - 1, h - 2, ui_sel_bg());
+        else if (hov_dec) minios_canvas_rect(dec_x + 1, y + 1, bw - 1, h - 2, ui_hov());
+        if (prs_inc) minios_canvas_rect(inc_x + 1, y + 1, bw - 2, h - 2, ui_sel_bg());
+        else if (hov_inc) minios_canvas_rect(inc_x + 1, y + 1, bw - 2, h - 2, ui_hov());
+        minios_canvas_text(dec_x + 5, y + (h - UI_CHAR_H) / 2, "-", ui_pri());
+        minios_canvas_text(inc_x + 5, y + (h - UI_CHAR_H) / 2, "+", ui_pri());
+    }
+
+    char nbuf[16];
+    ui_fmt_i32(nbuf, *val);
+    ui_text_clip(x + 6, y + (h - UI_CHAR_H) / 2, nbuf, field_w - 10, ui_pri());
+    return changed;
+}
+
+/* ---- Interactive Horizontal Scrollbar (returns 1 when *scroll changes) ---- */
+static inline int ui_scrollbar_h(UiCtx *u, int id, int x, int y, int w,
+                                 int total, int visible, int *scroll) {
+    int h = 16;
+    if (w < 48)
+        return 0;
+    int max_scroll = total - visible;
+    if (max_scroll < 0) max_scroll = 0;
+    if (*scroll < 0) *scroll = 0;
+    if (*scroll > max_scroll) *scroll = max_scroll;
+
+    int btn_w = 16;
+    int track_x = x + btn_w;
+    int track_w = w - btn_w * 2;
+    int thumb_w = track_w;
+    if (total > visible && total > 0) {
+        thumb_w = (track_w * visible) / total;
+        if (thumb_w < 18) thumb_w = 18;
+        if (thumb_w > track_w) thumb_w = track_w;
+    }
+    int thumb_x = track_x;
+    if (max_scroll > 0)
+        thumb_x = track_x + ((*scroll) * (track_w - thumb_w)) / max_scroll;
+
+    int can = ui_ctx_can_interact(u, 0);
+    int hov = can && ui_hit(u->mx, u->my, x, y, w, h);
+    int changed = 0;
+    int lf_pressed = 0, rt_pressed = 0;
+
+    if (hov) {
+        u->hot_id = id;
+        if (u->mouse_pressed) {
+            if (u->mx < track_x) {
+                if (*scroll > 0) { (*scroll)--; changed = 1; }
+                lf_pressed = 1;
+            } else if (u->mx >= x + w - btn_w) {
+                if (*scroll < max_scroll) { (*scroll)++; changed = 1; }
+                rt_pressed = 1;
+            } else if (u->mx >= thumb_x && u->mx < thumb_x + thumb_w) {
+                u->active_id = id;
+                u->drag_anchor = u->mx - thumb_x;
+            } else if (u->mx < thumb_x) {
+                int ns = *scroll - (visible > 1 ? visible - 1 : 1);
+                if (ns < 0) ns = 0;
+                if (ns != *scroll) { *scroll = ns; changed = 1; }
+            } else {
+                int ns = *scroll + (visible > 1 ? visible - 1 : 1);
+                if (ns > max_scroll) ns = max_scroll;
+                if (ns != *scroll) { *scroll = ns; changed = 1; }
+            }
+        }
+    }
+    if (u->active_id == id && u->mouse_down && max_scroll > 0 && track_w > thumb_w) {
+        int nx = u->mx - u->drag_anchor - track_x;
+        int span = track_w - thumb_w;
+        if (nx < 0) nx = 0;
+        if (nx > span) nx = span;
+        int ns = (nx * max_scroll + span / 2) / span;
+        if (ns < 0) ns = 0;
+        if (ns > max_scroll) ns = max_scroll;
+        if (ns != *scroll) {
+            *scroll = ns;
+            changed = 1;
+            thumb_x = track_x + ((*scroll) * span) / max_scroll;
+        }
+    }
+
+    if (g_ui_theme == 3) {
+        minios_canvas_rect(track_x, y, track_w, h, UI_COL_CL_LIGHT);
+        ui_bevel(x, y, btn_w, h, lf_pressed, UI_COL_CL_FACE);
+        ui_arrow(x + 8, y + 8, 2, UI_COL_CL_DARK);
+        ui_bevel(x + w - btn_w, y, btn_w, h, rt_pressed, UI_COL_CL_FACE);
+        ui_arrow(x + w - btn_w + 8, y + 8, 3, UI_COL_CL_DARK);
+        if (max_scroll > 0)
+            ui_bevel(thumb_x, y, thumb_w, h, 0, UI_COL_CL_FACE);
+    } else {
+        minios_canvas_rect(x, y, w, h, ui_bg());
+        minios_canvas_rect(x, y, w, 1, ui_div());
+        ui_arrow(x + 8, y + 8, 2, ui_sec());
+        ui_arrow(x + w - btn_w + 8, y + 8, 3, ui_sec());
+        if (max_scroll > 0) {
+            uint32_t tcol = (u->active_id == id || hov) ? ui_accent() : ui_bdr();
+            minios_canvas_rect(thumb_x, y + 3, thumb_w, h - 6, tcol);
+        }
+    }
+    return changed;
+}
+
+/* ---- Multi-Column Table Header & Interactive Row ---- */
+static inline void ui_table_header(int x, int y, int w, int h,
+                                   const char *const *cols, const int *col_w,
+                                   int ncols) {
+    if (g_ui_theme == 3) {
+        minios_canvas_rect(x, y, w, h, UI_COL_CL_FACE);
+        int cx = x;
+        for (int i = 0; i < ncols; i++) {
+            int cw = col_w[i];
+            if (cx + cw > x + w) cw = x + w - cx;
+            if (cw <= 2) break;
+            ui_bevel_thin(cx, y, cw, h, 0, UI_COL_CL_FACE);
+            ui_text_clip(cx + 6, y + (h - UI_CHAR_H) / 2, cols[i], cw - 10, UI_COL_CL_DARK);
+            cx += cw;
+        }
+        if (cx < x + w)
+            ui_bevel_thin(cx, y, x + w - cx, h, 0, UI_COL_CL_FACE);
+    } else {
+        minios_canvas_rect(x, y, w, h, ui_bg());
+        minios_canvas_rect(x, y + h - 1, w, 1, ui_bdr());
+        int cx = x;
+        for (int i = 0; i < ncols; i++) {
+            int cw = col_w[i];
+            if (cx + cw > x + w) cw = x + w - cx;
+            if (cw <= 2) break;
+            ui_text_clip(cx + 6, y + (h - UI_CHAR_H) / 2, cols[i], cw - 10, ui_sec());
+            if (i + 1 < ncols)
+                minios_canvas_rect(cx + cw - 1, y + 4, 1, h - 8, ui_div());
+            cx += cw;
+        }
+    }
+}
+
+static inline int ui_table_row(UiCtx *u, int id, int x, int y, int w, int h,
+                               const char *const *cells, const int *col_w,
+                               int ncols, int selected) {
+    int can = ui_ctx_can_interact(u, 0);
+    int hov = can && ui_hit(u->mx, u->my, x, y, w, h);
+    int res = 0;
+    if (hov) {
+        u->hot_id = id;
+        if (u->mouse_pressed) {
+            if (u->last_click_id == id && (u->frame_ms - u->last_click_ms) < 400u) {
+                res = 2;
+                u->last_click_id = 0;
+            } else {
+                res = 1;
+                u->last_click_id = id;
+                u->last_click_ms = u->frame_ms;
+            }
+        }
+    }
+
+    if (selected)
+        minios_canvas_rect(x, y, w, h, ui_sel_bg());
+    else if (hov)
+        minios_canvas_rect(x, y, w, h, ui_hov());
+
+    int cx = x;
+    int ty = y + (h - UI_CHAR_H) / 2;
+    for (int i = 0; i < ncols; i++) {
+        int cw = col_w[i];
+        if (cx + cw > x + w) cw = x + w - cx;
+        if (cw <= 2) break;
+        uint32_t fg = selected ? ui_sel_fg() : (i == 0 ? ui_pri() : ui_sec());
+        if (cells[i])
+            ui_text_clip(cx + 6, ty, cells[i], cw - 10, fg);
+        cx += cw;
+    }
+    return res;
+}
+
+/* ---- Draggable Vertical Split-Pane Handle (returns 1 when *split_x moves) ---- */
+static inline int ui_splitter_v(UiCtx *u, int id, int y, int h,
+                                int min_x, int max_x, int *split_x) {
+    int sx = *split_x;
+    if (sx < min_x) sx = min_x;
+    if (sx > max_x) sx = max_x;
+    int can = ui_ctx_can_interact(u, 0);
+    int hov = can && ui_hit(u->mx, u->my, sx - 2, y, 6, h);
+    int changed = 0;
+
+    if (hov) {
+        u->hot_id = id;
+        if (u->mouse_pressed) u->active_id = id;
+    }
+    if (u->active_id == id && u->mouse_down) {
+        int nx = u->mx;
+        if (nx < min_x) nx = min_x;
+        if (nx > max_x) nx = max_x;
+        if (nx != *split_x) {
+            *split_x = nx;
+            sx = nx;
+            changed = 1;
+        }
+    }
+
+    int act = (u->active_id == id);
+    if (g_ui_theme == 3) {
+        ui_bevel_thin(sx - 1, y, 4, h, act, UI_COL_CL_FACE);
+    } else {
+        uint32_t col = (act || hov) ? ui_accent() : ui_div();
+        minios_canvas_rect(sx, y, (act || hov) ? 2 : 1, h, col);
+        /* Center grip dots */
+        int gy = y + h / 2 - 6;
+        for (int i = 0; i < 3; i++)
+            minios_canvas_rect(sx - 1, gy + i * 5, 3, 2, (act || hov) ? ui_accent() : ui_sec());
+    }
+    return changed;
+}
+
+/* ---- Top Menu Bar + Drop-down Menu Popup ----
+ * Call ui_menubar() at top of window; pass base_id (uses base_id + 0..count-1).
+ * Call ui_menu_popup() at the end of frame for the active menu; returns clicked
+ * item index (0..item_count-1) or -1 if none clicked.
+ * Items starting with "---" render as horizontal separators.
+ * Items containing '\t' (e.g. "Save\tCtrl+S") right-align the shortcut hint.
+ */
+static inline int ui_menubar(UiCtx *u, int base_id, int x, int y, int w, int h,
+                             const char *const *titles, int count, int *out_x) {
+    if (g_ui_theme == 3) {
+        minios_canvas_rect(x, y, w, h, UI_COL_CL_FACE);
+        minios_canvas_rect(x, y + h - 1, w, 1, UI_COL_CL_SHADOW);
+    } else {
+        minios_canvas_rect(x, y, w, h, ui_surf());
+        minios_canvas_rect(x, y + h - 1, w, 1, ui_bdr());
+    }
+
+    int any_open = (u->open_popup_id >= base_id && u->open_popup_id < base_id + count);
+    int cx = x + 4;
+    for (int i = 0; i < count; i++) {
+        int id = base_id + i;
+        int tw = (int)strlen(titles[i]) * UI_CHAR_W + 16;
+        if (out_x) out_x[i] = cx;
+        int open = (u->open_popup_id == id);
+        int can = (!u->modal_active && (u->open_popup_id == 0 || any_open));
+        int hov = can && ui_hit(u->mx, u->my, cx, y + 1, tw, h - 2);
+        if (hov) {
+            u->hot_id = id;
+            if (u->mouse_pressed)
+                u->open_popup_id = open ? 0 : id;
+            else if (any_open && !open)
+                u->open_popup_id = id;
+        }
+        open = (u->open_popup_id == id);
+        if (open) {
+            minios_canvas_rect(cx, y + 1, tw, h - 2, ui_sel_bg());
+            minios_canvas_text(cx + 8, y + (h - UI_CHAR_H) / 2, titles[i], ui_sel_fg());
+        } else if (hov) {
+            if (g_ui_theme == 3)
+                ui_bevel_thin(cx, y + 1, tw, h - 2, 0, UI_COL_CL_FACE);
+            else
+                minios_canvas_rect(cx, y + 1, tw, h - 2, ui_hov());
+            minios_canvas_text(cx + 8, y + (h - UI_CHAR_H) / 2, titles[i], ui_pri());
+        } else {
+            minios_canvas_text(cx + 8, y + (h - UI_CHAR_H) / 2, titles[i], ui_pri());
+        }
+        cx += tw + 2;
+    }
+    if (u->open_popup_id >= base_id && u->open_popup_id < base_id + count)
+        return u->open_popup_id - base_id;
+    return -1;
+}
+
+static inline int ui_menu_popup(UiCtx *u, int id, int x, int y, int w,
+                                const char *const *items, int count) {
+    if (u->open_popup_id != id || !items || count <= 0)
+        return -1;
+    int item_h = 22;
+    int sep_h = 7;
+    int ph = 6;
+    for (int i = 0; i < count; i++)
+        ph += (items[i][0] == '-' && items[i][1] == '-' && items[i][2] == '-') ? sep_h : item_h;
+    if (x + w > u->w - 4) x = u->w - w - 4;
+    if (x < 4) x = 4;
+
+    /* Drop shadow + frame */
+    minios_canvas_rect(x + 3, y + 3, w, ph, UI_COL_CL_DARK);
+    if (g_ui_theme == 3)
+        ui_bevel(x, y, w, ph, 0, UI_COL_CL_FACE);
+    else
+        ui_card(x, y, w, ph, ui_surf(), ui_bdr());
+
+    int clicked = -1;
+    int in_popup = ui_hit(u->mx, u->my, x, y, w, ph);
+    int iy = y + 3;
+    for (int i = 0; i < count; i++) {
+        const char *it = items[i];
+        if (it[0] == '-' && it[1] == '-' && it[2] == '-') {
+            ui_divider(x + 6, iy + 3, w - 12);
+            iy += sep_h;
+            continue;
+        }
+        int ihov = ui_hit(u->mx, u->my, x + 3, iy, w - 6, item_h);
+        if (ihov) {
+            minios_canvas_rect(x + 3, iy, w - 6, item_h, ui_sel_bg());
+            if (u->mouse_pressed) {
+                clicked = i;
+                u->open_popup_id = 0;
+            }
+        }
+        uint32_t lfg = ihov ? ui_sel_fg() : ui_pri();
+        uint32_t rfg = ihov ? ui_sel_fg() : ui_sec();
+        const char *tab = strchr(it, '\t');
+        int ty = iy + (item_h - UI_CHAR_H) / 2;
+        if (tab) {
+            char lbuf[48];
+            int ln = (int)(tab - it);
+            if (ln > 47) ln = 47;
+            memcpy(lbuf, it, (size_t)ln);
+            lbuf[ln] = '\0';
+            const char *hint = tab + 1;
+            int rw = (int)strlen(hint) * UI_CHAR_W + 8;
+            ui_text_clip(x + 10, ty, lbuf, w - rw - 16, lfg);
+            minios_canvas_text(x + w - rw - 2, ty, hint, rfg);
+        } else {
+            ui_text_clip(x + 10, ty, it, w - 20, lfg);
+        }
+        iy += item_h;
+    }
+    if (u->mouse_pressed && !in_popup && u->hot_id != id)
+        u->open_popup_id = 0;
+    if (u->key == MINIOS_KEY_ESC)
+        u->open_popup_id = 0;
+    return clicked;
+}
+
+/* ---- Modal Text Prompt Dialog (Save As / Rename / New File) ----
+ * Returns: 1 = OK/Enter, -1 = Cancel/Esc, 0 = still open.
+ */
+static inline int ui_modal_prompt(UiCtx *u, int id, const char *title,
+                                  const char *prompt, char *buf, int cap,
+                                  const char *ok_label, const char *cancel_label) {
+    u->modal_active = 1;
+    int mw = 340;
+    int mh = 128;
+    if (mw > u->w - 24) mw = u->w - 24;
+    int mx = (u->w - mw) / 2;
+    int my = (u->h - mh) / 2;
+
+    minios_canvas_rect(mx + 4, my + 4, mw, mh, UI_COL_CL_DARK);
+    if (g_ui_theme == 3) {
+        ui_bevel(mx, my, mw, mh, 0, UI_COL_CL_FACE);
+        minios_canvas_rect(mx + 3, my + 3, mw - 6, 20, UI_COL_CL_NAVY);
+        ui_text_clip(mx + 8, my + 9, title ? title : "Input", mw - 20, UI_COL_WHITE);
+    } else {
+        ui_card(mx, my, mw, mh, ui_surf(), ui_accent());
+        minios_canvas_rect(mx, my, mw, 3, ui_accent());
+        ui_text_clip(mx + 14, my + 10, title ? title : "Input", mw - 28, ui_pri());
+        ui_divider(mx + 12, my + 25, mw - 24);
+    }
+
+    if (prompt && prompt[0])
+        ui_text_clip(mx + 14, my + 34, prompt, mw - 28, ui_pri());
+
+    /* Force focus onto prompt textbox while open */
+    int tb_id = id + 3;
+    if (u->focus_id != tb_id) {
+        u->focus_id = tb_id;
+        u->cursor_pos = (int)strlen(buf);
+    }
+    /* Temporarily allow textbox to receive input inside modal */
+    u->modal_active = 0;
+    int tb_res = ui_textbox(u, tb_id, mx + 14, my + 50, mw - 28, 24, buf, cap, "");
+    u->modal_active = 1;
+
+    int by = my + mh - 34;
+    int res = 0;
+    if (ui_btn_ex(u, id + 1, mx + mw - 176, by, 78, 24, ok_label ? ok_label : "OK", 1, 1))
+        res = 1;
+    if (ui_btn_ex(u, id + 2, mx + mw - 90, by, 78, 24, cancel_label ? cancel_label : "Cancel", 0, 1))
+        res = -1;
+    if (tb_res == 1) res = 1;
+    if (u->key == MINIOS_KEY_ESC) res = -1;
+    return res;
+}
+
+#endif /* MINIOS_SDK_UI_KIT_H */

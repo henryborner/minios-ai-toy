@@ -2860,7 +2860,7 @@ static void window_frame(int id) {
         return;
     }
     if (UI_HI) {
-        int is_dark = (console_index_for_window(id) >= 0 && term_dark);
+        int is_dark = (desktop_theme == 1) || (console_index_for_window(id) >= 0 && term_dark);
         u8 tb_bg = is_dark ? COL_DARK_CARD : COL_CARD_SURF;
         u8 body_bg = is_dark ? COL_DARK_WIN : COL_CARD_BG;
         u8 bdr = active ? COL_ACCENT : (is_dark ? COL_DARK_BDR : COL_BORDER);
@@ -3426,17 +3426,24 @@ static void draw_menu(void) {
         return;
     }
     if (UI_HI) {
+        int dm = (desktop_theme == 1);
+        u8 bg = dm ? COL_DARK_CARD : COL_CARD_SURF;
+        u8 hbg = dm ? COL_DARK_WIN : COL_CARD_BG;
+        u8 bdr = dm ? COL_DARK_BDR : COL_BORDER;
+        u8 sep = dm ? COL_DARK_BDR : COL_BORDER_IN;
+        u8 fg = dm ? 15 : COL_TEXT_PRI;
+        u8 hovbg = dm ? COL_TB_ACT : COL_ACCENT_SOFT;
         draw_shadow(MENU_X, MENU_Y, MENU_W, MENU_H);
-        draw_card(MENU_X, MENU_Y, MENU_W, MENU_H, COL_CARD_SURF, COL_BORDER);
-        fill_rect(MENU_X + 1, MENU_Y + 1, MENU_W - 2, MENU_HDR_H - 1, COL_CARD_BG);
-        fill_rect(MENU_X + 1, MENU_Y + MENU_HDR_H, MENU_W - 2, 1, COL_BORDER_IN);
-        draw_minios_logo(MENU_X + 13, MENU_Y + 11, 12, 11, COL_ACCENT);
-        text(MENU_X + 34, MENU_Y + 9, "MiniOS 2.0", COL_TEXT_PRI);
+        draw_card(MENU_X, MENU_Y, MENU_W, MENU_H, bg, bdr);
+        fill_rect(MENU_X + 1, MENU_Y + 1, MENU_W - 2, MENU_HDR_H - 1, hbg);
+        fill_rect(MENU_X + 1, MENU_Y + MENU_HDR_H, MENU_W - 2, 1, sep);
+        draw_minios_logo(MENU_X + 13, MENU_Y + 11, 12, 11, dm ? COL_ACCENT_HOV : COL_ACCENT);
+        text(MENU_X + 34, MENU_Y + 9, "MiniOS 2.0", fg);
 
         for (int i = 0; i < MENU_ITEMS; i++) {
             int iy = MENU_Y + MENU_HDR_H + 6 + i * MENU_ITEM_H;
             if (i == 7 || i == 9)
-                fill_rect(MENU_X + 10, iy - 1, MENU_W - 20, 1, COL_BORDER_IN);
+                fill_rect(MENU_X + 10, iy - 1, MENU_W - 20, 1, sep);
             int hov = inside(pointer_x, pointer_y, MENU_X + 6, iy, MENU_W - 12, MENU_ITEM_H);
             int hit = HIT_MENU_BASE + i;
             if (is_pressed(hit)) {
@@ -3444,12 +3451,12 @@ static void draw_menu(void) {
                 fill_rect(MENU_X + 14, iy + 9, 10, 10, 15);
                 text(MENU_X + 34, iy + 6, items[i], 15);
             } else if (hov) {
-                fill_rect(MENU_X + 6, iy, MENU_W - 12, MENU_ITEM_H, COL_ACCENT_SOFT);
+                fill_rect(MENU_X + 6, iy, MENU_W - 12, MENU_ITEM_H, hovbg);
                 fill_rect(MENU_X + 14, iy + 9, 10, 10, mcols[i]);
-                text(MENU_X + 34, iy + 6, items[i], COL_TEXT_PRI);
+                text(MENU_X + 34, iy + 6, items[i], fg);
             } else {
                 fill_rect(MENU_X + 14, iy + 9, 10, 10, mcols[i]);
-                text(MENU_X + 34, iy + 6, items[i], COL_TEXT_PRI);
+                text(MENU_X + 34, iy + 6, items[i], fg);
             }
         }
         return;
@@ -3720,21 +3727,27 @@ static void draw_context(void) {
     int h = ctx_height();
     int ih = CTX_ITEM_H;
     if (UI_HI) {
+        int dm = (desktop_theme == 1);
+        u8 bg = dm ? COL_DARK_CARD : COL_CARD_SURF;
+        u8 bdr = dm ? COL_DARK_BDR : COL_BORDER;
+        u8 sep = dm ? COL_DARK_BDR : COL_BORDER_IN;
+        u8 fg = dm ? 15 : COL_TEXT_PRI;
+        u8 hovbg = dm ? COL_TB_ACT : COL_ACCENT_SOFT;
         draw_shadow(ctx_x, ctx_y, w, h);
-        draw_card(ctx_x, ctx_y, w, h, COL_CARD_SURF, COL_BORDER);
+        draw_card(ctx_x, ctx_y, w, h, bg, bdr);
         for (int i = 0; i < ctx_count; i++) {
             int iy = ctx_y + 4 + i * ih;
             if (ctx_target < 0 && (i == 2 || i == 5 || i == 8))
-                fill_rect(ctx_x + 10, iy - 1, w - 20, 1, COL_BORDER_IN);
+                fill_rect(ctx_x + 10, iy - 1, w - 20, 1, sep);
             int hit = HIT_CTX_BASE + i;
             if (is_pressed(hit)) {
                 fill_rect(ctx_x + 4, iy, w - 8, ih, COL_ACCENT);
                 text(ctx_x + 14, iy + 5, ctx_label(i), 15);
             } else if (inside(pointer_x, pointer_y, ctx_x + 4, iy, w - 8, ih)) {
-                fill_rect(ctx_x + 4, iy, w - 8, ih, COL_ACCENT_SOFT);
-                text(ctx_x + 14, iy + 5, ctx_label(i), COL_TEXT_PRI);
+                fill_rect(ctx_x + 4, iy, w - 8, ih, hovbg);
+                text(ctx_x + 14, iy + 5, ctx_label(i), fg);
             } else {
-                text(ctx_x + 14, iy + 5, ctx_label(i), COL_TEXT_PRI);
+                text(ctx_x + 14, iy + 5, ctx_label(i), fg);
             }
         }
         return;
