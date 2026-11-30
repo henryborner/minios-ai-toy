@@ -151,6 +151,7 @@ void minios_reboot(void);
 void minios_halt(void);
 void minios_shutdown(void);
 int minios_theme(int dark);
+int minios_get_theme(void);
 int minios_open_win(int which);
 int minios_new_console(void);
 int minios_console_size(int *cols, int *rows);

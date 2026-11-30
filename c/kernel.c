@@ -6945,6 +6945,9 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
             machine_halt();
         } else if (op == 8) {
             machine_shutdown();
+        } else if (op == 9) {
+            extern int gui_get_desktop_theme(void);
+            r = gui_get_desktop_theme();
         } else if (op == 3) {
             gui_theme((int)a1);
             r = 0;

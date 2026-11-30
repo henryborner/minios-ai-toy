@@ -773,6 +773,29 @@ static void sunken_box(int x, int y, int w, int h) {
     fill_rect(x + w - 2, y + 1, 1, h - 2, 15);
 }
 
+static void classic_bevel(int x, int y, int w, int h, int sunken) {
+    if (w < 4 || h < 4) return;
+    if (vbe_bpp == 32 && fb32) {
+        u32 face = 0x00C0C0C0u;
+        u32 tl1 = sunken ? 0x00808080u : 0x00FFFFFFu;
+        u32 tl2 = sunken ? 0x00000000u : 0x00DFDFDFu;
+        u32 br1 = sunken ? 0x00FFFFFFu : 0x00000000u;
+        u32 br2 = sunken ? 0x00DFDFDFu : 0x00808080u;
+        fill_rect32(x, y, w, h, face);
+        fill_rect32(x, y, w, 1, tl1);
+        fill_rect32(x, y, 1, h, tl1);
+        fill_rect32(x + 1, y + 1, w - 2, 1, tl2);
+        fill_rect32(x + 1, y + 1, 1, h - 2, tl2);
+        fill_rect32(x, y + h - 1, w, 1, br1);
+        fill_rect32(x + w - 1, y, 1, h, br1);
+        fill_rect32(x + 1, y + h - 2, w - 2, 1, br2);
+        fill_rect32(x + w - 2, y + 1, 1, h - 2, br2);
+        return;
+    }
+    if (sunken) sunken_box(x, y, w, h);
+    else raise_box_col(x, y, w, h, 7);
+}
+
 static inline void copy_span(u8 *dst, const u8 *src, int bytes) {
     if (bytes >= 16 && (bytes & 3) == 0) {
         u32 *d = (u32 *)dst;
@@ -2274,7 +2297,9 @@ int gui_kdiag(int cid, const char *line) {
     } else if (streq(line, "theme midnight")) {
         gui_theme(1); gui_desktop_theme(1); term_puts(c, "Theme: Midnight Dark\n");
     } else if (streq(line, "theme amber")) {
-        gui_theme(0); gui_desktop_theme(2); term_puts(c, "Theme: Warm Amber\n");
+        gui_theme(0); gui_desktop_theme(2); term_puts(c, "Theme: Light\n");
+    } else if (streq(line, "theme retro")) {
+        gui_theme(0); gui_desktop_theme(3); term_puts(c, "Theme: Classic\n");
     } else if (streq(line, "theme light")) {
         gui_theme(0); term_puts(c, "Theme: light\n");
     } else if (streq(line, "theme dark")) {
@@ -2319,6 +2344,15 @@ static struct console *active_console(void) {
  * Window drawing
  * ----------------------------------------------------------------------------- */
 static void taskbar_button(int x, int y, int w, const char *label, int hit, int active) {
+    if (UI_HI && desktop_theme == 3) {
+        int pressed = active || is_pressed(hit);
+        classic_bevel(x, y + 4, w, TASKBAR_H - 9, pressed);
+        if (pressed && vbe_bpp == 32 && fb32)
+            fill_rect32(x + 2, y + 6, w - 4, TASKBAR_H - 13, 0x00D4D4D4u);
+        int tx = x + 8 + (pressed ? 1 : 0);
+        text_clip(tx, y + 10 + (pressed ? 1 : 0), label, 0, x + w - 6);
+        return;
+    }
     if (UI_HI) {
         int h = TASKBAR_H - 1;
         int hov = inside(pointer_x, pointer_y, x, y, w, h);
@@ -2441,8 +2475,12 @@ int gui_selftest(void) {
 void gui_desktop_theme(int t) {
     if (desktop_theme != t) {
         desktop_theme = t;
-        mark_rect(0, 0, scr_w, TASKBAR_Y);
+        gui_mark_dirty();
     }
+}
+
+int gui_get_desktop_theme(void) {
+    return desktop_theme;
 }
 
 static void draw_desktop(void) {
@@ -2452,6 +2490,11 @@ static void draw_desktop(void) {
             int y0 = clip_y0 > 0 ? clip_y0 : 0;
             int y1 = clip_y1 < h ? clip_y1 : h;
             u32 r0, g0, b0, r1, g1, b1;
+            if (desktop_theme == 3) {
+                fill_rect32(0, y0, scr_w, y1 - y0, 0x00008080u);
+                draw_icons();
+                return;
+            }
             if (desktop_theme == 1) {
                 r0 = 0x12; g0 = 0x16; b0 = 0x1F;
                 r1 = 0x25; g1 = 0x2C; b1 = 0x3A;
@@ -2686,6 +2729,36 @@ static int taskbar_dynamic_hit(int mx, int my) {
 
 static void draw_taskbar(void) {
     int ty = TASKBAR_Y;
+    if (UI_HI && desktop_theme == 3) {
+        if (vbe_bpp == 32 && fb32) {
+            fill_rect32(0, ty, scr_w, TASKBAR_H, 0x00C0C0C0u);
+            fill_rect32(0, ty, scr_w, 1, 0x00DFDFDFu);
+            fill_rect32(0, ty + 1, scr_w, 1, 0x00FFFFFFu);
+        } else {
+            fill_rect(0, ty, scr_w, TASKBAR_H, 7);
+            fill_rect(0, ty, scr_w, 1, 15);
+        }
+        int sp = menu_open || is_pressed(HIT_START);
+        classic_bevel(4, ty + 5, 44, TASKBAR_H - 9, sp);
+        draw_minios_logo(18 + (sp ? 1 : 0), ty + 12 + (sp ? 1 : 0), 16, 13, 1);
+
+        taskbar_button(52, ty + 1, 50, "Sys", HIT_TB_SYS, focus_win == WIN_SYS);
+        taskbar_button(106, ty + 1, 54, "Wins", HIT_TB_WIN, list_open);
+
+        int dx = 166, limit = scr_w - 134;
+        for (int id = 0; id < win_live; id++) {
+            if (!taskbar_show(id)) continue;
+            char label[16];
+            taskbar_label(id, label);
+            int bw = 114;
+            if (dx + bw > limit) break;
+            taskbar_button(dx, ty + 1, bw, label, HIT_TB_WINDOW_BASE + id, focus_win == id);
+            dx += bw + 4;
+        }
+        classic_bevel(scr_w - 76, ty + 5, 70, TASKBAR_H - 9, 1);
+        text(scr_w - 60, ty + 11, clock_hm, 0);
+        return;
+    }
     if (UI_HI) {
         fill_rect(0, ty, scr_w, TASKBAR_H, COL_TB_BG);
         fill_rect(0, ty, scr_w, 1, COL_TB_LINE);
@@ -2764,6 +2837,28 @@ static void window_frame(int id) {
     struct window *w = &wins[id];
     int active = (focus_win == id);
 
+    if (UI_HI && desktop_theme == 3) {
+        classic_bevel(w->x, w->y, w->w, w->h, 0);
+        if (vbe_bpp == 32 && fb32)
+            fill_rect32(w->x + 3, w->y + 3, w->w - 6, TITLE_H - 4,
+                        active ? 0x00000080u : 0x00808080u);
+        else
+            fill_rect(w->x + 3, w->y + 3, w->w - 6, TITLE_H - 4, active ? 1 : 8);
+        int cap_x0 = w->x + w->w - 3 - CAP_BTN_W * 3;
+        text_clip(w->x + 10, w->y + 8, w->title, 15, cap_x0 - 6);
+        int by = w->y + 5;
+        int bh = TITLE_H - 9;
+        int xs[3] = { cap_x0 + 2, cap_x0 + CAP_BTN_W + 2, cap_x0 + CAP_BTN_W * 2 + 2 };
+        int hits[3] = { HIT_MIN_BASE + id, HIT_MAX_BASE + id, HIT_CLOSE_BASE + id };
+        int kinds[3] = { 1, 0, 2 };
+        for (int bi = 0; bi < 3; bi++) {
+            int pr = is_pressed(hits[bi]);
+            classic_bevel(xs[bi], by, CAP_BTN_W - 4, bh, pr);
+            title_icon_col(kinds[bi], xs[bi] - 2 + (pr ? 1 : 0), w->y + 1 + (pr ? 1 : 0),
+                           bi == 1 ? w->maximized : 0, 0);
+        }
+        return;
+    }
     if (UI_HI) {
         int is_dark = (console_index_for_window(id) >= 0 && term_dark);
         u8 tb_bg = is_dark ? COL_DARK_CARD : COL_CARD_SURF;
@@ -3300,6 +3395,36 @@ static void draw_menu(void) {
         COL_DARK_WIN, 14, COL_ACCENT, 12, COL_ACCENT_HOV,
         3, 2, COL_TEXT_SEC, COL_ACCENT, 6, 4
     };
+    if (UI_HI && desktop_theme == 3) {
+        classic_bevel(MENU_X, MENU_Y, MENU_W, MENU_H, 0);
+        if (vbe_bpp == 32 && fb32)
+            fill_rect32(MENU_X + 3, MENU_Y + 3, MENU_W - 6, MENU_HDR_H - 3, 0x00000080u);
+        else
+            fill_rect(MENU_X + 3, MENU_Y + 3, MENU_W - 6, MENU_HDR_H - 3, 1);
+        draw_minios_logo(MENU_X + 12, MENU_Y + 11, 12, 11, 15);
+        text(MENU_X + 32, MENU_Y + 9, "MiniOS 2.0", 15);
+        for (int i = 0; i < MENU_ITEMS; i++) {
+            int iy = MENU_Y + MENU_HDR_H + 6 + i * MENU_ITEM_H;
+            if ((i == 7 || i == 9) && vbe_bpp == 32 && fb32) {
+                fill_rect32(MENU_X + 8, iy - 2, MENU_W - 16, 1, 0x00808080u);
+                fill_rect32(MENU_X + 8, iy - 1, MENU_W - 16, 1, 0x00FFFFFFu);
+            }
+            int hov = inside(pointer_x, pointer_y, MENU_X + 6, iy, MENU_W - 12, MENU_ITEM_H);
+            int hit = HIT_MENU_BASE + i;
+            if (is_pressed(hit) || hov) {
+                if (vbe_bpp == 32 && fb32)
+                    fill_rect32(MENU_X + 6, iy, MENU_W - 12, MENU_ITEM_H, 0x00000080u);
+                else
+                    fill_rect(MENU_X + 6, iy, MENU_W - 12, MENU_ITEM_H, 1);
+                fill_rect(MENU_X + 14, iy + 9, 10, 10, mcols[i]);
+                text(MENU_X + 34, iy + 6, items[i], 15);
+            } else {
+                fill_rect(MENU_X + 14, iy + 9, 10, 10, mcols[i]);
+                text(MENU_X + 34, iy + 6, items[i], 0);
+            }
+        }
+        return;
+    }
     if (UI_HI) {
         draw_shadow(MENU_X, MENU_Y, MENU_W, MENU_H);
         draw_card(MENU_X, MENU_Y, MENU_W, MENU_H, COL_CARD_SURF, COL_BORDER);

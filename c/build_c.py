@@ -357,6 +357,8 @@ def main() -> int:
     paint_mex = BUILD / "paint.mex"
     games_mex = BUILD / "games.mex"
     bench_mex = BUILD / "bench.mex"
+    files_mex = BUILD / "files.mex"
+    settings_mex = BUILD / "settings.mex"
     for src_rel, out_path, app_name, extra in [
         ("sdk/apps/edit/main.c", edit_mex, "MiniOS Edit", []),
         ("sdk/apps/xxd/main.c", xxd_mex, "MiniOS Hex", []),
@@ -364,6 +366,8 @@ def main() -> int:
         ("sdk/apps/paint/main.c", paint_mex, "MiniOS Paint", ["--gui"]),
         ("sdk/apps/games/main.c", games_mex, "MiniOS Games", ["--gui"]),
         ("sdk/apps/bench/main.c", bench_mex, "MiniOS Bench", []),
+        ("sdk/apps/files/main.c", files_mex, "MiniOS Files", ["--gui"]),
+        ("sdk/apps/settings/main.c", settings_mex, "MiniOS Settings", ["--gui"]),
     ]:
         run([
             sys.executable, str(ROOT / "sdk" / "minios-sdk.py"), "build",
@@ -432,6 +436,8 @@ def main() -> int:
         ("PAINT.MEX", paint_mex),
         ("GAMES.MEX", games_mex),
         ("BENCH.MEX", bench_mex),
+        ("FILES.MEX", files_mex),
+        ("SETTINGS.MEX", settings_mex),
         ("CC.MEX", cc_mex),
         ("HELLO.C", CDIR / "minicc" / "examples" / "HELLO.C"),
         ("DRAW.C", CDIR / "minicc" / "examples" / "DRAW.C"),

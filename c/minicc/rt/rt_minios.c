@@ -260,6 +260,10 @@ int minios_theme(int dark) {
     return sys_sys_ctl(3, (uint32_t)dark, 0);
 }
 
+int minios_get_theme(void) {
+    return sys_sys_ctl(9, 0, 0);
+}
+
 int minios_open_win(int which) {
     return sys_sys_ctl(4, (uint32_t)which, 0);
 }
