@@ -1950,6 +1950,11 @@ static const char hdr_minios[] =
 "    return (uint8_t)(232u + (level * 23u + 127u) / 255u);\n"
 "}\n"
 "\n"
+"#define MINIOS_COLOR_RGB32 0x01000000u\n"
+"static inline uint32_t minios_rgb32(uint8_t r, uint8_t g, uint8_t b) {\n"
+"    return MINIOS_COLOR_RGB32 | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;\n"
+"}\n"
+"\n"
 "/* ---- Process / system control ---- */\n"
 "uint32_t minios_ticks_ms(void);\n"
 "void minios_sleep_ms(uint32_t ms);\n"
@@ -2005,6 +2010,7 @@ static const char hdr_minios[] =
 "void minios_canvas_circle(int x, int y, int r, uint32_t color, int fill);\n"
 "void minios_canvas_text(int x, int y, const char *text, uint32_t color);\n"
 "void minios_canvas_blit(int x, int y, int w, int h, const uint8_t *pixels);\n"
+"void minios_canvas_blit32(int x, int y, int w, int h, const uint32_t *pixels);\n"
 "void minios_canvas_batch(int on);\n"
 "void minios_canvas_present(void);\n"
 "int minios_canvas_event(struct minios_canvas_event *ev);\n"
@@ -2012,7 +2018,8 @@ static const char hdr_minios[] =
 "void minios_screen_size(int *w, int *h);\n"
 "int minios_canvas_capture(int on);\n"
 "\n"
-"#endif /* MINIOS_RT_MINIOS_H */\n";
+"#endif /* MINIOS_RT_MINIOS_H */\n"
+;
 
 static const char hdr_iso646[] =
 "/* MiniOS MiniCC shared runtime - freestanding <iso646.h> (ISO C23 7.9).\n"

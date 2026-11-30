@@ -132,6 +132,11 @@ static inline uint8_t minios_gray(uint8_t level) {
     return (uint8_t)(232u + (level * 23u + 127u) / 255u);
 }
 
+#define MINIOS_COLOR_RGB32 0x01000000u
+static inline uint32_t minios_rgb32(uint8_t r, uint8_t g, uint8_t b) {
+    return MINIOS_COLOR_RGB32 | ((uint32_t)r << 16) | ((uint32_t)g << 8) | (uint32_t)b;
+}
+
 /* ---- Process / system control ---- */
 uint32_t minios_ticks_ms(void);
 void minios_sleep_ms(uint32_t ms);
@@ -187,6 +192,7 @@ void minios_canvas_box(int x, int y, int w, int h, uint32_t color);
 void minios_canvas_circle(int x, int y, int r, uint32_t color, int fill);
 void minios_canvas_text(int x, int y, const char *text, uint32_t color);
 void minios_canvas_blit(int x, int y, int w, int h, const uint8_t *pixels);
+void minios_canvas_blit32(int x, int y, int w, int h, const uint32_t *pixels);
 void minios_canvas_batch(int on);
 void minios_canvas_present(void);
 int minios_canvas_event(struct minios_canvas_event *ev);

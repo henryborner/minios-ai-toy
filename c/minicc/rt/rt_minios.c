@@ -197,6 +197,21 @@ void minios_canvas_blit(int x, int y, int w, int h, const uint8_t *pixels) {
     rt_canvas_cmd(&cmd);
 }
 
+void minios_canvas_blit32(int x, int y, int w, int h, const uint32_t *pixels) {
+    struct minios_canvas_cmd cmd;
+    if (!pixels || w <= 0 || h <= 0)
+        return;
+    cmd.op = 10;
+    cmd.x = (uint32_t)x;
+    cmd.y = (uint32_t)y;
+    cmd.w = (uint32_t)w;
+    cmd.h = (uint32_t)h;
+    cmd.color = 0;
+    cmd.text = (const char *)pixels;
+    cmd.len = (uint32_t)w * (uint32_t)h * 4u;
+    rt_canvas_cmd(&cmd);
+}
+
 int minios_canvas_capture(int on) {
     return sys_canvas_ctl(8, (const char *)(uintptr_t)(on ? 1u : 0u));
 }

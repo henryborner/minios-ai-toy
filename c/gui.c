@@ -3226,9 +3226,9 @@ static void draw_canvas(int id) {
             for (int y = sy0; y < sy1; y++) {
                 int py = cy + y;
                 u32 *dst = fb32 + py * scr_w + cx + sx0;
-                const u8 *src = cs->buf + y * CANVAS_MAX_W + sx0;
+                const u32 *src = (const u32 *)cs->buf + y * CANVAS_MAX_W + sx0;
                 for (int i = 0; i < span; i++)
-                    dst[i] = pal32[src[i]];
+                    dst[i] = src[i];
             }
             return;
         }
@@ -3629,7 +3629,22 @@ static void draw_context(void) {
     }
 }
 
-static void canvas_pixel(int x, int y, u8 color);
+static u32 canvas_col32(u32 c) {
+    return (c & 0x01000000u) ? (c & 0x00FFFFFFu) : pal32[c & 255u];
+}
+static u8 canvas_col8(u32 c) {
+    if (c & 0x01000000u) {
+        u32 r = (c >> 16) & 255u, g = (c >> 8) & 255u, b = c & 255u;
+        return (u8)(16u + ((r * 5u + 127u) / 255u) * 36u +
+                    ((g * 5u + 127u) / 255u) * 6u + ((b * 5u + 127u) / 255u));
+    }
+    return (u8)c;
+}
+static u32 canvas_buf_pages(void) {
+    u32 bytes = (u32)(CANVAS_MAX_W * CANVAS_MAX_H) * (vbe_bpp == 32 ? 4u : 1u);
+    return (bytes + 4095u) / 4096u;
+}
+static void canvas_pixel(int x, int y, u32 color);
 
 /* Canvas coordinates are half-open and always clipped before being queued. */
 static void canvas_damage_rect(struct canvas_state *cs,
@@ -3690,7 +3705,7 @@ static void canvas_publish_now(struct canvas_state *cs) {
         canvas_mark_screen(cs, d.rects[i]);
 }
 
-static void canvas_circle(int cx, int cy, int r, u8 color, int fill) {
+static void canvas_circle(int cx, int cy, int r, u32 color, int fill) {
     if (!canvas_target || r < 0)
         return;
     if (r > canvas_w + canvas_h)
@@ -3706,18 +3721,15 @@ static void canvas_circle(int cx, int cy, int r, u8 color, int fill) {
             int py = ys[k];
             if ((unsigned)py >= (unsigned)canvas_h)
                 continue;
-            u8 *row = canvas_target + py * CANVAS_MAX_W;
             if (fill) {
                 int x0 = cx - x, x1 = cx + x;
                 if (x0 < 0) x0 = 0;
                 if (x1 >= canvas_w) x1 = canvas_w - 1;
                 for (int px = x0; px <= x1; px++)
-                    row[px] = color;
+                    canvas_pixel(px, py, color);
             } else {
-                int px = cx - x;
-                if ((unsigned)px < (unsigned)canvas_w) row[px] = color;
-                px = cx + x;
-                if ((unsigned)px < (unsigned)canvas_w) row[px] = color;
+                canvas_pixel(cx - x, py, color);
+                canvas_pixel(cx + x, py, color);
                 canvas_pixel(cx - yy, cy + x, color);
                 canvas_pixel(cx + yy, cy + x, color);
                 canvas_pixel(cx - yy, cy - x, color);
@@ -3727,10 +3739,14 @@ static void canvas_circle(int cx, int cy, int r, u8 color, int fill) {
     }
 }
 
-static void canvas_pixel(int x, int y, u8 color) {
-    if (canvas_target && (unsigned)x < (unsigned)canvas_w &&
-        (unsigned)y < (unsigned)canvas_h)
-        canvas_target[y * CANVAS_MAX_W + x] = color;
+static void canvas_pixel(int x, int y, u32 color) {
+    if (!canvas_target || (unsigned)x >= (unsigned)canvas_w ||
+        (unsigned)y >= (unsigned)canvas_h)
+        return;
+    if (vbe_bpp == 32)
+        ((u32 *)canvas_target)[y * CANVAS_MAX_W + x] = canvas_col32(color);
+    else
+        canvas_target[y * CANVAS_MAX_W + x] = canvas_col8(color);
 }
 
 static void canvas_push_event(u32 type, int x, int y, u32 buttons, u32 key) {
@@ -3759,7 +3775,7 @@ int gui_canvas_h(void) {
     return canvas_h;
 }
 
-static void canvas_rect(int x, int y, int w, int h, u8 color) {
+static void canvas_rect(int x, int y, int w, int h, u32 color) {
     if (!canvas_target || w <= 0 || h <= 0)
         return;
     long long x1 = (long long)x + w;
@@ -3825,7 +3841,7 @@ static int canvas_line_clip(int *x0, int *y0, int *x1, int *y1) {
     #undef OUTCODE
 }
 
-static void canvas_line(int x0, int y0, int x1, int y1, u8 color) {
+static void canvas_line(int x0, int y0, int x1, int y1, u32 color) {
     if (!canvas_target)
         return;
     if (!canvas_line_clip(&x0, &y0, &x1, &y1))
@@ -3862,7 +3878,7 @@ void gui_canvas_open(const char *title) {
     if (!canvas_buf) {
         extern u32 kernel_free_frames(void);
         extern void kernel_free_pages_ptr(void *p, u32 pages);
-        u32 pages = ((u32)(CANVAS_MAX_W * CANVAS_MAX_H) + 4095u) / 4096u;
+        u32 pages = canvas_buf_pages();
         if (kernel_free_frames() < pages * 2 + 32)
             return;
         canvas_buf = (u8 *)kernel_alloc_pages_zero(pages);
@@ -3909,7 +3925,7 @@ void gui_canvas_open(const char *title) {
 
 void gui_canvas_release_owner(u32 pid) {
     extern void kernel_free_pages_ptr(void *p, u32 pages);
-    u32 pages = ((u32)(CANVAS_MAX_W * CANVAS_MAX_H) + 4095u) / 4096u;
+    u32 pages = canvas_buf_pages();
     for (int i = 0; i < canvas_live; i++) {
         if (!canvases[i].open || canvases[i].owner_pid != pid)
             continue;
@@ -3941,7 +3957,7 @@ void gui_canvas_close(void) {
     canvas_push_event(GUI_EV_CLOSE, 0, 0, 0, 0);
     canvas_queue[(u8)((canvas_qhead + 31) & 31)].closed = 1;
     hide_window(canvas_active->win_id);
-    u32 pages = ((u32)(CANVAS_MAX_W * CANVAS_MAX_H) + 4095u) / 4096u;
+    u32 pages = canvas_buf_pages();
     if (canvas_buf)
         kernel_free_pages_ptr(canvas_buf, pages);
     if (canvas_back)
@@ -3957,9 +3973,15 @@ void gui_canvas_batch(int on) {
         return;
     struct canvas_state *cs = canvas_active;
     if (on && canvas_buf && canvas_back) {
-        for (int y = 0; y < canvas_h; y++)
-            for (int x = 0; x < canvas_w; x++)
-                canvas_back[y * CANVAS_MAX_W + x] = canvas_buf[y * CANVAS_MAX_W + x];
+        if (vbe_bpp == 32) {
+            for (int y = 0; y < canvas_h; y++)
+                for (int x = 0; x < canvas_w; x++)
+                    ((u32 *)canvas_back)[y * CANVAS_MAX_W + x] = ((u32 *)canvas_buf)[y * CANVAS_MAX_W + x];
+        } else {
+            for (int y = 0; y < canvas_h; y++)
+                for (int x = 0; x < canvas_w; x++)
+                    canvas_back[y * CANVAS_MAX_W + x] = canvas_buf[y * CANVAS_MAX_W + x];
+        }
         cs->unpublished.count = 0;
     }
     canvas_batch = on;
@@ -3989,19 +4011,23 @@ void gui_canvas_present(void) {
         for (int i = 0; i < pending.count; i++) {
             struct rect r = rect_clip(pending.rects[i], canvas_w, canvas_h);
             for (int y = r.y0; y < r.y1; y++) {
-                u8 *src = canvas_back + y * CANVAS_MAX_W + r.x0;
-                u8 *dst = canvas_buf + y * CANVAS_MAX_W + r.x0;
                 int span = r.x1 - r.x0;
                 int same = 1;
-                for (int x = 0; x < span; x++)
-                    if (src[x] != dst[x]) {
-                        same = 0;
-                        break;
-                    }
-                if (same)
-                    continue;
-                for (int x = 0; x < span; x++)
-                    dst[x] = src[x];
+                if (vbe_bpp == 32) {
+                    u32 *src = (u32 *)canvas_back + y * CANVAS_MAX_W + r.x0;
+                    u32 *dst = (u32 *)canvas_buf + y * CANVAS_MAX_W + r.x0;
+                    for (int x = 0; x < span; x++)
+                        if (src[x] != dst[x]) { same = 0; break; }
+                    if (same) continue;
+                    for (int x = 0; x < span; x++) dst[x] = src[x];
+                } else {
+                    u8 *src = canvas_back + y * CANVAS_MAX_W + r.x0;
+                    u8 *dst = canvas_buf + y * CANVAS_MAX_W + r.x0;
+                    for (int x = 0; x < span; x++)
+                        if (src[x] != dst[x]) { same = 0; break; }
+                    if (same) continue;
+                    for (int x = 0; x < span; x++) dst[x] = src[x];
+                }
                 damage_add(&screen, (struct rect){r.x0, y, r.x1, y + 1},
                            canvas_w, canvas_h);
             }
@@ -4022,22 +4048,30 @@ int gui_canvas_cmd(const struct gui_canvas_cmd *cmd) {
         return -1;
     struct canvas_state *cs = canvas_active;
     if (cmd->op == 0) {
-        for (int yy = 0; yy < canvas_h; yy++)
-            for (int xx = 0; xx < canvas_w; xx++)
-                canvas_target[yy * CANVAS_MAX_W + xx] = (u8)cmd->color;
+        if (vbe_bpp == 32) {
+            u32 c32 = canvas_col32(cmd->color);
+            for (int yy = 0; yy < canvas_h; yy++)
+                for (int xx = 0; xx < canvas_w; xx++)
+                    ((u32 *)canvas_target)[yy * CANVAS_MAX_W + xx] = c32;
+        } else {
+            u8 c8 = canvas_col8(cmd->color);
+            for (int yy = 0; yy < canvas_h; yy++)
+                for (int xx = 0; xx < canvas_w; xx++)
+                    canvas_target[yy * CANVAS_MAX_W + xx] = c8;
+        }
         canvas_damage_rect(cs, 0, 0, canvas_w, canvas_h);
     } else if (cmd->op == 1) {
         int px = (int)cmd->x, py = (int)cmd->y;
-        canvas_pixel(px, py, (u8)cmd->color);
+        canvas_pixel(px, py, cmd->color);
         if ((unsigned)px < (unsigned)canvas_w &&
             (unsigned)py < (unsigned)canvas_h)
             canvas_damage_rect(cs, px, py, 1, 1);
     } else if (cmd->op == 2) {
         canvas_rect((int)cmd->x, (int)cmd->y, (int)cmd->w, (int)cmd->h,
-                    (u8)cmd->color);
+                    cmd->color);
     } else if (cmd->op == 3) {
         canvas_line((int)cmd->x, (int)cmd->y, (int)cmd->w, (int)cmd->h,
-                    (u8)cmd->color);
+                    cmd->color);
     } else if (cmd->op == 4) {
         if (!cmd->text || cmd->len > 256)
             return -1;
@@ -4048,19 +4082,19 @@ int gui_canvas_cmd(const struct gui_canvas_cmd *cmd) {
             for (int r = 0; r < 8; r++)
                 for (int c = 0; c < 8; c++)
                     if (glyph[r] & (0x80u >> c))
-                        canvas_pixel(px + c, py + r, (u8)cmd->color);
+                        canvas_pixel(px + c, py + r, cmd->color);
             px += 8;
         }
         canvas_damage_rect(cs, (int)cmd->x, (int)cmd->y,
                            (int)cmd->len * 8, 8);
     } else if (cmd->op == 5) {
-        canvas_rect((int)cmd->x, (int)cmd->y, (int)cmd->w, 1, (u8)cmd->color);
-        canvas_rect((int)cmd->x, (int)cmd->y + (int)cmd->h - 1, (int)cmd->w, 1, (u8)cmd->color);
-        canvas_rect((int)cmd->x, (int)cmd->y, 1, (int)cmd->h, (u8)cmd->color);
-        canvas_rect((int)cmd->x + (int)cmd->w - 1, (int)cmd->y, 1, (int)cmd->h, (u8)cmd->color);
+        canvas_rect((int)cmd->x, (int)cmd->y, (int)cmd->w, 1, cmd->color);
+        canvas_rect((int)cmd->x, (int)cmd->y + (int)cmd->h - 1, (int)cmd->w, 1, cmd->color);
+        canvas_rect((int)cmd->x, (int)cmd->y, 1, (int)cmd->h, cmd->color);
+        canvas_rect((int)cmd->x + (int)cmd->w - 1, (int)cmd->y, 1, (int)cmd->h, cmd->color);
     } else if (cmd->op == 6) {
         canvas_circle((int)cmd->x, (int)cmd->y, (int)cmd->w,
-                      (u8)cmd->color, (int)cmd->h);
+                      cmd->color, (int)cmd->h);
     } else if (cmd->op == 9) {
         if (!cmd->text || (cmd->len % 20) != 0)
             return -1;
@@ -4105,6 +4139,23 @@ int gui_canvas_cmd(const struct gui_canvas_cmd *cmd) {
             }
             if (run >= 0)
                 canvas_damage_rect(cs, bx + run, by + yy, sx1 - run, 1);
+        }
+    } else if (cmd->op == 10) {
+        if (cmd->w > CANVAS_MAX_W || cmd->h > CANVAS_MAX_H || !cmd->text ||
+            (cmd->h && cmd->w > 0x3FFFFFFFu / cmd->h) ||
+            cmd->len < cmd->w * cmd->h * 4u)
+            return -1;
+        int bx = (int)cmd->x, by = (int)cmd->y;
+        int sx0 = bx < 0 ? -bx : 0, sy0 = by < 0 ? -by : 0;
+        int sx1 = (int)cmd->w, sy1 = (int)cmd->h;
+        if (sx1 > canvas_w - bx) sx1 = canvas_w - bx;
+        if (sy1 > canvas_h - by) sy1 = canvas_h - by;
+        if (sx0 < sx1 && sy0 < sy1) {
+            const u32 *pix = (const u32 *)cmd->text;
+            for (int yy = sy0; yy < sy1; yy++)
+                for (int xx = sx0; xx < sx1; xx++)
+                    canvas_pixel(bx + xx, by + yy, 0x01000000u | pix[(u32)yy * cmd->w + (u32)xx]);
+            canvas_damage_rect(cs, bx + sx0, by + sy0, sx1 - sx0, sy1 - sy0);
         }
     } else {
         return -1;
