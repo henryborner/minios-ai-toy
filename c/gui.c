@@ -1931,6 +1931,7 @@ void gui_open_syswin(int which) {
         focus_window(WIN_ABOUT);
 }
 
+#ifdef MINIOS_KDIAG_EXTRA
 static int launch_pipe_pair(struct console *c, const char *producer,
                             const char *consumer) {
     extern int kernel_pipe_alloc(void);
@@ -1985,6 +1986,8 @@ static int launch_pipe_pair(struct console *c, const char *producer,
     term_puts(c, "\n");
     return 1;
 }
+
+#endif
 
 int gui_console_size(int cid) {
     if (cid < 0 || cid >= console_count)
@@ -2091,6 +2094,7 @@ int gui_kdiag(int cid, const char *line) {
         term_puts(c, " status="); term_u32(c, *status);
         term_puts(c, " count="); term_u32(c, *count);
         term_puts(c, " stride="); term_u32(c, *stride); term_puts(c, "\n");
+#ifdef MINIOS_KDIAG_EXTRA
     } else if (streq(line, "memtest")) {
         extern int kernel_mem_selftest(void);
         term_puts(c, kernel_mem_selftest() ? "memtest: PASS\n" : "memtest: FAIL\n");
@@ -2140,6 +2144,7 @@ int gui_kdiag(int cid, const char *line) {
         static const char *args[2] = { "alpha", "beta" };
         if (!run_user_module_args("BIGARG.BIN", 2, args))
             term_puts(c, "uargs failed.\n");
+#endif
     } else if (streq(line, "serial")) {
         extern void serial_info(void);
         serial_info();
@@ -2169,6 +2174,7 @@ int gui_kdiag(int cid, const char *line) {
             term_puts(c, "Download failed.\n");
     } else if (streq(line, "pystat")) {
         py_stats(c);
+#ifdef MINIOS_KDIAG_EXTRA
     } else if (streq(line, "pyntest")) {
         extern int run_demo_n(int n);
         while (console_count < 5)
@@ -2246,6 +2252,7 @@ int gui_kdiag(int cid, const char *line) {
         extern int prepare_long_script(void);
         if (!prepare_long_script()) term_puts(c, "longjob: failed\n");
         else kdiag_bg_py(c, self, "LONG.PY", "longjob");
+#endif
     } else if (streq(line, "windows")) {
         list_open = 1;
         list_sel = focus_win >= 0 ? focus_win : 0;

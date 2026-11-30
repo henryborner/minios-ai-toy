@@ -262,32 +262,32 @@ def main() -> int:
         "-ffreestanding", "-fno-pic", "-fno-pie", "-fno-stack-protector",
         "-fno-builtin", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
         "-mno-sse", "-mno-mmx", "-mno-80387", "-msoft-float",
-        "-Oz", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "kernel.c", "-o", str(kernel_o),
+        "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "kernel.c", "-o", str(kernel_o),
     ])
     run([
         clang, "--target=i386-unknown-none-elf", "-m32", "-march=i586",
         "-ffreestanding", "-fno-pic", "-fno-pie", "-fno-stack-protector",
         "-fno-builtin", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
         "-mno-sse", "-mno-mmx", "-mno-80387", "-msoft-float",
-        "-Oz", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "umpz.c", "-o", str(umpz_o),
+        "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "umpz.c", "-o", str(umpz_o),
     ])
     run([
         clang, "--target=i386-unknown-none-elf", "-m32", "-march=i586",
         "-ffreestanding", "-fno-pic", "-fno-pie", "-fno-stack-protector",
         "-fno-builtin", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
         "-mno-sse", "-mno-mmx", "-mno-80387", "-msoft-float",
-        "-Oz", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "gui.c", "-o", str(gui_o),
+        "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "gui.c", "-o", str(gui_o),
     ])
     run([
         clang, "--target=i386-unknown-none-elf", "-m32", "-march=i586",
         "-ffreestanding", "-fno-pic", "-fno-pie", "-fno-stack-protector",
         "-fno-builtin", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
         "-mno-sse", "-mno-mmx", "-mno-80387", "-msoft-float",
-        "-Oz", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "fdc.c", "-o", str(fdc_o),
+        "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "fdc.c", "-o", str(fdc_o),
     ])
     run([
         ld, "-m", "elf_i386", "-T", "linker.ld",
-        "--gc-sections", "-Map", str(BUILD / "kernel.map"), "-o", str(kernel_elf), str(entry), str(interrupts_o),
+        "--gc-sections", "--icf=all", "-Map", str(BUILD / "kernel.map"), "-o", str(kernel_elf), str(entry), str(interrupts_o),
         str(usermode_o), str(sched_o), str(user_blob_o),
         str(kernel_o), str(umpz_o), str(gui_o), str(fdc_o),
     ])
