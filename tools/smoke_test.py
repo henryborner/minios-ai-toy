@@ -21,9 +21,17 @@ QEMU = os.environ.get(
     else "qemu-system-i386",
 )
 KEYMAP = {
-    " ": "spc", "\n": "ret", "-": "minus", ".": "dot", "/": "slash",
-    "=": "equal", "*": "shift-8", "(": "shift-9", ")": "shift-0",
-    "+": "shift-equal", ":": "shift-semicolon", "_": "shift-minus",
+    " ": "spc", "\n": "ret", "\t": "tab", "-": "minus", ".": "dot",
+    "/": "slash", "=": "equal", "*": "shift-8", "(": "shift-9",
+    ")": "shift-0", "+": "shift-equal", ":": "shift-semicolon",
+    "_": "shift-minus", ",": "comma", ";": "semicolon",
+    "'": "apostrophe", "\\": "backslash", "[": "bracket_left",
+    "]": "bracket_right", "<": "shift-comma", ">": "shift-dot",
+    '"': "shift-apostrophe", "{": "shift-bracket_left",
+    "}": "shift-bracket_right", "!": "shift-1", "@": "shift-2",
+    "#": "shift-3", "$": "shift-4", "%": "shift-5", "^": "shift-6",
+    "&": "shift-7", "|": "shift-backslash", "?": "shift-slash",
+    "~": "shift-grave_accent",
 }
 
 
@@ -66,6 +74,8 @@ class Hmp:
         for c in text:
             if c == "\n":
                 self.key("ret")
+            elif "A" <= c <= "Z":
+                self.key("shift-" + c.lower())
             else:
                 self.key(KEYMAP.get(c, c))
             time.sleep(0.02)
@@ -143,6 +153,47 @@ def exercise(prefix, img, serial):
         time.sleep(0.3)
         if not image_nonblank(shot2):
             raise AssertionError("blank command screen: " + prefix)
+        if prefix == "640":
+            shot3 = shots_dir / "smoke-vbe-canvas32.ppm"
+            # Compact in-guest MicroPython check: exact 24-bit colors must
+            # survive rgb32 -> canvas clear/blit32 -> 32bpp present.
+            # Keep the command below the shell's LINE_MAX (256 bytes).
+            one_line = (
+                "py -c \"import minios,time;c=minios.Canvas('T');"
+                "c.clear(minios.rgb32(12,24,48));"
+                "b=bytes([1,2,3,0,4,5,6,0,7,8,9,0,10,11,12,0]);"
+                "c.blit32(8,8,2,2,b);"
+                "c.present();time.sleep_ms(20000)\"\n"
+            )
+            if len(one_line.rstrip("\n")) >= 250:
+                raise AssertionError("32bpp smoke command exceeds shell LINE_MAX")
+            h.type(one_line)
+            time.sleep(10.0)
+            h.cmd(f"screendump {shot3.as_posix()}")
+            time.sleep(0.3)
+            raw = shot3.read_bytes()
+            m = re.match(rb"^P6\s+(\d+)\s+(\d+)\s+255\s", raw)
+            if not m:
+                raise AssertionError("invalid ppm header for " + str(shot3))
+            pix = raw[m.end():]
+            # blit32 stores little-endian u32 pixels: 0x00030201 -> (3,2,1).
+            wanted = {bytes((3, 2, 1)), bytes((6, 5, 4)), bytes((9, 8, 7)),
+                      bytes((12, 11, 10))}
+            missing = set(wanted)
+            bg = bytes((12, 24, 48))
+            bg_count = 0
+            for i in range(0, min(len(pix), 1024 * 768 * 3), 3):
+                c3 = pix[i:i + 3]
+                if c3 in missing:
+                    missing.discard(c3)
+                if c3 == bg:
+                    bg_count += 1
+            if missing:
+                raise AssertionError(
+                    "32bpp canvas lost exact colors: " + repr(sorted(missing)))
+            if bg_count < 1000:
+                raise AssertionError(
+                    "32bpp canvas clear area missing (%d exact bg pixels)" % bg_count)
     finally:
         h.cmd("quit")
         try:

@@ -30,6 +30,14 @@ static mp_obj_t minios_clear(mp_obj_t color_in) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(minios_clear_obj, minios_clear);
 
+static mp_obj_t minios_rgb32(mp_obj_t r_in, mp_obj_t g_in, mp_obj_t b_in) {
+    uint32_t r = (uint32_t)mp_obj_get_int(r_in) & 0xFFu;
+    uint32_t g = (uint32_t)mp_obj_get_int(g_in) & 0xFFu;
+    uint32_t b = (uint32_t)mp_obj_get_int(b_in) & 0xFFu;
+    return mp_obj_new_int_from_uint(0x01000000u | (r << 16) | (g << 8) | b);
+}
+static MP_DEFINE_CONST_FUN_OBJ_3(minios_rgb32_obj, minios_rgb32);
+
 static mp_obj_t minios_pixel(mp_obj_t x_in, mp_obj_t y_in, mp_obj_t c_in) {
     struct minios_canvas_cmd cmd = {0};
     cmd.op = 1;
@@ -103,8 +111,10 @@ static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(canvas_m_circle_obj, 5, 6, canvas_m_c
 static mp_obj_t canvas_m_blit(size_t n_args, const mp_obj_t *args) {
     (void)n_args;
     struct minios_canvas_cmd cmd = {0};
-    size_t len = 0;
-    const byte *buf = (const byte *)mp_obj_str_get_data(args[5], &len);
+    mp_buffer_info_t bufinfo;
+    mp_get_buffer_raise(args[5], &bufinfo, MP_BUFFER_READ);
+    size_t len = bufinfo.len;
+    const byte *buf = (const byte *)bufinfo.buf;
     cmd.op = 7;
     cmd.x = mp_obj_get_int(args[1]);
     cmd.y = mp_obj_get_int(args[2]);
@@ -116,6 +126,25 @@ static mp_obj_t canvas_m_blit(size_t n_args, const mp_obj_t *args) {
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(canvas_m_blit_obj, 6, 6, canvas_m_blit);
+
+static mp_obj_t canvas_m_blit32(size_t n_args, const mp_obj_t *args) {
+    (void)n_args;
+    struct minios_canvas_cmd cmd = {0};
+    mp_buffer_info_t bufinfo;
+    mp_get_buffer_raise(args[5], &bufinfo, MP_BUFFER_READ);
+    size_t len = bufinfo.len;
+    const byte *buf = (const byte *)bufinfo.buf;
+    cmd.op = 10;
+    cmd.x = mp_obj_get_int(args[1]);
+    cmd.y = mp_obj_get_int(args[2]);
+    cmd.w = mp_obj_get_int(args[3]);
+    cmd.h = mp_obj_get_int(args[4]);
+    cmd.text = (const char *)buf;
+    cmd.len = (uint32_t)len;
+    canvas_cmd(&cmd);
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(canvas_m_blit32_obj, 6, 6, canvas_m_blit32);
 
 static mp_obj_t canvas_m_batch(mp_obj_t self, mp_obj_t on) {
     (void)self;
@@ -450,6 +479,7 @@ static const mp_rom_map_elem_t canvas_locals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_box), MP_ROM_PTR(&canvas_m_box_obj) },
     { MP_ROM_QSTR(MP_QSTR_circle), MP_ROM_PTR(&canvas_m_circle_obj) },
     { MP_ROM_QSTR(MP_QSTR_blit), MP_ROM_PTR(&canvas_m_blit_obj) },
+    { MP_ROM_QSTR(MP_QSTR_blit32), MP_ROM_PTR(&canvas_m_blit32_obj) },
     { MP_ROM_QSTR(MP_QSTR_batch), MP_ROM_PTR(&canvas_m_batch_obj) },
     { MP_ROM_QSTR(MP_QSTR_present), MP_ROM_PTR(&canvas_m_present_obj) },
     { MP_ROM_QSTR(MP_QSTR_capture), MP_ROM_PTR(&canvas_m_capture_obj) },
@@ -484,6 +514,7 @@ static const mp_rom_map_elem_t minios_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_open), MP_ROM_PTR(&minios_open_obj) },
     { MP_ROM_QSTR(MP_QSTR_close), MP_ROM_PTR(&minios_close_obj) },
     { MP_ROM_QSTR(MP_QSTR_clear), MP_ROM_PTR(&minios_clear_obj) },
+    { MP_ROM_QSTR(MP_QSTR_rgb32), MP_ROM_PTR(&minios_rgb32_obj) },
     { MP_ROM_QSTR(MP_QSTR_pixel), MP_ROM_PTR(&minios_pixel_obj) },
     { MP_ROM_QSTR(MP_QSTR_rect), MP_ROM_PTR(&minios_rect_obj) },
     { MP_ROM_QSTR(MP_QSTR_line), MP_ROM_PTR(&minios_line_obj) },

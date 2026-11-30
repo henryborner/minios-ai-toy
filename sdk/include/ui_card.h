@@ -12,27 +12,28 @@
 #include <string.h>
 #include <minios.h>
 
-/* ---- Exact Win10 Minimalist Card palette indices from c/gui.c ---- */
-#define UI_COL_BG          237u /* #F3F5F8 soft window background */
-#define UI_COL_SURF        15u  /* #FFFFFF pure white card surface */
-#define UI_COL_HOV         239u /* #E8EDF3 hover / progress track */
-#define UI_COL_BDR         240u /* #CFD6DF card outer border */
-#define UI_COL_DIV         241u /* #E3E8EE subtle inner divider */
-#define UI_COL_PRI         242u /* #1D232A primary text */
-#define UI_COL_SEC         243u /* #5C6672 secondary text */
-#define UI_COL_DARK_WIN    248u /* #1C2028 dark window surface */
-#define UI_COL_DARK_CARD   249u /* #252A34 dark card surface */
-#define UI_COL_DARK_BDR    250u /* #373E4C dark border */
-#define UI_COL_ACCENT      251u /* #0078D4 Win10 Fluent Blue */
-#define UI_COL_ACCENT_SOFT 252u /* #DCEBFB soft selection tint */
-#define UI_COL_ACCENT_HOV  253u /* #1B8AE0 accent hover */
+/* ---- Truecolor 32bpp Win10 Minimalist Card palette (8bpp auto-quantized) ---- */
+#define UI_COL_RGB(r, g, b) minios_rgb32((r), (g), (b))
+#define UI_COL_BG          (MINIOS_COLOR_RGB32 | 0xF3F5F8u) /* soft window background */
+#define UI_COL_SURF        (MINIOS_COLOR_RGB32 | 0xFFFFFFu) /* pure white card surface */
+#define UI_COL_HOV         (MINIOS_COLOR_RGB32 | 0xE8EDF3u) /* hover / progress track */
+#define UI_COL_BDR         (MINIOS_COLOR_RGB32 | 0xCFD6DFu) /* card outer border */
+#define UI_COL_DIV         (MINIOS_COLOR_RGB32 | 0xE3E8EEu) /* subtle inner divider */
+#define UI_COL_PRI         (MINIOS_COLOR_RGB32 | 0x1D232Au) /* primary text */
+#define UI_COL_SEC         (MINIOS_COLOR_RGB32 | 0x5C6672u) /* secondary text */
+#define UI_COL_DARK_WIN    (MINIOS_COLOR_RGB32 | 0x1C2028u) /* dark window surface */
+#define UI_COL_DARK_CARD   (MINIOS_COLOR_RGB32 | 0x252A34u) /* dark card surface */
+#define UI_COL_DARK_BDR    (MINIOS_COLOR_RGB32 | 0x373E4Cu) /* dark border */
+#define UI_COL_ACCENT      (MINIOS_COLOR_RGB32 | 0x0078D4u) /* Win10 Fluent Blue */
+#define UI_COL_ACCENT_SOFT (MINIOS_COLOR_RGB32 | 0xDCEBFBu) /* soft selection tint */
+#define UI_COL_ACCENT_HOV  (MINIOS_COLOR_RGB32 | 0x1B8AE0u) /* accent hover */
 
-/* Semantic status tones from base_palette (0..15) */
-#define UI_COL_OK          2u   /* Fluent Forest Green */
-#define UI_COL_TEAL        3u   /* Modern Teal */
-#define UI_COL_ERR         4u   /* Fluent Red */
-#define UI_COL_WARN        6u   /* Warm Amber */
-#define UI_COL_WHITE       15u  /* Pure White */
+/* Semantic status tones */
+#define UI_COL_OK          (MINIOS_COLOR_RGB32 | 0x107C10u) /* Fluent Forest Green */
+#define UI_COL_TEAL        (MINIOS_COLOR_RGB32 | 0x008B94u) /* Modern Teal */
+#define UI_COL_ERR         (MINIOS_COLOR_RGB32 | 0xC42B1Cu) /* Fluent Red */
+#define UI_COL_WARN        (MINIOS_COLOR_RGB32 | 0x9D5D00u) /* Warm Amber */
+#define UI_COL_WHITE       (MINIOS_COLOR_RGB32 | 0xFFFFFFu) /* Pure White */
 
 /* Canvas text uses fixed 8x8 bitmap glyphs */
 #define UI_CHAR_W          8
@@ -105,6 +106,25 @@ static inline void ui_progress_bar(int x, int y, int w, int h,
         minios_canvas_rect(x + 1, y + 1, fill_w, h - 2, fg);
 }
 
+static inline void ui_divider(int x, int y, int w) {
+    if (w > 0)
+        minios_canvas_rect(x, y, w, 1, UI_COL_DIV);
+}
+
+static inline void ui_button_ex(int x, int y, int w, int h,
+                                const char *label, uint32_t bg,
+                                uint32_t bdr, uint32_t fg) {
+    ui_card(x, y, w, h, bg, bdr);
+    if (!label)
+        return;
+    int len = (int)strlen(label);
+    int tx = x + (w - len * UI_CHAR_W) / 2;
+    int ty = y + (h - UI_CHAR_H) / 2;
+    if (tx < x + 4)
+        tx = x + 4;
+    ui_text_clip(tx, ty, label, w - 8, fg);
+}
+
 static inline void ui_button(int x, int y, int w, int h,
                              const char *label, int primary, int hovered) {
     uint32_t bg, bdr, fg;
@@ -117,13 +137,7 @@ static inline void ui_button(int x, int y, int w, int h,
         bdr = hovered ? UI_COL_ACCENT : UI_COL_BDR;
         fg = UI_COL_PRI;
     }
-    ui_card(x, y, w, h, bg, bdr);
-    int len = (int)strlen(label);
-    int tx = x + (w - len * UI_CHAR_W) / 2;
-    int ty = y + (h - UI_CHAR_H) / 2;
-    if (tx < x + 4)
-        tx = x + 4;
-    ui_text_clip(tx, ty, label, w - 8, fg);
+    ui_button_ex(x, y, w, h, label, bg, bdr, fg);
 }
 
 static inline void ui_tab_bar(int x, int y, int w, int h,

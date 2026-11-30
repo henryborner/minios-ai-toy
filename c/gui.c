@@ -4103,7 +4103,7 @@ int gui_canvas_cmd(const struct gui_canvas_cmd *cmd) {
             int cx = (int)(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
             int cy = (int)(p[4] | (p[5] << 8) | (p[6] << 16) | (p[7] << 24));
             int rr = (int)(p[8] | (p[9] << 8) | (p[10] << 16) | (p[11] << 24));
-            u8 col = p[12];
+            u32 col = (u32)p[12] | ((u32)p[13] << 8) | ((u32)p[14] << 16) | ((u32)p[15] << 24);
             int fill = (int)(p[16] | (p[17] << 8) | (p[18] << 16) | (p[19] << 24));
             canvas_circle(cx, cy, rr, col, fill);
             p += 20;
