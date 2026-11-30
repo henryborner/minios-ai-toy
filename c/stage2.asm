@@ -47,6 +47,7 @@ stage2_start:
         or      dx, ax
         jz      vga_fallback
         mov     fs, ax
+        mov     bp, MODE_INFO_ADDR
 
 .mode_loop:
         mov     cx, [fs:si]
@@ -58,15 +59,14 @@ stage2_start:
         push    si
         push    cx
         xor     ax, ax
-        mov     es, ax
-        mov     di, MODE_INFO_ADDR
+        mov     di, bp
         mov     cx, 128
         rep     stosw
         pop     cx
         push    cx
 
         mov     ax, 0x4F01
-        mov     di, MODE_INFO_ADDR
+        mov     di, bp
         int     0x10
         pop     cx
         pop     si
@@ -75,7 +75,6 @@ stage2_start:
         jne     .mode_loop
 
         ; Require: mode supported (bit 0) + graphics (bit 4) + LFB (bit 7).
-        mov     bp, MODE_INFO_ADDR
         mov     ax, [bp + 0x00]
         and     ax, 0x0091
         cmp     ax, 0x0091
@@ -90,10 +89,13 @@ stage2_start:
         jne     .mode_loop
         jmp     short .chk_phys
 .is32:
+        cmp     byte [bp + 0x1B], 6                 ; Direct Color
+        jne     .mode_loop
+        cmp     byte [bp + 0x20], 16                ; XRGB8888 (Red at bit 16)
+        jne     .mode_loop
         mov     bh, 4
 .chk_phys:
-        mov     eax, [bp + 0x28]                    ; PhysBasePtr
-        cmp     eax, 0x00100000
+        cmp     word [bp + 0x2A], 0x0010            ; PhysBasePtr >= 1 MiB
         jb      .mode_loop
 
         ; Rank: 3=1024x768, 2=800x600, 1=640x480 (+4 if 32bpp).

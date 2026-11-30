@@ -2560,7 +2560,9 @@ static void vbe_init(void) {
         u32 map_off = vi->phys_base - map_base;
         u32 pitch = vi->pitch ? (u32)vi->pitch : (u32)vi->width * bpp_bytes;
         u32 fb_bytes = pitch * (u32)vi->height;
-        if (map_off + fb_bytes <= 0x00800000u) {
+        int need2 = (map_off + fb_bytes > 0x00400000u);
+        if (map_off + fb_bytes <= 0x00800000u &&
+            (!need2 || map_base <= 0xFF800000u)) {
             u32 cr4;
             __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
             cr4 |= 0x00000010u; /* CR4.PSE for 4 MB supervisor LFB page(s) */

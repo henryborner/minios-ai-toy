@@ -2069,7 +2069,7 @@ int gui_kdiag(int cid, const char *line) {
         term_puts(c, " presents="); term_u32(c, perf_canvas_presents);
         term_puts(c, " cycles="); term_u32(c, perf_redraw_cycles);
         term_puts(c, " max="); term_u32(c, perf_max_cycles);
-        term_puts(c, " wc="); term_u32(c, (u32)vbe_wc); term_puts(c, "\n");
+        term_puts(c, " bpp="); term_u32(c, (u32)vbe_bpp); term_puts(c, " wc="); term_u32(c, (u32)vbe_wc); term_puts(c, "\n");
     } else if (streq(line, "perf reset")) {
         perf_reset();
         term_puts(c, "perf reset\n");

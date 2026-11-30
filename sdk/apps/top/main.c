@@ -93,10 +93,61 @@ struct top_gui_state {
     int sw, sh;
     int tab;         /* 0 = Overview, 1 = Tasks */
     int sel;         /* selected task index */
+    int scroll;      /* first visible task row */
     int mx, my;      /* last mouse coords */
+    int hover_id;    /* cached hover target for instant highlight */
     int self_pid;
     char status[64];
 };
+
+static void tasks_action_layout(int cx, int cw, int *ref_x, int *ref_w,
+                                int *end_x, int *end_w) {
+    int gap = 6;
+    if (cw >= 176) {
+        *end_w = 88;
+        *ref_w = 76;
+    } else {
+        int half = (cw - gap) / 2;
+        if (half < 40) half = 40;
+        *end_w = half;
+        *ref_w = half;
+    }
+    *end_x = cx + cw - *end_w;
+    *ref_x = *end_x - *ref_w - gap;
+    if (*ref_x < cx)
+        *ref_x = cx;
+}
+
+static int compute_hover_id(const struct top_gui_state *st, int n) {
+    if (st->my >= 0 && st->my < TAB_BAR_H) {
+        for (int i = 0; i < 2; i++) {
+            if (ui_hit(st->mx, st->my, 10 + i * TAB_W, 0, TAB_W - 6, TAB_BAR_H))
+                return 10 + i;
+        }
+        return 0;
+    }
+    if (st->tab != 1)
+        return 0;
+    int pad = 10, cx = pad, cy = TAB_BAR_H + pad;
+    int cw = st->cw - pad * 2, btn_h = 24;
+    int th = st->ch - cy - FOOTER_H - pad - btn_h - 8;
+    if (cw < 100 || th < 40)
+        return 0;
+    int y0 = cy + 24, row_h = 18;
+    int max_rows = (th - 26) / row_h;
+    if (max_rows > 0 && ui_hit(st->mx, st->my, cx + 2, y0, cw - 4, max_rows * row_h)) {
+        int idx = st->scroll + (st->my - y0) / row_h;
+        if (idx >= 0 && idx < n)
+            return 100 + idx;
+    }
+    int ay = cy + th + 8, ref_x, ref_w, end_x, end_w;
+    tasks_action_layout(cx, cw, &ref_x, &ref_w, &end_x, &end_w);
+    if (ui_hit(st->mx, st->my, ref_x, ay, ref_w, btn_h))
+        return 20;
+    if (ui_hit(st->mx, st->my, end_x, ay, end_w, btn_h))
+        return 21;
+    return 0;
+}
 
 static void fmt_uptime(uint32_t sec, char *out, size_t n) {
     uint32_t h = sec / 3600u;
@@ -203,9 +254,15 @@ static void draw_tasks_tab(const struct top_gui_state *st,
     int row_h = 18;
     int y0 = cy + 24;
     int max_rows = (th - 26) / row_h;
+    if (max_rows < 1) max_rows = 1;
+    int first = st->scroll;
+    if (first < 0) first = 0;
+    if (first > n - max_rows) first = n - max_rows;
+    if (first < 0) first = 0;
     char buf[32];
-    for (int i = 0; i < n && i < max_rows; i++) {
-        int ry = y0 + i * row_h;
+    for (int r = 0; r < max_rows && (first + r) < n; r++) {
+        int i = first + r;
+        int ry = y0 + r * row_h;
         int is_sel = (i == st->sel);
         int is_hov = ui_hit(st->mx, st->my, cx + 2, ry, cw - 4, row_h);
         if (is_sel)
@@ -227,23 +284,24 @@ static void draw_tasks_tab(const struct top_gui_state *st,
 
     /* Action Bar below table */
     int ay = cy + th + 8;
-    int end_w = 88;
-    int end_x = cx + cw - end_w;
-    int ref_w = 76;
-    int ref_x = end_x - ref_w - 8;
+    int ref_x, ref_w, end_x, end_w;
+    tasks_action_layout(cx, cw, &ref_x, &ref_w, &end_x, &end_w);
 
-    char info[64];
-    if (st->sel >= 0 && st->sel < n) {
-        snprintf(info, sizeof(info), "Sel: PID %u (%s)",
-                 (unsigned)ti[st->sel].pid, ti[st->sel].name);
-    } else {
-        snprintf(info, sizeof(info), "Click a task row");
+    int info_w = ref_x - cx - 8;
+    if (info_w >= 48) {
+        char info[64];
+        if (st->sel >= 0 && st->sel < n) {
+            snprintf(info, sizeof(info), "Sel: PID %u (%s)",
+                     (unsigned)ti[st->sel].pid, ti[st->sel].name);
+        } else {
+            snprintf(info, sizeof(info), "Click a task row");
+        }
+        ui_text_clip(cx + 2, ay + 8, info, info_w, UI_COL_SEC);
     }
-    ui_text_clip(cx + 2, ay + 8, info, ref_x - cx - 8, UI_COL_SEC);
 
-    ui_button(ref_x, ay, ref_w, btn_h, "Refresh", 0,
+    ui_button(ref_x, ay, ref_w, btn_h, (ref_w >= 64) ? "Refresh" : "Ref", 0,
               ui_hit(st->mx, st->my, ref_x, ay, ref_w, btn_h));
-    ui_button(end_x, ay, end_w, btn_h, "End Task", 1,
+    ui_button(end_x, ay, end_w, btn_h, (end_w >= 72) ? "End Task" : "End", 1,
               ui_hit(st->mx, st->my, end_x, ay, end_w, btn_h));
 }
 
@@ -303,6 +361,15 @@ static int run_gui(void) {
         int n = minios_task_list(ti, MAX_TASKS);
         if (st.sel >= n)
             st.sel = (n > 0) ? (n - 1) : 0;
+        {
+            int th = st.ch - (TAB_BAR_H + 10) - FOOTER_H - 10 - 24 - 8;
+            int vis = (th - 26) / 18;
+            if (vis < 1) vis = 1;
+            if (st.sel < st.scroll) st.scroll = st.sel;
+            if (st.sel >= st.scroll + vis) st.scroll = st.sel - vis + 1;
+            if (st.scroll < 0) st.scroll = 0;
+        }
+        st.hover_id = compute_hover_id(&st, n);
 
         render_gui(&st, &si, ti, n);
 
@@ -323,6 +390,11 @@ static int run_gui(void) {
                 if (ev.type == MINIOS_EV_MOUSE_MOVE) {
                     st.mx = ev.x;
                     st.my = ev.y;
+                    int nh = compute_hover_id(&st, n);
+                    if (nh != st.hover_id) {
+                        st.hover_id = nh;
+                        need_redraw = 1;
+                    }
                     continue;
                 }
                 if (ev.type == MINIOS_EV_KEY) {
@@ -378,9 +450,9 @@ static int run_gui(void) {
                         int row_h = 18;
                         int max_rows = (th - 26) / row_h;
                         /* Row selection */
-                        if (ui_hit(ev.x, ev.y, cx + 2, y0, cw - 4,
+                        if (max_rows > 0 && ui_hit(ev.x, ev.y, cx + 2, y0, cw - 4,
                                    max_rows * row_h)) {
-                            int idx = (ev.y - y0) / row_h;
+                            int idx = st.scroll + (ev.y - y0) / row_h;
                             if (idx >= 0 && idx < n) {
                                 st.sel = idx;
                                 st.status[0] = '\0';
@@ -390,10 +462,8 @@ static int run_gui(void) {
                         }
                         /* Action buttons */
                         int ay = cy + th + 8;
-                        int end_w = 88;
-                        int end_x = cx + cw - end_w;
-                        int ref_w = 76;
-                        int ref_x = end_x - ref_w - 8;
+                        int ref_x, ref_w, end_x, end_w;
+                        tasks_action_layout(cx, cw, &ref_x, &ref_w, &end_x, &end_w);
                         if (ui_hit(ev.x, ev.y, ref_x, ay, ref_w, btn_h)) {
                             snprintf(st.status, sizeof(st.status), "Refreshed");
                             need_redraw = 1;

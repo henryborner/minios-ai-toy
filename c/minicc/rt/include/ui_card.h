@@ -91,6 +91,10 @@ static inline void ui_progress_bar(int x, int y, int w, int h,
         return;
     if (num > den)
         num = den;
+    while (den > 0x00FFFFFFu) {
+        num >>= 1;
+        den >>= 1;
+    }
     int inner_w = w - 2;
     int fill_w = (int)((num * (uint32_t)inner_w) / den);
     if (num > 0 && fill_w < 2)
