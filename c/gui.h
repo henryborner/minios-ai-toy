@@ -75,6 +75,7 @@ int gui_canvas_event(struct gui_canvas_event *out);
 extern int scr_w;
 extern int scr_h;
 extern u8 vbe_active;
+extern u8 vbe_bpp;
 extern volatile u8 *vbe_lfb;
 extern u32 vbe_pitch;
 extern u32 vbe_phys_base;

@@ -19,11 +19,36 @@ typedef unsigned char  u8;
 typedef unsigned short u16;
 typedef unsigned int   u32;
 
+/* Freestanding memory intrinsics required by LLVM/Clang under -Oz for struct copies. */
+void *memcpy(void *dst, const void *src, u32 n) {
+    u8 *d = (u8 *)dst;
+    const u8 *s = (const u8 *)src;
+    while (n--) *d++ = *s++;
+    return dst;
+}
+void *memmove(void *dst, const void *src, u32 n) {
+    u8 *d = (u8 *)dst;
+    const u8 *s = (const u8 *)src;
+    if (d < s) {
+        while (n--) *d++ = *s++;
+    } else if (d > s) {
+        d += n; s += n;
+        while (n--) *--d = *--s;
+    }
+    return dst;
+}
+void *memset(void *dst, int c, u32 n) {
+    u8 *d = (u8 *)dst;
+    while (n--) *d++ = (u8)c;
+    return dst;
+}
+
 char cpu[13];
 volatile u32 ticks;
 int scr_w = 320;
 int scr_h = 200;
 u8 vbe_active = 0;
+u8 vbe_bpp = 8;
 volatile u8 *vbe_lfb = 0;
 u32 vbe_pitch = 320;
 u32 vbe_phys_base = 0x000A0000u;
@@ -2506,6 +2531,7 @@ static void vbe_init(void) {
     const volatile struct vbe_boot_info *vi =
         (const volatile struct vbe_boot_info *)0x00000500u;
     vbe_active = 0;
+    vbe_bpp = 8;
     vbe_lfb = 0;
     vbe_pitch = 320;
     vbe_phys_base = 0x000A0000u;
@@ -2517,10 +2543,11 @@ static void vbe_init(void) {
         vi->magic[2] == 'E' && vi->magic[3] == '1' &&
         vi->width >= 640 && vi->width <= 1280 &&
         vi->height >= 480 && vi->height <= 1024 &&
-        vi->bpp == 8 && vi->phys_base >= 0x00100000u) {
+        (vi->bpp == 32 || vi->bpp == 8) && vi->phys_base >= 0x00100000u) {
+        u32 bpp_bytes = (vi->bpp == 32) ? 4u : 1u;
         u32 map_base = vi->phys_base & 0xFFC00000u;
         u32 map_off = vi->phys_base - map_base;
-        u32 pitch = vi->pitch ? (u32)vi->pitch : (u32)vi->width;
+        u32 pitch = vi->pitch ? (u32)vi->pitch : (u32)vi->width * bpp_bytes;
         if (map_off + pitch * (u32)vi->height <= 0x00400000u) {
             u32 cr4;
             __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
@@ -2533,6 +2560,7 @@ static void vbe_init(void) {
             set_cr3((u32)sched_safe_pd);
 
             vbe_active = 1;
+            vbe_bpp = vi->bpp;
             vbe_lfb = (volatile u8 *)(VBE_VIRT_BASE + map_off);
             vbe_pitch = pitch;
             vbe_phys_base = vi->phys_base;
@@ -3293,8 +3321,12 @@ static void bsod_putc(int *x, int *y, char ch) {
     const u8 *glyph = (const u8 *)0x000FFA6E + (u8)ch * 8;
     for (int r = 0; r < 8; r++)
         for (int c = 0; c < 8; c++)
-            if (glyph[r] & (0x80u >> c))
-                base[(*y + r) * pitch + *x + c] = 15;
+            if (glyph[r] & (0x80u >> c)) {
+                if (vbe_active && vbe_bpp == 32)
+                    *(volatile u32 *)(base + (u32)(*y + r) * pitch + (u32)(*x + c) * 4u) = 0x00FFFFFFu;
+                else
+                    base[(*y + r) * pitch + *x + c] = 15;
+            }
     *x += 8;
 }
 
@@ -3361,8 +3393,12 @@ static void bsod_show(u32 vector, u32 *frame) {
         width = 320; height = 200;
     }
     for (int yy = 0; yy < height; yy++)
-        for (int xx = 0; xx < width; xx++)
-            base[(u32)yy * pitch + (u32)xx] = 1;
+        for (int xx = 0; xx < width; xx++) {
+            if (vbe_active && vbe_bpp == 32)
+                *(volatile u32 *)(base + (u32)yy * pitch + (u32)xx * 4u) = 0x000078D4u;
+            else
+                base[(u32)yy * pitch + (u32)xx] = 1;
+        }
     int x = 8, y = 8;
     bsod_puts(&x, &y, "MiniOS KERNEL PANIC\n\n");
     bsod_hex(&x, &y, "vector: ", vector);

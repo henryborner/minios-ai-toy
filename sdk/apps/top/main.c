@@ -4,7 +4,7 @@
  * Replaces c/pylib/top.py with an instant-launch native Ring-3 monitor:
  *   top       : one-shot snapshot (pipe-friendly!)
  *   top -w    : live refreshing console view (q / Ctrl-C to exit)
- *   top -g    : live Canvas GUI monitor window (q / close to exit)
+ *   top -g    : Win10 Minimalist Card Canvas GUI monitor (q / Esc / close)
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -12,6 +12,12 @@
 #include <string.h>
 
 #include <minios.h>
+#include <ui_card.h>
+
+#define TAB_BAR_H   26
+#define TAB_W       92
+#define FOOTER_H    22
+#define MAX_TASKS   16
 
 static const char *state_str(uint32_t st) {
     if (st == 2) return "RUN";
@@ -21,16 +27,23 @@ static const char *state_str(uint32_t st) {
     return "?";
 }
 
+static uint32_t state_color(uint32_t st) {
+    if (st == 2) return UI_COL_OK;
+    if (st == 5) return UI_COL_WARN;
+    if (st == 4) return UI_COL_ACCENT;
+    return UI_COL_SEC;
+}
+
 static void print_snapshot(void) {
     struct minios_sysinfo si;
-    struct minios_taskinfo ti[16];
+    struct minios_taskinfo ti[MAX_TASKS];
     int sw = 0, sh = 0;
     minios_screen_size(&sw, &sh);
     if (minios_sysinfo(&si) != 0) {
         printf("top: sysinfo failed\n");
         return;
     }
-    int n = minios_task_list(ti, 16);
+    int n = minios_task_list(ti, MAX_TASKS);
     uint32_t used = (si.total_frames >= si.free_frames)
                         ? (si.total_frames - si.free_frames) : 0;
     uint32_t pct = si.total_frames ? (used * 100u / si.total_frames) : 0;
@@ -75,79 +88,340 @@ static int run_watch(void) {
     }
 }
 
+struct top_gui_state {
+    int cw, ch;
+    int sw, sh;
+    int tab;         /* 0 = Overview, 1 = Tasks */
+    int sel;         /* selected task index */
+    int mx, my;      /* last mouse coords */
+    int self_pid;
+    char status[64];
+};
+
+static void fmt_uptime(uint32_t sec, char *out, size_t n) {
+    uint32_t h = sec / 3600u;
+    uint32_t m = (sec % 3600u) / 60u;
+    uint32_t s = sec % 60u;
+    if (h > 0)
+        snprintf(out, n, "%uh %02um %02us", (unsigned)h, (unsigned)m, (unsigned)s);
+    else if (m > 0)
+        snprintf(out, n, "%um %02us", (unsigned)m, (unsigned)s);
+    else
+        snprintf(out, n, "%us", (unsigned)s);
+}
+
+static void draw_overview_tab(const struct top_gui_state *st,
+                              const struct minios_sysinfo *si,
+                              const struct minios_taskinfo *ti, int n) {
+    int pad = 10;
+    int cx = pad;
+    int cy = TAB_BAR_H + pad;
+    int cw = st->cw - pad * 2;
+    int avail_h = st->ch - cy - FOOTER_H - pad;
+    if (cw < 120 || avail_h < 80)
+        return;
+
+    uint32_t used = (si->total_frames >= si->free_frames)
+                        ? (si->total_frames - si->free_frames) : 0;
+    uint32_t ram_pct = si->total_frames ? (used * 100u / si->total_frames) : 0;
+    uint32_t heap_pct = (si->heap_used * 100u) / 65536u;
+    if (heap_pct > 100u) heap_pct = 100u;
+
+    /* Card 1: Physical Memory & Kernel Heap */
+    int c1_h = (avail_h >= 210) ? 116 : (avail_h / 2);
+    ui_card(cx, cy, cw, c1_h, UI_COL_SURF, UI_COL_BDR);
+    ui_card_header(cx, cy, cw, "Memory & Runtime", UI_COL_ACCENT);
+
+    char buf[96], upbuf[24];
+    fmt_uptime(si->uptime_s, upbuf, sizeof(upbuf));
+    snprintf(buf, sizeof(buf), "Up %s  |  %dx%d  |  Tasks %u",
+             upbuf, st->sw, st->sh, (unsigned)si->tasks);
+    ui_text_clip(cx + 10, cy + 28, buf, cw - 20, UI_COL_SEC);
+
+    snprintf(buf, sizeof(buf), "RAM  %u / %u KB (%u%%)",
+             (unsigned)(used * 4u), (unsigned)(si->total_frames * 4u),
+             (unsigned)ram_pct);
+    ui_text_clip(cx + 10, cy + 44, buf, cw - 20, UI_COL_PRI);
+    ui_progress_bar(cx + 10, cy + 56, cw - 20, 12, used, si->total_frames,
+                    ram_pct >= 85u ? UI_COL_ERR : UI_COL_ACCENT);
+
+    if (c1_h >= 104) {
+        snprintf(buf, sizeof(buf), "Kernel Heap  %u / 65536 B (%u%%)",
+                 (unsigned)si->heap_used, (unsigned)heap_pct);
+        ui_text_clip(cx + 10, cy + 76, buf, cw - 20, UI_COL_PRI);
+        ui_progress_bar(cx + 10, cy + 88, cw - 20, 12, si->heap_used, 65536u,
+                        UI_COL_TEAL);
+    }
+
+    /* Card 2: Active Process Snapshot */
+    int c2_y = cy + c1_h + 10;
+    int c2_h = (cy + avail_h) - c2_y;
+    if (c2_h < 56)
+        return;
+    ui_card(cx, c2_y, cw, c2_h, UI_COL_SURF, UI_COL_BDR);
+    ui_card_header(cx, c2_y, cw, "Active Processes", UI_COL_ACCENT);
+
+    int row_y = c2_y + 28;
+    int max_y = c2_y + c2_h - 12;
+    for (int i = 0; i < n && row_y <= max_y; i++) {
+        snprintf(buf, sizeof(buf), "#%-2u  %-15s  %3u pgs",
+                 (unsigned)ti[i].pid, ti[i].name, (unsigned)ti[i].pages);
+        ui_text_clip(cx + 10, row_y + 2, buf, cw - 68, UI_COL_PRI);
+        ui_badge(cx + cw - 46, row_y, state_str(ti[i].state),
+                 UI_COL_HOV, state_color(ti[i].state));
+        row_y += 16;
+    }
+}
+
+static void draw_tasks_tab(const struct top_gui_state *st,
+                           const struct minios_taskinfo *ti, int n) {
+    int pad = 10;
+    int cx = pad;
+    int cy = TAB_BAR_H + pad;
+    int cw = st->cw - pad * 2;
+    int btn_h = 24;
+    int th = st->ch - cy - FOOTER_H - pad - btn_h - 8;
+    if (cw < 120 || th < 60)
+        return;
+
+    /* Main Tasks Table Card */
+    ui_card(cx, cy, cw, th, UI_COL_SURF, UI_COL_BDR);
+    minios_canvas_rect(cx + 1, cy + 1, cw - 2, 20, UI_COL_BG);
+    minios_canvas_rect(cx + 1, cy + 21, cw - 2, 1, UI_COL_DIV);
+
+    int col_pid = cx + 10;
+    int col_con = cx + 48;
+    int col_st  = cx + 86;
+    int col_pgs = cx + 134;
+    int col_nam = cx + 188;
+    minios_canvas_text(col_pid, cy + 6, "PID", UI_COL_SEC);
+    minios_canvas_text(col_con, cy + 6, "CON", UI_COL_SEC);
+    minios_canvas_text(col_st,  cy + 6, "ST",  UI_COL_SEC);
+    minios_canvas_text(col_pgs, cy + 6, "PGS", UI_COL_SEC);
+    ui_text_clip(col_nam, cy + 6, "PROCESS", cw - (col_nam - cx) - 8, UI_COL_SEC);
+
+    int row_h = 18;
+    int y0 = cy + 24;
+    int max_rows = (th - 26) / row_h;
+    char buf[32];
+    for (int i = 0; i < n && i < max_rows; i++) {
+        int ry = y0 + i * row_h;
+        int is_sel = (i == st->sel);
+        int is_hov = ui_hit(st->mx, st->my, cx + 2, ry, cw - 4, row_h);
+        if (is_sel)
+            minios_canvas_rect(cx + 2, ry, cw - 4, row_h - 1, UI_COL_ACCENT_SOFT);
+        else if (is_hov)
+            minios_canvas_rect(cx + 2, ry, cw - 4, row_h - 1, UI_COL_HOV);
+
+        snprintf(buf, sizeof(buf), "%u", (unsigned)ti[i].pid);
+        minios_canvas_text(col_pid, ry + 5, buf, UI_COL_PRI);
+        snprintf(buf, sizeof(buf), "%u", (unsigned)ti[i].console);
+        minios_canvas_text(col_con, ry + 5, buf, UI_COL_SEC);
+        minios_canvas_text(col_st, ry + 5, state_str(ti[i].state),
+                           state_color(ti[i].state));
+        snprintf(buf, sizeof(buf), "%u", (unsigned)ti[i].pages);
+        minios_canvas_text(col_pgs, ry + 5, buf, UI_COL_SEC);
+        ui_text_clip(col_nam, ry + 5, ti[i].name, cw - (col_nam - cx) - 8,
+                     UI_COL_PRI);
+    }
+
+    /* Action Bar below table */
+    int ay = cy + th + 8;
+    int end_w = 88;
+    int end_x = cx + cw - end_w;
+    int ref_w = 76;
+    int ref_x = end_x - ref_w - 8;
+
+    char info[64];
+    if (st->sel >= 0 && st->sel < n) {
+        snprintf(info, sizeof(info), "Sel: PID %u (%s)",
+                 (unsigned)ti[st->sel].pid, ti[st->sel].name);
+    } else {
+        snprintf(info, sizeof(info), "Click a task row");
+    }
+    ui_text_clip(cx + 2, ay + 8, info, ref_x - cx - 8, UI_COL_SEC);
+
+    ui_button(ref_x, ay, ref_w, btn_h, "Refresh", 0,
+              ui_hit(st->mx, st->my, ref_x, ay, ref_w, btn_h));
+    ui_button(end_x, ay, end_w, btn_h, "End Task", 1,
+              ui_hit(st->mx, st->my, end_x, ay, end_w, btn_h));
+}
+
+static void render_gui(struct top_gui_state *st,
+                       const struct minios_sysinfo *si,
+                       const struct minios_taskinfo *ti, int n) {
+    static const char *const k_tabs[2] = { "Overview", "Tasks" };
+    int hover_tab = -1;
+    if (st->my >= 0 && st->my < TAB_BAR_H) {
+        for (int i = 0; i < 2; i++) {
+            if (ui_hit(st->mx, st->my, 10 + i * TAB_W, 0, TAB_W - 6, TAB_BAR_H))
+                hover_tab = i;
+        }
+    }
+
+    minios_canvas_clear(UI_COL_BG);
+    ui_tab_bar(0, 0, st->cw, TAB_BAR_H, k_tabs, 2, st->tab, hover_tab, TAB_W);
+
+    if (st->tab == 0)
+        draw_overview_tab(st, si, ti, n);
+    else
+        draw_tasks_tab(st, ti, n);
+
+    /* Subtle status footer */
+    int fy = st->ch - FOOTER_H;
+    minios_canvas_rect(0, fy, st->cw, FOOTER_H, UI_COL_SURF);
+    minios_canvas_rect(0, fy, st->cw, 1, UI_COL_DIV);
+    const char *msg = st->status[0] ? st->status
+                                    : "Tab:View  Up/Dn:Select  q/Esc:Quit";
+    ui_text_clip(10, fy + 7, msg, st->cw - 20, UI_COL_SEC);
+    minios_canvas_present();
+}
+
 static int run_gui(void) {
-    if (minios_canvas_open("MiniOS Top") != 0) {
+    if (minios_canvas_open("MiniOS System Monitor") != 0) {
         printf("top: cannot open canvas\n");
         return 1;
     }
     minios_canvas_batch(1);
     minios_canvas_capture(1);
-    uint8_t bg = minios_rgb(18, 22, 32);
-    uint8_t bar_bg = minios_rgb(45, 52, 68);
-    uint8_t bar_fg = minios_rgb(64, 200, 128);
-    uint8_t hdr = minios_rgb(100, 210, 255);
+
+    struct top_gui_state st;
+    memset(&st, 0, sizeof(st));
+    st.mx = -1;
+    st.my = -1;
+    st.self_pid = minios_getpid();
+    minios_screen_size(&st.sw, &st.sh);
+    minios_canvas_size(&st.cw, &st.ch);
 
     int running = 1;
     while (running) {
         struct minios_sysinfo si;
-        struct minios_taskinfo ti[16];
-        int cw = 200, ch = 160;
-        minios_canvas_size(&cw, &ch);
+        struct minios_taskinfo ti[MAX_TASKS];
+        minios_canvas_size(&st.cw, &st.ch);
         if (minios_sysinfo(&si) != 0)
             break;
-        int n = minios_task_list(ti, 16);
-        uint32_t used = (si.total_frames >= si.free_frames)
-                            ? (si.total_frames - si.free_frames) : 0;
-        int bw = cw - 16;
-        if (bw < 20) bw = 20;
-        int used_w = si.total_frames ? (int)(used * (uint32_t)bw / si.total_frames) : 0;
-        if (used_w > bw) used_w = bw;
+        int n = minios_task_list(ti, MAX_TASKS);
+        if (st.sel >= n)
+            st.sel = (n > 0) ? (n - 1) : 0;
 
-        char line[96];
-        minios_canvas_clear(bg);
-        snprintf(line, sizeof(line), "MiniOS Top  up %us  tasks %u",
-                 (unsigned)si.uptime_s, (unsigned)si.tasks);
-        minios_canvas_text(8, 6, line, hdr);
+        render_gui(&st, &si, ti, n);
 
-        snprintf(line, sizeof(line), "RAM %u/%u KB  heap %u/65536",
-                 (unsigned)(used * 4u), (unsigned)(si.total_frames * 4u),
-                 (unsigned)si.heap_used);
-        minios_canvas_text(8, 20, line, MINIOS_COL_WHITE);
-
-        minios_canvas_rect(8, 34, bw, 10, bar_bg);
-        if (used_w > 0)
-            minios_canvas_rect(8, 34, used_w, 10, bar_fg);
-
-        minios_canvas_text(8, 52, "PID CON ST  PGS NAME", MINIOS_COL_YELLOW);
-        int y = 64;
-        for (int i = 0; i < n && y + 10 < ch - 12; i++) {
-            snprintf(line, sizeof(line), "%-3u %-3u %-3s %-3u %s",
-                     (unsigned)ti[i].pid, (unsigned)ti[i].console,
-                     state_str(ti[i].state), (unsigned)ti[i].pages, ti[i].name);
-            minios_canvas_text(8, y, line, MINIOS_COL_LIGHTGREEN);
-            y += 11;
-        }
-        minios_canvas_text(8, ch - 12, "q / close to exit", MINIOS_COL_LIGHTGRAY);
-        minios_canvas_present();
-
-        for (int s = 0; s < 6; s++) {
+        int need_redraw = 0;
+        for (int s = 0; s < 8 && running && !need_redraw; s++) {
             struct minios_canvas_event ev;
             while (minios_canvas_event(&ev)) {
                 if (ev.type == MINIOS_EV_CLOSE || ev.closed) {
                     running = 0;
                     break;
                 }
-                if (ev.type == MINIOS_EV_KEY &&
-                    (ev.key == 'q' || ev.key == 'Q' || ev.key == 27 || ev.key == 3)) {
-                    running = 0;
+                if (ev.type == MINIOS_EV_RESIZE) {
+                    st.cw = (int)ev.width;
+                    st.ch = (int)ev.height;
+                    need_redraw = 1;
                     break;
+                }
+                if (ev.type == MINIOS_EV_MOUSE_MOVE) {
+                    st.mx = ev.x;
+                    st.my = ev.y;
+                    continue;
+                }
+                if (ev.type == MINIOS_EV_KEY) {
+                    uint32_t k = ev.key;
+                    if (k == 'q' || k == 'Q' || k == MINIOS_KEY_ESC || k == 3) {
+                        running = 0;
+                        break;
+                    }
+                    if (k == '\t') {
+                        st.tab ^= 1;
+                        st.status[0] = '\0';
+                        need_redraw = 1;
+                    } else if (k == '1') {
+                        st.tab = 0;
+                        st.status[0] = '\0';
+                        need_redraw = 1;
+                    } else if (k == '2') {
+                        st.tab = 1;
+                        st.status[0] = '\0';
+                        need_redraw = 1;
+                    } else if (k == MINIOS_KEY_UP && st.sel > 0) {
+                        st.sel--;
+                        need_redraw = 1;
+                    } else if (k == MINIOS_KEY_DOWN && st.sel + 1 < n) {
+                        st.sel++;
+                        need_redraw = 1;
+                    }
+                    continue;
+                }
+                if (ev.type == MINIOS_EV_MOUSE_DOWN) {
+                    st.mx = ev.x;
+                    st.my = ev.y;
+                    /* Tab clicks */
+                    if (ev.y >= 0 && ev.y < TAB_BAR_H) {
+                        for (int i = 0; i < 2; i++) {
+                            if (ui_hit(ev.x, ev.y, 10 + i * TAB_W, 0,
+                                       TAB_W - 6, TAB_BAR_H)) {
+                                st.tab = i;
+                                st.status[0] = '\0';
+                                need_redraw = 1;
+                            }
+                        }
+                        continue;
+                    }
+                    if (st.tab == 1) {
+                        int pad = 10;
+                        int cx = pad;
+                        int cy = TAB_BAR_H + pad;
+                        int cw = st.cw - pad * 2;
+                        int btn_h = 24;
+                        int th = st.ch - cy - FOOTER_H - pad - btn_h - 8;
+                        int y0 = cy + 24;
+                        int row_h = 18;
+                        int max_rows = (th - 26) / row_h;
+                        /* Row selection */
+                        if (ui_hit(ev.x, ev.y, cx + 2, y0, cw - 4,
+                                   max_rows * row_h)) {
+                            int idx = (ev.y - y0) / row_h;
+                            if (idx >= 0 && idx < n) {
+                                st.sel = idx;
+                                st.status[0] = '\0';
+                                need_redraw = 1;
+                            }
+                            continue;
+                        }
+                        /* Action buttons */
+                        int ay = cy + th + 8;
+                        int end_w = 88;
+                        int end_x = cx + cw - end_w;
+                        int ref_w = 76;
+                        int ref_x = end_x - ref_w - 8;
+                        if (ui_hit(ev.x, ev.y, ref_x, ay, ref_w, btn_h)) {
+                            snprintf(st.status, sizeof(st.status), "Refreshed");
+                            need_redraw = 1;
+                        } else if (ui_hit(ev.x, ev.y, end_x, ay, end_w, btn_h)) {
+                            if (st.sel >= 0 && st.sel < n) {
+                                int pid = (int)ti[st.sel].pid;
+                                if (pid == 0 || pid == st.self_pid) {
+                                    snprintf(st.status, sizeof(st.status),
+                                             "Protected PID %d", pid);
+                                } else if (minios_kill(pid) == 0) {
+                                    snprintf(st.status, sizeof(st.status),
+                                             "Ended PID %d", pid);
+                                } else {
+                                    snprintf(st.status, sizeof(st.status),
+                                             "Failed to end PID %d", pid);
+                                }
+                                need_redraw = 1;
+                            }
+                        }
+                    }
                 }
             }
             if (!running || minios_poll_ctrl_c()) {
                 running = 0;
                 break;
             }
-            minios_sleep_ms(50);
+            if (!need_redraw)
+                minios_sleep_ms(50);
         }
     }
 

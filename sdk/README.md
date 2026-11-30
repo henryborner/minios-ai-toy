@@ -12,7 +12,7 @@ Everything is 100% original MIT code.
 ```
 sdk/
   minios-sdk.py          build | inspect | push | run | sync-headers
-  include/               mirror of c/minicc/rt/include (C23 + <minios.h>)
+  include/               mirror of c/minicc/rt/include (C23 + <minios.h> + <ui_card.h>)
   templates/cli_sysinfo/ CLI app: argv, sysinfo, task list, stat, readdir
   templates/gui_bounce/  GUI Canvas app: blit sprite, mouse/keyboard events
 ```

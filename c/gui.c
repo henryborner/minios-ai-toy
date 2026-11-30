@@ -198,6 +198,8 @@ static void canvas_tables_grow(void);
 #define canvas_title     (canvas_active->title)
 
 static u8 *fb;
+static u32 *fb32;
+static u32 pal32[256];
 static const u8 *const FONT = (const u8 *)0x000FFA6E;
 
 static int con_w = 296;
@@ -396,9 +398,20 @@ static void set_palette(void) {
     }
     for (int i = 0; i < 72; i++)
         pal[232 * 3 + i] = win10_ui_palette[i];
-    outb(0x3C8, 0);
-    for (int i = 0; i < 768; i++)
-        outb(0x3C9, pal[i]);
+    for (int i = 0; i < 256; i++) {
+        u32 r6 = pal[i * 3 + 0];
+        u32 g6 = pal[i * 3 + 1];
+        u32 b6 = pal[i * 3 + 2];
+        u32 r8 = (r6 << 2) | (r6 >> 4);
+        u32 g8 = (g6 << 2) | (g6 >> 4);
+        u32 b8 = (b6 << 2) | (b6 >> 4);
+        pal32[i] = (r8 << 16) | (g8 << 8) | b8;
+    }
+    if (vbe_bpp == 8) {
+        outb(0x3C8, 0);
+        for (int i = 0; i < 768; i++)
+            outb(0x3C9, pal[i]);
+    }
 }
 
 static int clip_x0, clip_y0, clip_x1, clip_y1;
@@ -522,6 +535,15 @@ static void fill_rect(int x, int y, int w, int h, u8 color) {
     if (y + h > clip_y1) h = clip_y1 - y;
     if (w <= 0 || h <= 0)
         return;
+    if (vbe_bpp == 32 && fb32) {
+        u32 c32 = pal32[color];
+        for (int yy = 0; yy < h; yy++) {
+            u32 *p = &fb32[(y + yy) * scr_w + x];
+            for (int xx = 0; xx < w; xx++)
+                p[xx] = c32;
+        }
+        return;
+    }
     u32 pattern = (u32)color * 0x01010101u;
     for (int yy = 0; yy < h; yy++) {
         u8 *p = &fb[(y + yy) * scr_w + x];
@@ -530,6 +552,55 @@ static void fill_rect(int x, int y, int w, int h, u8 color) {
             *(u32 *)(p + xx) = pattern;
         while (xx < w)
             p[xx++] = color;
+    }
+}
+
+static void fill_rect32(int x, int y, int w, int h, u32 rgb) {
+    if (w <= 0 || h <= 0 || !fb32)
+        return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x < clip_x0) { w -= clip_x0 - x; x = clip_x0; }
+    if (y < clip_y0) { h -= clip_y0 - y; y = clip_y0; }
+    if (x + w > scr_w) w = scr_w - x;
+    if (y + h > scr_h) h = scr_h - y;
+    if (x + w > clip_x1) w = clip_x1 - x;
+    if (y + h > clip_y1) h = clip_y1 - y;
+    if (w <= 0 || h <= 0)
+        return;
+    for (int yy = 0; yy < h; yy++) {
+        u32 *p = &fb32[(y + yy) * scr_w + x];
+        for (int xx = 0; xx < w; xx++)
+            p[xx] = rgb;
+    }
+}
+
+static void blend_rect32(int x, int y, int w, int h, u32 rgb, u32 alpha) {
+    if (w <= 0 || h <= 0 || !fb32 || alpha == 0)
+        return;
+    if (x < 0) { w += x; x = 0; }
+    if (y < 0) { h += y; y = 0; }
+    if (x < clip_x0) { w -= clip_x0 - x; x = clip_x0; }
+    if (y < clip_y0) { h -= clip_y0 - y; y = clip_y0; }
+    if (x + w > scr_w) w = scr_w - x;
+    if (y + h > scr_h) h = scr_h - y;
+    if (x + w > clip_x1) w = clip_x1 - x;
+    if (y + h > clip_y1) h = clip_y1 - y;
+    if (w <= 0 || h <= 0)
+        return;
+    u32 inv = 256u - alpha;
+    u32 sr = ((rgb >> 16) & 0xFFu) * alpha;
+    u32 sg = ((rgb >> 8) & 0xFFu) * alpha;
+    u32 sb = (rgb & 0xFFu) * alpha;
+    for (int yy = 0; yy < h; yy++) {
+        u32 *p = &fb32[(y + yy) * scr_w + x];
+        for (int xx = 0; xx < w; xx++) {
+            u32 d = p[xx];
+            u32 dr = (sr + ((d >> 16) & 0xFFu) * inv) >> 8;
+            u32 dg = (sg + ((d >> 8) & 0xFFu) * inv) >> 8;
+            u32 db = (sb + (d & 0xFFu) * inv) >> 8;
+            p[xx] = (dr << 16) | (dg << 8) | db;
+        }
     }
 }
 
@@ -628,6 +699,15 @@ static void draw_card(int x, int y, int w, int h, u8 fill, u8 border) {
 
 static void draw_shadow(int x, int y, int w, int h) {
     if (UI_HI) {
+        if (vbe_bpp == 32 && fb32) {
+            /* Smooth 4-layer alpha-blended Win10 card elevation shadow */
+            static const u8 alphas[4] = { 64, 42, 24, 12 };
+            for (int i = 0; i < 4; i++) {
+                blend_rect32(x + w + i, y + 3 + i, 1, h - 1, 0x00000000u, alphas[i]);
+                blend_rect32(x + 3 + i, y + h + i, w - 1 + i, 1, 0x00000000u, alphas[i]);
+            }
+            return;
+        }
         /* Crisp, subtle 3px Win10 card elevation shadow (right + bottom). */
         fill_rect(x + w, y + 3, 2, h, COL_SHADOW_2);
         fill_rect(x + 3, y + h, w, 2, COL_SHADOW_2);
@@ -714,6 +794,14 @@ static void blit_rect(int x, int y, int w, int h) {
     if (w <= 0 || h <= 0)
         return;
     if (vbe_active && vbe_lfb) {
+        if (vbe_bpp == 32 && fb32) {
+            for (int yy = 0; yy < h; yy++) {
+                u8 *dst = (u8 *)vbe_lfb + (u32)(y + yy) * vbe_pitch + (u32)x * 4u;
+                const u8 *src = (const u8 *)(fb32 + (u32)(y + yy) * (u32)scr_w + (u32)x);
+                copy_span(dst, src, w * 4);
+            }
+            return;
+        }
         for (int yy = 0; yy < h; yy++) {
             u8 *dst = (u8 *)vbe_lfb + (u32)(y + yy) * vbe_pitch + (u32)x;
             const u8 *src = fb + (u32)(y + yy) * (u32)scr_w + (u32)x;
@@ -2345,6 +2433,41 @@ void gui_desktop_theme(int t) {
 static void draw_desktop(void) {
     if (UI_HI) {
         int h = TASKBAR_Y;
+        if (vbe_bpp == 32 && fb32) {
+            int y0 = clip_y0 > 0 ? clip_y0 : 0;
+            int y1 = clip_y1 < h ? clip_y1 : h;
+            u32 r0, g0, b0, r1, g1, b1;
+            if (desktop_theme == 1) {
+                r0 = 0x12; g0 = 0x16; b0 = 0x1F;
+                r1 = 0x25; g1 = 0x2C; b1 = 0x3A;
+            } else if (desktop_theme == 2) {
+                r0 = 0xEE; g0 = 0xF3; b0 = 0xF9;
+                r1 = 0xD8; g1 = 0xE5; b1 = 0xF4;
+            } else {
+                /* Silky 24-bit Win10 Fluent deep slate-blue gradient */
+                r0 = 0x0B; g0 = 0x19; b0 = 0x34;
+                r1 = 0x20; g1 = 0x4E; b1 = 0x8C;
+            }
+            int denom = (h > 1) ? (h - 1) : 1;
+            for (int yy = y0; yy < y1; yy++) {
+                u32 r = r0 + ((int)(r1 - r0) * yy) / denom;
+                u32 g = g0 + ((int)(g1 - g0) * yy) / denom;
+                u32 b = b0 + ((int)(b1 - b0) * yy) / denom;
+                fill_rect32(0, yy, scr_w, 1, (r << 16) | (g << 8) | b);
+            }
+            if (desktop_theme == 0) {
+                /* Soft translucent Win10 geometric light panes on bottom-right */
+                int gx = scr_w - 308, gy = h - 208;
+                blend_rect32(gx, gy, 124, 82, 0x0074B9FFu, 34);
+                blend_rect32(gx + 136, gy, 124, 82, 0x008AC8FFu, 42);
+                blend_rect32(gx, gy + 94, 124, 82, 0x0074B9FFu, 30);
+                blend_rect32(gx + 136, gy + 94, 124, 82, 0x009AD2FFu, 46);
+            } else if (desktop_theme == 2) {
+                blend_rect32(scr_w - 300, h - 180, 260, 140, 0x000078D4u, 24);
+            }
+            draw_icons();
+            return;
+        }
         if (desktop_theme == 1) {
             /* Midnight Minimal: clean deep graphite bands */
             int b1 = h / 3, b2 = (h * 2) / 3;
@@ -2935,7 +3058,7 @@ static void draw_system(void) {
             int dx = cx + 96 + (scr_w >= 1000 ? 32 : 24);
             text(dx, cy + 84, "x", COL_TEXT_PRI);
             num_text(dx + 8, cy + 84, (u32)scr_h, COL_TEXT_PRI);
-            text(dx + 36, cy + 84, vbe_active ? " x8 VBE LFB" : " x8 VGA", COL_TEXT_SEC);
+            text(dx + 36, cy + 84, vbe_active ? (vbe_bpp == 32 ? " x32 VBE LFB" : " x8 VBE LFB") : " x8 VGA", COL_TEXT_SEC);
             text(cx + 14, cy + 104, "Boot:", COL_TEXT_SEC);
             text(cx + 96, cy + 104, "1.44 MB Floppy (MiniFS + SaveFS)", COL_TEXT_PRI);
 
@@ -3099,6 +3222,16 @@ static void draw_canvas(int id) {
     if (sy0 < 0) sy0 = 0;
     int span = sx1 - sx0;
     if (span > 0) {
+        if (vbe_bpp == 32 && fb32) {
+            for (int y = sy0; y < sy1; y++) {
+                int py = cy + y;
+                u32 *dst = fb32 + py * scr_w + cx + sx0;
+                const u8 *src = cs->buf + y * CANVAS_MAX_W + sx0;
+                for (int i = 0; i < span; i++)
+                    dst[i] = pal32[src[i]];
+            }
+            return;
+        }
         for (int y = sy0; y < sy1; y++) {
             int py = cy + y;
             u8 *dst = fb + py * scr_w + cx + sx0;
@@ -3275,8 +3408,12 @@ static void cursor_set(int r, int c, u8 col) {
         (px < compose_x0 || py < compose_y0 ||
          px >= compose_x1 || py >= compose_y1))
         return;
-    if ((unsigned)px < (unsigned)scr_w && (unsigned)py < (unsigned)scr_h)
-        fb[py * scr_w + px] = col;
+    if ((unsigned)px < (unsigned)scr_w && (unsigned)py < (unsigned)scr_h) {
+        if (vbe_bpp == 32 && fb32)
+            fb32[py * scr_w + px] = pal32[col];
+        else
+            fb[py * scr_w + px] = col;
+    }
 }
 
 static void cursor_draw_art(void) {
@@ -3997,7 +4134,12 @@ void gui_alloc_fb(void) {
         if (consoles)
             console_cap = NCONS;
     }
-    if (!fb) {
+    if (vbe_bpp == 32) {
+        if (!fb32) {
+            u32 pages = ((u32)scr_w * (u32)scr_h * 4u + 4095u) / 4096u;
+            fb32 = (u32 *)kernel_alloc_pages_zero(pages);
+        }
+    } else if (!fb) {
         u32 pages = ((u32)(scr_w * scr_h) + 4095u) / 4096u;
         fb = (u8 *)kernel_alloc_pages_zero(pages);
     }
@@ -4463,7 +4605,7 @@ static void gui_compose_rect(struct rect r) {
 }
 
 void gui_redraw(void) {
-    if (!fb || redraw_busy)
+    if ((!fb && !fb32) || redraw_busy)
         return;
 
     u32 flags = damage_lock();

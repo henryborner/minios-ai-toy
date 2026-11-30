@@ -1,5 +1,5 @@
 ; =============================================================================
-;  MiniOS 2.0 — Stage 2 VBE 2.0 (1024x768 / 800x600 / 640x480 x 8bpp LFB)
+;  MiniOS 2.0 — Stage 2 VBE 2.0 (1024x768 / 800x600 / 640x480 x 32bpp/8bpp LFB)
 ;  Loaded by boot.asm from LBA 321 to 0x0000:0x7E00 (outside the
 ;  0x8000..0xA3FF FDC DMA buffer). Writes a 16-byte video handoff block at
 ;  0x00000500 ("VBE1" or "VGA1" fallback), enables A20, and enters 32-bit PM.
@@ -9,8 +9,7 @@
 
 VBE_INFO_ADDR   equ 0x0500       ; 512B VbeInfoBlock (0x0500..0x06FF)
 MODE_INFO_ADDR  equ 0x0700       ; 256B ModeInfoBlock (0x0700..0x07FF)
-BEST_BUF        equ 0x0800       ; 14B scratch: mode(2), w(2), h(2), pitch(2), phys(4), rank(2)
-TARGET_BPP      equ 8
+BEST_BUF        equ 0x0800       ; 16B: mode(2), w(2), h(2), pitch(2), phys(4), rank(1), bpp(1)
 
 stage2_start:
         cli
@@ -29,22 +28,21 @@ stage2_start:
 
         ; Zero 0x0500..0x081F and request VBE 2.0 controller info.
         cld
-        xor     ax, ax
         mov     di, VBE_INFO_ADDR
         mov     cx, (512 + 256 + 32) / 2
         rep     stosw
 
-        mov     dword [VBE_INFO_ADDR], 0x32454256   ; "VBE2"
-        mov     ax, 0x4F00
         mov     di, VBE_INFO_ADDR
+        mov     dword [di], 0x32454256              ; "VBE2"
+        mov     ax, 0x4F00
         int     0x10
         cmp     ax, 0x004F
         jne     vga_fallback
-        cmp     dword [VBE_INFO_ADDR], 0x41534556   ; "VESA"
+        cmp     dword [di], 0x41534556              ; "VESA"
         jne     vga_fallback
 
-        mov     si, [VBE_INFO_ADDR + 0x0E]          ; VideoModePtr offset
-        mov     ax, [VBE_INFO_ADDR + 0x10]          ; VideoModePtr segment
+        mov     si, [di + 0x0E]                     ; VideoModePtr offset
+        mov     ax, [di + 0x10]                     ; VideoModePtr segment
         mov     dx, si
         or      dx, ax
         jz      vga_fallback
@@ -62,7 +60,7 @@ stage2_start:
         xor     ax, ax
         mov     es, ax
         mov     di, MODE_INFO_ADDR
-        mov     cx, 256 / 2
+        mov     cx, 128
         rep     stosw
         pop     cx
         push    cx
@@ -77,62 +75,81 @@ stage2_start:
         jne     .mode_loop
 
         ; Require: mode supported (bit 0) + graphics (bit 4) + LFB (bit 7).
-        mov     ax, [MODE_INFO_ADDR + 0x00]
+        mov     bp, MODE_INFO_ADDR
+        mov     ax, [bp + 0x00]
         and     ax, 0x0091
         cmp     ax, 0x0091
         jne     .mode_loop
-        cmp     byte [MODE_INFO_ADDR + 0x19], TARGET_BPP
+
+        ; Accept 32bpp (bh=4) or 8bpp (bh=0).
+        mov     dl, [bp + 0x19]                     ; BitsPerPixel
+        xor     bh, bh
+        cmp     dl, 32
+        je      .is32
+        cmp     dl, 8
         jne     .mode_loop
-        mov     eax, [MODE_INFO_ADDR + 0x28]        ; PhysBasePtr
+        jmp     short .chk_phys
+.is32:
+        mov     bh, 4
+.chk_phys:
+        mov     eax, [bp + 0x28]                    ; PhysBasePtr
         cmp     eax, 0x00100000
         jb      .mode_loop
 
-        ; Rank candidates: 3 = 1024x768, 2 = 800x600, 1 = 640x480.
-        xor     bx, bx
-        mov     ax, [MODE_INFO_ADDR + 0x12]         ; width
-        mov     dx, [MODE_INFO_ADDR + 0x14]         ; height
+        ; Rank: 3=1024x768, 2=800x600, 1=640x480 (+4 if 32bpp).
+        mov     ax, [bp + 0x12]                     ; width
+        mov     dx, [bp + 0x14]                     ; height
+        mov     bl, 3
         cmp     ax, 1024
         jne     .chk800
         cmp     dx, 768
-        jne     .mode_loop
-        mov     bx, 3
-        jmp     .got_rank
+        je      .got_rank
+        jmp     .mode_loop
 .chk800:
+        dec     bl
         cmp     ax, 800
         jne     .chk640
         cmp     dx, 600
-        jne     .mode_loop
-        mov     bx, 2
-        jmp     .got_rank
+        je      .got_rank
+        jmp     .mode_loop
 .chk640:
+        dec     bl
         cmp     ax, 640
         jne     .mode_loop
         cmp     dx, 480
         jne     .mode_loop
-        mov     bx, 1
 .got_rank:
-        cmp     bx, [BEST_BUF + 12]
+        add     bl, bh
+        mov     di, BEST_BUF
+        cmp     bl, [di + 12]
         jbe     .mode_loop
-        mov     [BEST_BUF + 0], cx                  ; mode number
-        mov     [BEST_BUF + 2], ax                  ; width
-        mov     [BEST_BUF + 4], dx                  ; height
-        mov     dx, [MODE_INFO_ADDR + 0x10]         ; BytesPerScanLine
+        mov     [di + 0], cx                        ; mode number
+        mov     [di + 2], ax                        ; width
+        mov     [di + 4], dx                        ; height
+        mov     dx, [bp + 0x10]                     ; BytesPerScanLine
         test    dx, dx
         jnz     .have_pitch
         mov     dx, ax
+        test    bh, bh
+        jz      .have_pitch
+        shl     dx, 2
 .have_pitch:
-        mov     [BEST_BUF + 6], dx                  ; pitch
-        mov     [BEST_BUF + 8], eax                 ; PhysBasePtr
-        mov     [BEST_BUF + 12], bx                 ; rank
-        cmp     bx, 3
+        mov     [di + 6], dx                        ; pitch
+        mov     eax, [bp + 0x28]
+        mov     [di + 8], eax                       ; PhysBasePtr
+        mov     [di + 12], bl                       ; rank
+        mov     al, [bp + 0x19]
+        mov     [di + 13], al                       ; bpp
+        cmp     bl, 7
         jne     .mode_loop
 
 .activate_best:
-        cmp     word [BEST_BUF + 12], 0
+        mov     di, BEST_BUF
+        cmp     byte [di + 12], 0
         je      vga_fallback
 
         ; Activate best VBE mode with Linear Framebuffer (bit 14 = 0x4000).
-        mov     bx, [BEST_BUF + 0]
+        mov     bx, [di + 0]
         or      bx, 0x4000
         mov     ax, 0x4F02
         int     0x10
@@ -140,29 +157,32 @@ stage2_start:
         jne     vga_fallback
 
         ; Populate 16-byte handoff struct at 0x0500 for the 32-bit kernel.
-        mov     dword [0x0500], 0x31454256          ; "VBE1"
-        mov     ax, [BEST_BUF + 2]
-        mov     [0x0504], ax                        ; width
-        mov     ax, [BEST_BUF + 4]
-        mov     [0x0506], ax                        ; height
-        mov     ax, [BEST_BUF + 6]
-        mov     [0x0508], ax                        ; pitch
-        mov     byte [0x050A], TARGET_BPP           ; bpp (8)
-        mov     byte [0x050B], 1                    ; vbe_active = 1
-        mov     eax, [BEST_BUF + 8]
-        mov     [0x050C], eax                       ; PhysBasePtr
-        jmp     enter_pm
+        mov     si, VBE_INFO_ADDR
+        mov     dword [si + 0], 0x31454256          ; "VBE1"
+        mov     ax, [di + 2]
+        mov     [si + 4], ax                        ; width
+        mov     ax, [di + 4]
+        mov     [si + 6], ax                        ; height
+        mov     ax, [di + 6]
+        mov     [si + 8], ax                        ; pitch
+        mov     al, [di + 13]
+        mov     [si + 10], al                       ; bpp (32 or 8)
+        mov     byte [si + 11], 1                   ; vbe_active = 1
+        mov     eax, [di + 8]
+        mov     [si + 12], eax                      ; PhysBasePtr
+        jmp     short enter_pm
 
 vga_fallback:
         mov     ax, 0x0013                          ; Standard VGA 320x200x256
         int     0x10
-        mov     dword [0x0500], 0x31414756          ; "VGA1"
-        mov     word  [0x0504], 320
-        mov     word  [0x0506], 200
-        mov     word  [0x0508], 320
-        mov     byte  [0x050A], 8
-        mov     byte  [0x050B], 0
-        mov     dword [0x050C], 0x000A0000
+        mov     si, VBE_INFO_ADDR
+        mov     dword [si + 0], 0x31414756          ; "VGA1"
+        mov     word  [si + 4], 320
+        mov     word  [si + 6], 200
+        mov     word  [si + 8], 320
+        mov     byte  [si + 10], 8
+        mov     byte  [si + 11], 0
+        mov     dword [si + 12], 0x000A0000
 
 enter_pm:
         cli

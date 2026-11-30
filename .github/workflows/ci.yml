@@ -1,0 +1,82 @@
+name: MiniOS 2.0 Build & QEMU CI
+
+on:
+  push:
+    branches: [ v2-protected-c ]
+  pull_request:
+    branches: [ v2-protected-c ]
+  workflow_dispatch:
+
+jobs:
+  build-and-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install toolchain and headless QEMU
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq clang lld nasm qemu-system-x86
+          # Pin mpy-cross to the MicroPython tag fetched below so frozen .mpy
+          # bytecode stays in lock-step with the v1.24.1 guest runtime.
+          python3 -m pip install --quiet "mpy-cross==1.24.1.post3" pillow
+
+      - name: Cache MicroPython v1.24.1 source
+        id: cache-mpy
+        uses: actions/cache@v4
+        with:
+          path: tools/micropython
+          key: micropython-v1.24.1
+
+      - name: Fetch MicroPython v1.24.1 source (if cache miss)
+        if: steps.cache-mpy.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 --branch v1.24.1 https://github.com/micropython/micropython.git tools/micropython
+
+      - name: Build MiniOS-C.img and verify hard invariants
+        run: |
+          python3 c/build_c.py
+          python3 - << 'EOF'
+          from pathlib import Path
+          img = Path("MiniOS-C.img").stat().st_size
+          kern = Path("c/build/kernel.bin").stat().st_size
+          assert img == 1_474_560, f"MiniOS-C.img size {img} != 1,474,560"
+          assert kern <= 131_072, f"kernel.bin size {kern} > 131,072"
+          print(f"[ci] invariants OK: MiniOS-C.img={img:,} B, kernel.bin={kern:,} B")
+          EOF
+
+      - name: Run QEMU smoke tests (VBE + VGA fallback + 0-frame-leak)
+        run: python3 tools/smoke_test.py
+
+      - name: Run Phase 4 native .MEX regression suite
+        run: python3 c/tests/tools_mex_test.py
+
+      - name: Convert QEMU screenshots to PNG
+        if: always()
+        run: |
+          python3 - << 'EOF'
+          from pathlib import Path
+          from PIL import Image
+          shots = Path("screenshots")
+          if shots.is_dir():
+              for ppm in sorted(shots.glob("*.ppm")):
+                  png = ppm.with_suffix(".png")
+                  Image.open(ppm).save(png)
+                  print(f"[ci] converted {ppm.name} -> {png.name}")
+          EOF
+
+      - name: Upload QEMU screenshots artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: minios-qemu-screenshots
+          path: screenshots/*.png
+          if-no-files-found: ignore

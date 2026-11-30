@@ -4,6 +4,7 @@
 The long-term 0-frame-leak assertion needs a guest metrics channel; this
 version verifies boot, command injection, and non-blank screenshots.
 """
+import os
 import re
 import shutil
 import socket
@@ -14,8 +15,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 IMAGE = ROOT / "MiniOS-C.img"
-QEMU = r"C:\msys64\ucrt64\bin\qemu-system-i386.exe"
-MON = 4466
+QEMU = os.environ.get(
+    "MINIOS_QEMU",
+    r"C:\msys64\ucrt64\bin\qemu-system-i386.exe" if os.name == "nt"
+    else "qemu-system-i386",
+)
 KEYMAP = {
     " ": "spc", "\n": "ret", "-": "minus", ".": "dot", "/": "slash",
     "=": "equal", "*": "shift-8", "(": "shift-9", ")": "shift-0",
@@ -23,9 +27,22 @@ KEYMAP = {
 }
 
 
+def free_port():
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
 class Hmp:
     def __init__(self, port):
-        self.s = socket.create_connection(("127.0.0.1", port), timeout=5)
+        for _ in range(40):
+            try:
+                self.s = socket.create_connection(("127.0.0.1", port), timeout=5)
+                break
+            except OSError:
+                time.sleep(0.15)
         self.s.settimeout(0.2)
         time.sleep(0.2)
         self._drain()
@@ -56,13 +73,11 @@ class Hmp:
 
 def image_nonblank(path):
     data = Path(path).read_bytes()
-    if not data.startswith(b"P6"):
+    m = re.match(rb"^P6\s+(\d+)\s+(\d+)\s+(\d+)\s", data)
+    if not m:
         return False
-    parts = data.split(maxsplit=4)
-    if len(parts) < 5:
-        return False
-    w, h = int(parts[1]), int(parts[2])
-    pix = parts[4]
+    w, h = int(m.group(1)), int(m.group(2))
+    pix = data[m.end():]
     if len(pix) < w * h * 3:
         return False
     return len(set(pix[: w * h * 3])) > 2
@@ -78,7 +93,8 @@ def parse_metrics(log, offset=0):
 
 
 def boot(img, serial_log, display_name):
-    mon = f"tcp:127.0.0.1:{MON},server,nowait"
+    port = free_port()
+    mon = f"tcp:127.0.0.1:{port},server,nowait"
     p = subprocess.Popen([
         QEMU, "-name", display_name,
         "-drive", f"file={img},if=floppy,format=raw,readonly=on",
@@ -87,12 +103,14 @@ def boot(img, serial_log, display_name):
         "-serial", f"file:{serial_log}", "-rtc", "base=localtime",
     ], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
     time.sleep(4.0)
-    return p, Hmp(MON)
+    return p, Hmp(port)
 
 
 def exercise(prefix, img, serial):
-    shot1 = ROOT / f"screenshots/smoke-{prefix}-boot.ppm"
-    shot2 = ROOT / f"screenshots/smoke-{prefix}-cmd.ppm"
+    shots_dir = ROOT / "screenshots"
+    shots_dir.mkdir(parents=True, exist_ok=True)
+    shot1 = shots_dir / f"smoke-{prefix}-boot.ppm"
+    shot2 = shots_dir / f"smoke-{prefix}-cmd.ppm"
     p, h = boot(img, serial, "MiniOS-smoke-" + prefix)
     try:
         h.cmd(f"screendump {shot1.as_posix()}")
@@ -171,7 +189,7 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         td = Path(td)
         serial = td / "serial.log"
-        # 640x480 normal boot
+        # 640x480 / 1024x768 normal boot
         exercise("640", IMAGE, serial)
         regression(IMAGE)
         # force VGA fallback
@@ -181,9 +199,8 @@ def main():
         b[321 * 512 + 0x1FD] = 1
         vga.write_bytes(b)
         exercise("320", vga, td / "serial320.log")
-    print("SMOKE PASS: 640x480 + forced 320x200 boot, command, screenshot and warmed 0-leak checks")
+    print("SMOKE PASS: VBE + forced 320x200 boot, command, screenshot and warmed 0-leak checks")
 
 
 if __name__ == "__main__":
     main()
-
