@@ -167,7 +167,12 @@ def main() -> int:
             h.type('echo "print(6*7)" | py > R2B.TXT ; download R2B.TXT\n')
             data = wait_for(log, b"<<<END>>>", off, 15.0)
             assert b"42" in data, f"2b) echo|py failed: {data!r}"
-            print("[PASS] 2. Pipelines (ls|grep, cat|wc, echo|py) + > / >> redirection", flush=True)
+
+            off = log_size(log)
+            h.type('echo "a\\"b;c|d\\n" > R2Q.TXT ; echo "it\'s $?" >> R2Q.TXT ; echo \'\\$?\' >> R2Q.TXT ; echo x\\;y\\|z\\& >> R2Q.TXT ; download R2Q.TXT\n')
+            data = wait_for(log, b"<<<END>>>", off, 10.0)
+            assert b'a"b;c|d\\n' in data and b"it's 0" in data and b'\\$?' in data and b'x;y|z&' in data, f"2c) quote/escape failed: {data!r}"
+            print("[PASS] 2. Pipelines, redirections, and quote/backslash escaping", flush=True)
 
             # 3. Compile & run external `.MEX | .MEX` pipeline in-guest!
             off = log_size(log)

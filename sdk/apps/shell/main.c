@@ -1380,14 +1380,21 @@ static int spawn_resolved(const struct resolved_exec *rx, int pipe_in,
 
 static void expand_vars(const char *src, char *dst, int cap) {
     int out = 0;
-    int in_sq = 0;
+    char q = 0;
     for (int i = 0; src[i] && out < cap - 1; i++) {
-        if (src[i] == '\'') {
-            in_sq = !in_sq;
+        if (q != '\'' && src[i] == '\\' && src[i + 1]) {
+            dst[out++] = src[i++];
+            if (out < cap - 1)
+                dst[out++] = src[i];
+            continue;
+        }
+        if (src[i] == '\'' || src[i] == '"') {
+            if (!q) q = src[i];
+            else if (q == src[i]) q = 0;
             dst[out++] = src[i];
             continue;
         }
-        if (!in_sq && src[i] == '$' && src[i + 1] == '?') {
+        if (q != '\'' && src[i] == '$' && src[i + 1] == '?') {
             char num[16];
             snprintf(num, sizeof(num), "%d", g_last_status);
             for (int k = 0; num[k] && out < cap - 1; k++)
@@ -1437,7 +1444,8 @@ static int parse_stage(const char *text, struct stage *st) {
             if (*p == '"' || *p == '\'') {
                 char q = *p++;
                 while (*p && *p != q) {
-                    if (q == '"' && *p == '\\' && p[1])
+                    if (q == '"' && *p == '\\' &&
+                        (p[1] == '"' || p[1] == '\\' || p[1] == '$' || p[1] == '`'))
                         p++;
                     if (tb < tb_end)
                         *tb++ = *p;
@@ -1445,6 +1453,10 @@ static int parse_stage(const char *text, struct stage *st) {
                 }
                 if (*p == q)
                     p++;
+                else {
+                    printf("shell: unclosed quote\n");
+                    return -1;
+                }
             } else {
                 if (*p == '\\' && p[1])
                     p++;
@@ -1574,14 +1586,20 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
     int bg = 0;
     {
         int slen = (int)strlen(s);
-        int in_q = 0;
+        int in_q = 0, last_esc = 0;
         for (int i = 0; i < slen; i++) {
+            last_esc = 0;
+            if (in_q != '\'' && s[i] == '\\' && i + 1 < slen) {
+                if (i + 1 == slen - 1) last_esc = 1;
+                i++;
+                continue;
+            }
             if (s[i] == '\'' || s[i] == '"') {
                 if (!in_q) in_q = s[i];
                 else if (in_q == s[i]) in_q = 0;
             }
         }
-        if (!in_q && slen > 0 && s[slen - 1] == '&') {
+        if (!in_q && !last_esc && slen > 0 && s[slen - 1] == '&') {
             bg = 1;
             s[--slen] = 0;
             s = trim_inplace(s);
@@ -1598,6 +1616,10 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
         char q = 0;
         parts[nstages++] = p;
         while (*p) {
+            if (q != '\'' && *p == '\\' && p[1]) {
+                p += 2;
+                continue;
+            }
             if (*p == '\'' || *p == '"') {
                 if (!q) q = *p;
                 else if (q == *p) q = 0;
@@ -1612,8 +1634,10 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
 
     for (int i = 0; i < nstages; i++) {
         char *pt = trim_inplace(parts[i]);
-        if (parse_stage(pt, &g_stages[i]) == 0) {
-            printf("shell: empty command in pipeline\n");
+        int n = parse_stage(pt, &g_stages[i]);
+        if (n <= 0) {
+            if (n == 0)
+                printf("shell: empty command in pipeline\n");
             return 2;
         }
     }
@@ -1901,6 +1925,10 @@ static int run_line_sink(const char *raw_line, int depth, struct out_sink *out) 
         char *start = p;
         char q = 0;
         while (*p) {
+            if (q != '\'' && *p == '\\' && p[1]) {
+                p += 2;
+                continue;
+            }
             if (*p == '\'' || *p == '"') {
                 if (!q) q = *p;
                 else if (q == *p) q = 0;

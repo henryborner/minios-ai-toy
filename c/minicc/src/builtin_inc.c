@@ -2018,8 +2018,7 @@ static const char hdr_minios[] =
 "void minios_screen_size(int *w, int *h);\n"
 "int minios_canvas_capture(int on);\n"
 "\n"
-"#endif /* MINIOS_RT_MINIOS_H */\n"
-;
+"#endif /* MINIOS_RT_MINIOS_H */\n";
 
 static const char hdr_iso646[] =
 "/* MiniOS MiniCC shared runtime - freestanding <iso646.h> (ISO C23 7.9).\n"
