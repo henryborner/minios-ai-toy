@@ -6281,8 +6281,10 @@ int kernel_unlink_gui(const char *name) {
 
 int kernel_readdir_gui(u32 index, char *name, u32 *size, u32 *kind) {
     struct user_dirent d;
+    u32 flags;
+    __asm__ __volatile__("pushf; pop %0" : "=r"(flags) : : "memory");
     int ok = sys_readdir(index, &d);
-    __asm__ __volatile__("sti"); /* sys_readdir leaves IF=0 for syscall context */
+    __asm__ __volatile__("push %0; popf" : : "r"(flags) : "memory", "cc");
     if (!ok)
         return 0;
     for (int j = 0; j < 16; j++)
