@@ -910,10 +910,13 @@ static void bring_front(int id) {
 static void focus_window(int id) {
     if (id < 0 || id >= win_live)
         return;
+    int was_shown = wins[id].visible && !wins[id].minimized;
     wins[id].visible = 1;
     wins[id].minimized = 0;
     focus_win = id;
     bring_front(id);
+    if (!was_shown)
+        mark_window(id);
     int ci = console_index_for_window(id);
     if (ci >= 0) {
         sys_output = &consoles[ci];
@@ -1019,6 +1022,7 @@ static void focus_fallback(void) {
 }
 
 static void hide_window(int id) {
+    mark_window(id);
     wins[id].visible = 0;
     wins[id].minimized = 0;
     if (focus_win == id)
@@ -1026,6 +1030,7 @@ static void hide_window(int id) {
 }
 
 static void minimize_window(int id) {
+    mark_window(id);
     wins[id].visible = 0;
     wins[id].minimized = 1;
     if (focus_win == id)

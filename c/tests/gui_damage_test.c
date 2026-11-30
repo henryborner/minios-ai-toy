@@ -365,6 +365,15 @@ static void tdt_run(void) {
     gui_key('\n');
     TDT_STEP("list-enter");
 
+    /* The list may have selected another window; keep Files out of the
+       geometry checks and make console 2 the focused drag target. */
+    minimize_window(WIN_FILES);
+    TDT_STEP("list-files-minimized");
+    gui_special(5);
+    TDT_STEP("list-refocus-console2");
+    TDT_REQUIRE(focus_win == WIN_C1, "list-refocus-console2",
+                "console 2 did not take focus");
+
     /* Right-click context menu on console 2, then minimize/restore. */
     {
         int x = wins[1].x;
