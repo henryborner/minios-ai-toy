@@ -49,10 +49,6 @@
 #define GUI_KEY_HOME 0xFB
 #define GUI_KEY_END 0xFC
 #define GUI_KEY_DEL 0xFD
-#define SYS_W (UI_HI ? 520 : 236)
-#define SYS_H (UI_HI ? 336 : 98)
-#define ABOUT_W (UI_HI ? 360 : 208)
-#define ABOUT_H (UI_HI ? 236 : 104)
 
 #define NCONS 8
 #define WIN_C0 0
@@ -63,10 +59,7 @@
 #define WIN_C5 5
 #define WIN_C6 6
 #define WIN_C7 7
-#define WIN_SYS 8
-#define WIN_ABOUT 9
-#define WIN_FILES 10
-#define WIN_SYS_COUNT 11
+#define WIN_SYS_COUNT 8
 #define WIN_CANVAS_BASE WIN_SYS_COUNT
 
 #define MENU_X (UI_HI ? 8 : 2)
@@ -93,13 +86,7 @@
 #define HIT_TB_WIN 5
 #define HIT_TB_WINDOW_BASE 400000
 #define HIT_MENU_BASE 100
-#define HIT_OK 300
 #define HIT_CTX_BASE 1000
-#define HIT_SYS_TAB_BASE 1600
-#define HIT_SYS_ROW_BASE 1700
-#define HIT_SYS_KILL 1800
-#define HIT_FILES_ROW_BASE 1900
-#define HIT_FILES_BTN_BASE 2000
 #define HIT_ICON_BASE 2100
 /* Per-window ranges are spaced so a growable window table cannot collide. */
 #define HIT_CLOSE_BASE 10000
@@ -232,14 +219,10 @@ static u8 term_default_attr = 0xF0;
 static int term_dark;
 static volatile int pending_py_flag;
 static char pending_py_name[17];
-static int files_scroll;
-static int files_sel;
 void gui_desktop_theme(int t);
 static int icon_sel = -1;
 static int desktop_theme;
 static int canvas_slot_for_window(int id);
-static int sys_tab;
-static int sys_task_sel;
 static char clipboard[256];
 static int clipboard_len;
 static int sel_id = -1;
@@ -301,9 +284,6 @@ static int prev_snap_mode;
 static int prev_desktop_theme;
 static int prev_clock_ok;
 static char prev_clock[6];
-static u32 prev_panel_tick;
-static int prev_sys_tab = -1, prev_sys_sel = -1;
-static int prev_files_sel = -1, prev_files_scroll;
 static int prev_caret_valid, prev_caret_x, prev_caret_y;
 static u8 prev_caret_on;
 
@@ -668,14 +648,6 @@ static void text_clip(int x, int y, const char *s, u8 color, int maxx) {
     }
 }
 
-static void text2(int x, int y, const char *s, u8 color) {
-    while (*s) {
-        draw_char(x, y, *s++, color, 2);
-        x += 16;
-        if (x >= scr_w)
-            break;
-    }
-}
 
 static int inside(int x, int y, int rx, int ry, int rw, int rh);
 
@@ -733,27 +705,6 @@ static void draw_minios_logo(int x, int y, int w, int h, u8 col) {
     }
 }
 
-static void draw_btn_flat(int x, int y, int w, int h, const char *label,
-                          int hit, int primary) {
-    int hov = inside(pointer_x, pointer_y, x, y, w, h);
-    int prs = is_pressed(hit);
-    u8 bg, bdr, fg;
-    if (primary) {
-        bg = prs ? 1 : (hov ? COL_ACCENT_HOV : COL_ACCENT);
-        bdr = bg;
-        fg = 15;
-    } else {
-        bg = prs ? COL_ACCENT_SOFT : (hov ? COL_CARD_HOV : COL_CARD_SURF);
-        bdr = (hov || prs) ? COL_ACCENT : COL_BORDER;
-        fg = COL_TEXT_PRI;
-    }
-    draw_card(x, y, w, h, bg, bdr);
-    int len = 0;
-    while (label[len]) len++;
-    int tx = x + (w - len * 8) / 2;
-    int ty = y + (h - UI_FONT_H) / 2;
-    text(tx, ty, label, fg);
-}
 
 static void raise_box_col(int x, int y, int w, int h, u8 face) {
     fill_rect(x, y, w, h, 0);
@@ -955,8 +906,7 @@ int gui_runtime_keyboard_wanted(void) {
         if (ci >= 0)
             return canvases[ci].open && canvases[ci].key_capture;
     }
-    return menu_open || list_open || focus_win == WIN_ABOUT ||
-           focus_win == WIN_SYS || focus_win == WIN_FILES;
+    return menu_open || list_open;
 }
 
 extern u32 kernel_current_pid(void);
@@ -1146,10 +1096,7 @@ static void init_windows(void) {
             wins[WIN_C0 + i].x = base_x + i * 26;
             wins[WIN_C0 + i].y = base_y + i * 24;
         }
-        wins[WIN_SYS].x = (scr_w - SYS_W) / 2 + 40;
-        wins[WIN_SYS].y = (TASKBAR_Y - SYS_H) / 2;
-        wins[WIN_ABOUT].x = (scr_w - ABOUT_W) / 2;
-        wins[WIN_ABOUT].y = (TASKBAR_Y - ABOUT_H) / 2;
+
     } else if (scr_w >= 640) {
         term_width = 72;
         term_vis = 26;
@@ -1167,9 +1114,7 @@ static void init_windows(void) {
         wins[WIN_C6].x = 60;  wins[WIN_C6].y = 166;
         wins[WIN_C7].x = 68;  wins[WIN_C7].y = 176;
 
-        wins[WIN_SYS].x = 300; wins[WIN_SYS].y = 260;
-        wins[WIN_ABOUT].x = (scr_w - ABOUT_W) / 2;
-        wins[WIN_ABOUT].y = (TASKBAR_Y - ABOUT_H) / 2;
+
     } else {
         term_width = 35;
         term_vis = 14;
@@ -1187,8 +1132,7 @@ static void init_windows(void) {
         wins[WIN_C6].x = 36;  wins[WIN_C6].y = 52;
         wins[WIN_C7].x = 40;  wins[WIN_C7].y = 56;
 
-        wins[WIN_SYS].x = 42; wins[WIN_SYS].y = 42;
-        wins[WIN_ABOUT].x = 56; wins[WIN_ABOUT].y = 48;
+
     }
 
     for (int i = 0; i < NCONS; i++) {
@@ -1210,24 +1154,7 @@ static void init_windows(void) {
         wins[i].title = consoles[i].title;
     }
 
-    wins[WIN_SYS].w = UI_HI ? SYS_W : ((scr_w >= 640) ? 320 : SYS_W);
-    wins[WIN_SYS].h = UI_HI ? SYS_H : ((scr_w >= 640) ? 190 : SYS_H);
-    wins[WIN_SYS].visible = 0;
-    wins[WIN_SYS].minimized = 0;
-    wins[WIN_SYS].title = "System Information";
 
-    wins[WIN_ABOUT].w = ABOUT_W; wins[WIN_ABOUT].h = ABOUT_H;
-    wins[WIN_ABOUT].visible = 0;
-    wins[WIN_ABOUT].minimized = 0;
-    wins[WIN_ABOUT].title = "About MiniOS";
-
-    wins[WIN_FILES].w = UI_HI ? 520 : ((scr_w >= 640) ? 380 : 272);
-    wins[WIN_FILES].h = UI_HI ? 380 : ((scr_w >= 640) ? 160 : 82);
-    wins[WIN_FILES].x = UI_HI ? 180 : ((scr_w >= 640) ? 24 : 20);
-    wins[WIN_FILES].y = UI_HI ? 120 : ((scr_w >= 640) ? 286 : 104);
-    wins[WIN_FILES].visible = 0;
-    wins[WIN_FILES].minimized = 0;
-    wins[WIN_FILES].title = "Files";
 
     win_live = WIN_SYS_COUNT;
     for (int i = 0; i < win_live; i++)
@@ -1947,11 +1874,11 @@ static void gui_shell_exec(const char *cmd) {
 
 void gui_open_syswin(int which) {
     if (which == 0)
-        focus_window(WIN_FILES);
+        gui_shell_exec("files");
     else if (which == 1)
-        focus_window(WIN_SYS);
+        gui_shell_exec("settings system");
     else if (which == 2)
-        focus_window(WIN_ABOUT);
+        gui_shell_exec("settings about");
 }
 
 #ifdef MINIOS_KDIAG_EXTRA
@@ -2290,8 +2217,7 @@ int gui_kdiag(int cid, const char *line) {
         if (n >= 1 && n <= console_count)
             focus_window(consoles[n - 1].win_id);
     } else if (streq(line, "sysinfo tasks")) {
-        sys_tab = 1;
-        focus_window(WIN_SYS);
+        gui_shell_exec("settings system");
     } else if (streq(line, "theme classic")) {
         gui_desktop_theme(0); term_puts(c, "Theme: Classic Teal\n");
     } else if (streq(line, "theme midnight")) {
@@ -2595,8 +2521,7 @@ static void draw_desktop(void) {
 }
 
 static int taskbar_show(int id) {
-    if (id == WIN_SYS)
-        return 0;
+
     return wins[id].visible || wins[id].minimized;
 }
 
@@ -2629,8 +2554,6 @@ static int taskbar_label(int id, char *buf) {
         return 4;
     }
     const char *s = wins[id].title;
-    if (id == WIN_FILES) s = "Files";
-    else if (id == WIN_ABOUT) s = "About";
     int lim = UI_HI ? 12 : 8;
     int n = 0;
     while (n < lim && s && s[n])
@@ -2742,7 +2665,7 @@ static void draw_taskbar(void) {
         classic_bevel(4, ty + 5, 44, TASKBAR_H - 9, sp);
         draw_minios_logo(18 + (sp ? 1 : 0), ty + 12 + (sp ? 1 : 0), 16, 13, 1);
 
-        taskbar_button(52, ty + 1, 50, "Sys", HIT_TB_SYS, focus_win == WIN_SYS);
+        taskbar_button(52, ty + 1, 50, "Sys", HIT_TB_SYS, 0);
         taskbar_button(106, ty + 1, 54, "Wins", HIT_TB_WIN, list_open);
 
         int dx = 166, limit = scr_w - 134;
@@ -2773,7 +2696,7 @@ static void draw_taskbar(void) {
         if (menu_open)
             fill_rect(10, ty + TASKBAR_H - 2, 28, 2, COL_ACCENT_HOV);
 
-        taskbar_button(50, ty + 1, 52, "Sys", HIT_TB_SYS, focus_win == WIN_SYS);
+        taskbar_button(50, ty + 1, 52, "Sys", HIT_TB_SYS, 0);
         taskbar_button(104, ty + 1, 56, "Wins", HIT_TB_WIN, list_open);
 
         int dx = 166;
@@ -2807,7 +2730,7 @@ static void draw_taskbar(void) {
     fill_rect(0, ty + 1, scr_w, 1, 8);
 
     taskbar_button(2, ty + 2, 44, "Start", HIT_START, menu_open);
-    taskbar_button(48, ty + 2, 50, "Sys", HIT_TB_SYS, focus_win == WIN_SYS);
+    taskbar_button(48, ty + 2, 50, "Sys", HIT_TB_SYS, 0);
     taskbar_button(100, ty + 2, 56, "Wins", HIT_TB_WIN, list_open);
 
     int dx = 160;
@@ -2984,325 +2907,6 @@ static void draw_console(int ci) {
     }
 }
 
-static void draw_files(void) {
-    struct window *w = &wins[WIN_FILES];
-    window_frame(WIN_FILES);
-    clip_set(w->x + 1, w->y + TITLE_H, w->w - 2, w->h - TITLE_H - 1);
-    int x = w->x, y = w->y;
-    extern int kernel_readdir_gui(u32 index, char *name, u32 *size, u32 *kind);
-
-    if (UI_HI) {
-        const char *btns[4] = { "Open", "Hex", "Delete", "Sync" };
-        int bx = x + 14;
-        int by = y + TITLE_H + 10;
-        for (int i = 0; i < 4; i++) {
-            int bw = (i == 2) ? 74 : 64;
-            draw_btn_flat(bx, by, bw, 26, btns[i], HIT_FILES_BTN_BASE + i, i == 0);
-            bx += bw + 8;
-        }
-        int cx = x + 14;
-        int cy = by + 36;
-        int cw = w->w - 28;
-        int ch = w->h - (cy - y) - 14;
-        if (ch < 40) ch = 40;
-        draw_card(cx, cy, cw, ch, COL_CARD_SURF, COL_BORDER);
-        fill_rect(cx + 1, cy + 1, cw - 2, 24, COL_CARD_BG);
-        fill_rect(cx + 1, cy + 25, cw - 2, 1, COL_BORDER_IN);
-        text(cx + 12, cy + 5, "NAME", COL_TEXT_SEC);
-        text(cx + cw - 154, cy + 5, "STORE", COL_TEXT_SEC);
-        text(cx + cw - 72, cy + 5, "SIZE", COL_TEXT_SEC);
-
-        int row_h = 22;
-        int rows = (ch - 30) / row_h;
-        for (int r = 0; r < rows; r++) {
-            char name[17];
-            u32 size = 0, kind = 0;
-            if (!kernel_readdir_gui((u32)(files_scroll + r), name, &size, &kind))
-                break;
-            int ry = cy + 28 + r * row_h;
-            if (r == files_sel)
-                fill_rect(cx + 2, ry, cw - 4, row_h, COL_ACCENT_SOFT);
-            text_clip(cx + 12, ry + 3, name,
-                      (r == files_sel) ? COL_ACCENT : COL_TEXT_PRI, cx + cw - 160);
-            /* Compact RAM/ROM badge */
-            u8 bcol = (kind == 2) ? 2 : COL_ACCENT;
-            fill_rect(cx + cw - 154, ry + 3, 36, 16, bcol);
-            text(cx + cw - 148, ry + 3, (kind == 2) ? "RAM" : "ROM", 15);
-            int n = 0;
-            char sz[16];
-            u32 v = size;
-            do { sz[n++] = (char)('0' + v % 10); v /= 10; } while (v);
-            int sx = cx + cw - 12 - n * 8;
-            for (int k = 0; k < n; k++)
-                draw_char(sx + k * 8, ry + 3, sz[n - 1 - k], COL_TEXT_SEC, 1);
-        }
-        return;
-    }
-
-    const char *btns[4] = { "Open", "Hex", "Del", "Sync" };
-    int bx = x + 6;
-    for (int i = 0; i < 4; i++) {
-        int bw = (i == 1 || i == 2) ? 30 : 38;
-        fill_rect(bx, y + 19, bw, 12, 7);
-        fill_rect(bx + 1, y + 20, bw - 2, 1, 15);
-        fill_rect(bx + 1, y + 30, bw - 2, 1, 8);
-        text(bx + 4, y + 21, btns[i], 0);
-        bx += bw + 4;
-    }
-    int rows = (w->h - 41) / 9;
-    for (int r = 0; r < rows; r++) {
-        char name[17];
-        u32 size = 0, kind = 0;
-        if (!kernel_readdir_gui((u32)(files_scroll + r), name, &size, &kind))
-            break;
-        int ry = y + 35 + r * 9;
-        if (r == files_sel)
-            fill_rect(x + 2, ry - 1, w->w - 4, 9, 11);
-        int c = (r == files_sel) ? 0 : ((kind == 2) ? 10 : 3);
-        text_clip(x + 6, ry, name, c, x + w->w - 64);
-        int n = 0;
-        char sz[16];
-        u32 v = size;
-        do { sz[n++] = (char)('0' + v % 10); v /= 10; } while (v);
-        int sx = x + w->w - 8 - n * 8;
-        for (int k = 0; k < n; k++)
-            draw_char(sx + k * 8, ry, sz[n - 1 - k], 8, 1);
-    }
-}
-
-static void num_text(int x, int y, u32 v, u8 col) {
-    char b[12];
-    int n = 0;
-    do { b[n++] = (char)('0' + v % 10); v /= 10; } while (v);
-    for (int k = 0; k < n; k++)
-        draw_char(x + k * 8, y, b[n - 1 - k], col, 1);
-}
-
-static int name_ext_is(const char *name, const char *ext) {
-    int n = 0, e = 0;
-    while (name[n]) n++;
-    while (ext[e]) e++;
-    if (n < e)
-        return 0;
-    for (int i = 0; i < e; i++) {
-        char a = name[n - e + i];
-        char b = ext[i];
-        if (a >= 'a' && a <= 'z') a = (char)(a - 'a' + 'A');
-        if (b >= 'a' && b <= 'z') b = (char)(b - 'a' + 'A');
-        if (a != b)
-            return 0;
-    }
-    return 1;
-}
-
-/* Phase 2A/3B: first-class Files-window open behaviour via SHELL.MEX. */
-static void open_file_entry(const char *name) {
-    char cmd[64];
-    const char *pre = "";
-    if (name_ext_is(name, ".PY"))
-        pre = "py ";
-    else if (name_ext_is(name, ".SH"))
-        pre = "sh ";
-    else if (name_ext_is(name, ".C") || name_ext_is(name, ".H") ||
-             name_ext_is(name, ".TXT") || name_ext_is(name, ".MD") ||
-             name_ext_is(name, ".LOG"))
-        pre = "edit ";
-    else if (!name_ext_is(name, ".MEX"))
-        pre = "exec ";
-    int n = 0;
-    while (pre[n] && n < 16) {
-        cmd[n] = pre[n];
-        n++;
-    }
-    for (int i = 0; name[i] && n < 62; i++)
-        cmd[n++] = name[i];
-    cmd[n] = 0;
-    gui_shell_exec(cmd);
-}
-
-static void files_open_selected(void) {
-    extern int kernel_readdir_gui(u32 index, char *name, u32 *size, u32 *kind);
-    char name[17];
-    u32 size = 0, kind = 0;
-    if (!kernel_readdir_gui((u32)(files_scroll + files_sel), name, &size, &kind))
-        return;
-    open_file_entry(name);
-}
-
-static void draw_system(void) {
-    struct window *w = &wins[WIN_SYS];
-    window_frame(WIN_SYS);
-    clip_set(w->x + 1, w->y + TITLE_H, w->w - 2, w->h - TITLE_H - 1);
-    int x = w->x, y = w->y;
-    const char *tabs[3] = { "Overview", "Tasks", "Memory" };
-
-    if (UI_HI) {
-        int tab_y = y + TITLE_H;
-        fill_rect(x + 1, tab_y, w->w - 2, 32, COL_CARD_SURF);
-        fill_rect(x + 1, tab_y + 31, w->w - 2, 1, COL_BORDER_IN);
-        for (int i = 0; i < 3; i++) {
-            int tx = x + 14 + i * 100;
-            int active = (sys_tab == i);
-            text(tx + 8, tab_y + 8, tabs[i], active ? COL_ACCENT : COL_TEXT_SEC);
-            if (active)
-                fill_rect(tx + 4, tab_y + 29, 80, 2, COL_ACCENT);
-        }
-        int cx = x + 14;
-        int cy = tab_y + 44;
-        int cw = w->w - 28;
-        int ch = w->h - (cy - y) - 14;
-        if (sys_tab == 0) {
-            /* Two stacked clean MiniOS cards */
-            int h1 = 128;
-            draw_card(cx, cy, cw, h1, COL_CARD_SURF, COL_BORDER);
-            text(cx + 14, cy + 12, "Device & Display", COL_ACCENT);
-            fill_rect(cx + 14, cy + 32, cw - 28, 1, COL_BORDER_IN);
-            text(cx + 14, cy + 40, "System:", COL_TEXT_SEC);
-            text(cx + 96, cy + 40, "MiniOS 2.0 (32-bit Ring 3)", COL_TEXT_PRI);
-            text(cx + 14, cy + 62, "CPU:", COL_TEXT_SEC);
-            text(cx + 96, cy + 62, cpu, COL_TEXT_PRI);
-            text(cx + 14, cy + 84, "Display:", COL_TEXT_SEC);
-            num_text(cx + 96, cy + 84, (u32)scr_w, COL_TEXT_PRI);
-            int dx = cx + 96 + (scr_w >= 1000 ? 32 : 24);
-            text(dx, cy + 84, "x", COL_TEXT_PRI);
-            num_text(dx + 8, cy + 84, (u32)scr_h, COL_TEXT_PRI);
-            text(dx + 36, cy + 84, vbe_active ? (vbe_bpp == 32 ? " x32 VBE LFB" : " x8 VBE LFB") : " x8 VGA", COL_TEXT_SEC);
-            text(cx + 14, cy + 104, "Boot:", COL_TEXT_SEC);
-            text(cx + 96, cy + 104, "1.44 MB Floppy (MiniFS + SaveFS)", COL_TEXT_PRI);
-
-            int cy2 = cy + h1 + 12;
-            int h2 = ch - h1 - 12;
-            if (h2 < 70) h2 = 70;
-            draw_card(cx, cy2, cw, h2, COL_CARD_SURF, COL_BORDER);
-            text(cx + 14, cy2 + 12, "Runtime", COL_ACCENT);
-            text(cx + 14, cy2 + 36, "Uptime:", COL_TEXT_SEC);
-            text(cx + 96, cy2 + 36, uptime_str, COL_TEXT_PRI);
-            text(cx + 240, cy2 + 36, "Heap:", COL_TEXT_SEC);
-            num_text(cx + 292, cy2 + 36, heap_used, COL_TEXT_PRI);
-            extern u32 kernel_free_frames(void);
-            extern u32 kernel_total_frames(void);
-            u32 ft = kernel_total_frames(), ff = kernel_free_frames();
-            int bw = cw - 28;
-            fill_rect(cx + 14, cy2 + 62, bw, 8, COL_CARD_HOV);
-            u32 used = ft ? (ft - ff) * (u32)bw / ft : 0;
-            if (used < 4) used = 4;
-            fill_rect(cx + 14, cy2 + 62, (int)used, 8, COL_ACCENT);
-        } else if (sys_tab == 1) {
-            int th = ch - 38;
-            if (th < 120) th = 120;
-            draw_card(cx, cy, cw, th, COL_CARD_SURF, COL_BORDER);
-            fill_rect(cx + 1, cy + 1, cw - 2, 24, COL_CARD_BG);
-            fill_rect(cx + 1, cy + 25, cw - 2, 1, COL_BORDER_IN);
-            text(cx + 12, cy + 5, "PID", COL_TEXT_SEC);
-            text(cx + 56, cy + 5, "CON", COL_TEXT_SEC);
-            text(cx + 100, cy + 5, "STATE", COL_TEXT_SEC);
-            text(cx + 162, cy + 5, "PAGES", COL_TEXT_SEC);
-            text(cx + 230, cy + 5, "PROCESS", COL_TEXT_SEC);
-            extern int kernel_task_snapshot(int, u32 *, int *, u32 *, u32 *, char *);
-            for (int i = 0; i < 8; i++) {
-                u32 pid, state, pages;
-                int con;
-                char name[16];
-                if (!kernel_task_snapshot(i, &pid, &con, &state, &pages, name))
-                    break;
-                int ry = cy + 28 + i * 22;
-                if (ry + 20 > cy + th - 2)
-                    break;
-                if (i == sys_task_sel)
-                    fill_rect(cx + 2, ry, cw - 4, 22, COL_ACCENT_SOFT);
-                num_text(cx + 12, ry + 3, pid, COL_TEXT_PRI);
-                num_text(cx + 56, ry + 3, (u32)con, COL_TEXT_SEC);
-                text(cx + 100, ry + 3, state == 2 ? "RUN" : (state == 4 ? "BLK" :
-                                  (state == 5 ? "STP" : "RDY")),
-                     state == 2 ? 2 : COL_TEXT_SEC);
-                num_text(cx + 162, ry + 3, pages, COL_TEXT_SEC);
-                text_clip(cx + 230, ry + 3, name, COL_TEXT_PRI, cx + cw - 8);
-            }
-            draw_btn_flat(cx + cw - 108, cy + th + 10, 108, 28, "End Task", HIT_SYS_KILL, 0);
-        } else {
-            extern u32 kernel_free_frames(void);
-            extern u32 kernel_total_frames(void);
-            u32 ft = kernel_total_frames();
-            u32 ff = kernel_free_frames();
-            draw_card(cx, cy, cw, ch, COL_CARD_SURF, COL_BORDER);
-            text(cx + 16, cy + 16, "Physical Memory Pool", COL_ACCENT);
-            fill_rect(cx + 16, cy + 38, cw - 32, 1, COL_BORDER_IN);
-            text(cx + 16, cy + 52, "Free frames:", COL_TEXT_SEC);
-            num_text(cx + 132, cy + 52, ff, COL_TEXT_PRI);
-            text(cx + 196, cy + 52, "/ ", COL_TEXT_SEC);
-            num_text(cx + 212, cy + 52, ft, COL_TEXT_PRI);
-
-            int bw = cw - 32;
-            draw_card(cx + 16, cy + 84, bw, 18, COL_CARD_BG, COL_BORDER);
-            u32 used = ft ? (ft - ff) * (u32)(bw - 2) / ft : 0;
-            if (used < 4) used = 4;
-            fill_rect(cx + 17, cy + 85, (int)used, 16, COL_ACCENT);
-
-            text(cx + 16, cy + 122, "Kernel heap:", COL_TEXT_SEC);
-            num_text(cx + 132, cy + 122, heap_used, COL_TEXT_PRI);
-            text(cx + 16, cy + 150, "RAMFS & Ring-3 address spaces share the 4 KB frame pool.", COL_TEXT_SEC);
-        }
-        return;
-    }
-
-    int tw = (w->w >= 300) ? 76 : 72;
-    for (int i = 0; i < 3; i++) {
-        int tx = x + 6 + i * (tw + 4);
-        fill_rect(tx, y + 18, tw, 13, sys_tab == i ? 1 : 8);
-        fill_rect(tx, y + 18, tw, 1, 15);
-        text(tx + 5, y + 20, tabs[i], 15);
-    }
-    if (sys_tab == 0) {
-        text(x + 6, y + 35, "MiniOS 2.0 - System Info", 1);
-        text(x + 6, y + 46, "CPU:", 0); text(x + 46, y + 46, cpu, 0);
-        text(x + 6, y + 55, "Heap:", 0); num_text(x + 46, y + 55, heap_used, 0);
-        text(x + 6, y + 64,
-             vbe_active ? "Video: VBE LFB" : "Video: VGA 320x200x256", 0);
-        text(x + 6, y + 73, "Boot: 1.44MB floppy", 0);
-        text(x + 6, y + 81, "Uptime:", 0);
-        text(x + 70, y + 81, uptime_str, 0);
-    } else if (sys_tab == 1) {
-        text(x + 6, y + 35, "PID", 8);
-        text(x + 34, y + 35, "CON", 8);
-        text(x + 64, y + 35, "ST", 8);
-        text(x + 84, y + 35, "PGS", 8);
-        text(x + 136, y + 35, "NAME", 8);
-        extern int kernel_task_snapshot(int, u32 *, int *, u32 *, u32 *, char *);
-        for (int i = 0; i < 8; i++) {
-            u32 pid, state, pages;
-            int con;
-            char name[16];
-            if (!kernel_task_snapshot(i, &pid, &con, &state, &pages, name))
-                break;
-            int ry = y + 45 + i * 9;
-            if (i == sys_task_sel) fill_rect(x + 2, ry - 1, w->w - 4, 9, 11);
-            num_text(x + 6, ry, pid, 0);
-            num_text(x + 34, ry, (u32)con, 0);
-            text(x + 64, ry, state == 2 ? "R" : (state == 4 ? "B" :
-                              (state == 5 ? "T" : "S")), 0);
-            num_text(x + 84, ry, pages, 0);
-            text(x + 136, ry, name, 0);
-        }
-        fill_rect(x + w->w - 90, y + w->h - 18, 84, 12, 7);
-        text(x + w->w - 84, y + w->h - 16, "Kill Task", 0);
-    } else {
-        extern u32 kernel_free_frames(void);
-        extern u32 kernel_total_frames(void);
-        text(x + 6, y + 39, "Frame pool:", 0);
-        num_text(x + 94, y + 39, kernel_free_frames(), 0);
-        text(x + 130, y + 39, "/", 0);
-        num_text(x + 140, y + 39, kernel_total_frames(), 0);
-        int bw = w->w - 16;
-        fill_rect(x + 6, y + 53, bw, 12, 0);
-        u32 ft = kernel_total_frames();
-        u32 used = ft ? (ft - kernel_free_frames()) * (u32)(bw - 2) / ft : 0;
-        fill_rect(x + 7, y + 54, used, 10, 2);
-        text(x + 6, y + 75, "Kernel heap:", 0);
-        num_text(x + 110, y + 75, heap_used, 0);
-        text(x + 6, y + 87, "RAMFS lives in the frame pool.", 8);
-    }
-}
-
 static void draw_canvas(int id) {
     int slot = canvas_slot_for_window(id);
     if (slot < 0)
@@ -3355,40 +2959,12 @@ static void draw_canvas(int id) {
     }
 }
 
-static void draw_about(void) {
-    struct window *w = &wins[WIN_ABOUT];
-    window_frame(WIN_ABOUT);
-    clip_set(w->x + 1, w->y + TITLE_H, w->w - 2, w->h - TITLE_H - 1);
-    int x = w->x, y = w->y;
-    if (UI_HI) {
-        int cx = x + 16, cy = y + TITLE_H + 14, cw = w->w - 32;
-        draw_card(cx, cy, cw, 128, COL_CARD_SURF, COL_BORDER);
-        draw_minios_logo(cx + 18, cy + 18, 26, 24, COL_ACCENT);
-        text(cx + 56, cy + 16, "MiniOS 2.0", COL_TEXT_PRI);
-        text(cx + 56, cy + 36, "32-bit Protected-Mode OS", COL_TEXT_SEC);
-        fill_rect(cx + 16, cy + 62, cw - 32, 1, COL_BORDER_IN);
-        text(cx + 16, cy + 72, "Native .MEX + MiniCC + MicroPython", COL_TEXT_PRI);
-        text(cx + 16, cy + 96, "1.44 MB Floppy  |  (c) 2026 MiniOS", COL_TEXT_SEC);
-        draw_btn_flat(x + (w->w - 96) / 2, y + w->h - 42, 96, 28, "OK", HIT_OK, 1);
-        return;
-    }
-    text2(x + 56, y + 21, "MiniOS", 1);
-    text(x + 12, y + 47, "C + MicroPython in 1.44MB", 0);
-    text(x + 28, y + 58, "32-bit Ring 3 desktop", 0);
-    text(x + 12, y + 69, "(c) 2026 MiniOS Project", 8);
-    if (is_pressed(HIT_OK))
-        sunken_box(x + 84, y + 85, 40, 14);
-    else
-        raise_box_col(x + 84, y + 85, 40, 14, 7);
-    text(x + 96, y + 88, "OK", 0);
-}
-
 static void draw_menu(void) {
     if (!menu_open)
         return;
     const char *items[MENU_ITEMS] = {
         "Terminal", "Files", "Editor", "Paint", "Python",
-        "Task Monitor", "Games", "System Info", "About MiniOS",
+        "Task Monitor", "Games", "Settings", "About MiniOS",
         "Reboot", "Shut Down"
     };
     static const u8 mcols[MENU_ITEMS] = {
@@ -3716,7 +3292,7 @@ static void activate_context(int idx) {
         gui_theme(0);
         gui_desktop_theme(2);
     } else if (idx == 8) {
-        focus_window(WIN_SYS);
+        gui_shell_exec("settings");
     }
 }
 
@@ -4386,17 +3962,6 @@ static void mark_hover_hit(int hit) {
                       wins[id].y + 1, CAP_BTN_W * 3, CAP_BTN_H);
         else
             mark_rect(wins[id].x + wins[id].w - 42, wins[id].y + 2, 40, 12);
-    } else if (hit == HIT_OK && WIN_ABOUT < win_live && wins[WIN_ABOUT].visible) {
-        if (UI_HI)
-            mark_rect(wins[WIN_ABOUT].x + (wins[WIN_ABOUT].w - 96) / 2,
-                      wins[WIN_ABOUT].y + wins[WIN_ABOUT].h - 42, 96, 28);
-        else
-            mark_rect(wins[WIN_ABOUT].x + 84, wins[WIN_ABOUT].y + 85, 40, 14);
-    } else if (hit >= HIT_FILES_BTN_BASE && hit < HIT_FILES_BTN_BASE + 4 &&
-               WIN_FILES < win_live && wins[WIN_FILES].visible) {
-        mark_window(WIN_FILES);
-    } else if (hit == HIT_SYS_KILL && WIN_SYS < win_live && wins[WIN_SYS].visible) {
-        mark_window(WIN_SYS);
     }
 }
 
@@ -4563,11 +4128,6 @@ static void gui_observe(void) {
         prev_ctx_count = ctx_count;
         prev_snap_mode = snap_mode;
         prev_desktop_theme = desktop_theme;
-        prev_sys_tab = sys_tab;
-        prev_sys_sel = sys_task_sel;
-        prev_files_sel = files_sel;
-        prev_files_scroll = files_scroll;
-        prev_panel_tick = ticks / 100;
         prev_caret_valid = 0;
         prev_caret_on = 0;
         caret_on = 0;
@@ -4701,21 +4261,7 @@ static void gui_observe(void) {
     if (desktop_theme != prev_desktop_theme)
         mark_rect(0, 0, scr_w, TASKBAR_Y);
 
-    if (WIN_SYS < win_live && wins[WIN_SYS].visible &&
-        (sys_tab != prev_sys_tab || sys_task_sel != prev_sys_sel))
-        mark_window(WIN_SYS);
-    if (WIN_FILES < win_live && wins[WIN_FILES].visible &&
-        (files_sel != prev_files_sel || files_scroll != prev_files_scroll))
-        mark_window(WIN_FILES);
 
-    u32 second = ticks / 100;
-    if (second != prev_panel_tick) {
-        prev_panel_tick = second;
-        if (WIN_SYS < win_live && wins[WIN_SYS].visible)
-            mark_window(WIN_SYS);
-        if (WIN_FILES < win_live && wins[WIN_FILES].visible)
-            mark_window(WIN_FILES);
-    }
 
     observe_caret();
 
@@ -4741,10 +4287,6 @@ static void gui_observe(void) {
     prev_ctx_count = ctx_count;
     prev_snap_mode = snap_mode;
     prev_desktop_theme = desktop_theme;
-    prev_sys_tab = sys_tab;
-    prev_sys_sel = sys_task_sel;
-    prev_files_sel = files_sel;
-    prev_files_scroll = files_scroll;
 }
 
 static void gui_compose_rect(struct rect r) {
@@ -4779,14 +4321,8 @@ static void gui_compose_rect(struct rect r) {
         int ci = console_index_for_window(id);
         if (ci >= 0)
             draw_console(ci);
-        else if (id == WIN_SYS)
-            draw_system();
-        else if (id == WIN_ABOUT)
-            draw_about();
         else if (canvas_slot_for_window(id) >= 0)
             draw_canvas(id);
-        else if (id == WIN_FILES)
-            draw_files();
     }
     clip_set(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0);
     draw_snap_preview();
@@ -4943,44 +4479,7 @@ static int hit_test(int x, int y) {
                 return HIT_MAX_BASE + id;
             if (inside(x, y, cap_x0 + CAP_BTN_W * 2, w->y + 1, CAP_BTN_W, CAP_BTN_H))
                 return HIT_CLOSE_BASE + id;
-            if (id == WIN_ABOUT &&
-                inside(x, y, w->x + (w->w - 96) / 2, w->y + w->h - 42, 96, 28))
-                return HIT_OK;
-            if (id == WIN_FILES) {
-                int bx = w->x + 14;
-                int by = w->y + TITLE_H + 10;
-                for (int b = 0; b < 4; b++) {
-                    int bw = (b == 2) ? 74 : 64;
-                    if (inside(x, y, bx, by, bw, 26))
-                        return HIT_FILES_BTN_BASE + b;
-                    bx += bw + 8;
-                }
-                int cy = by + 36;
-                int ch = w->h - (cy - w->y) - 14;
-                int rows = (ch - 30) / 22;
-                for (int r = 0; r < rows; r++)
-                    if (inside(x, y, w->x + 16, cy + 28 + r * 22, w->w - 32, 22))
-                        return HIT_FILES_ROW_BASE + r;
-            }
-            if (id == WIN_SYS) {
-                int tab_y = w->y + TITLE_H;
-                for (int t = 0; t < 3; t++)
-                    if (inside(x, y, w->x + 14 + t * 100, tab_y, 92, 32))
-                        return HIT_SYS_TAB_BASE + t;
-                if (sys_tab == 1) {
-                    int cx = w->x + 14;
-                    int cy = tab_y + 44;
-                    int cw = w->w - 28;
-                    int ch = w->h - (cy - w->y) - 14;
-                    int th = ch - 38;
-                    if (th < 120) th = 120;
-                    for (int r = 0; r < 8; r++)
-                        if (inside(x, y, cx + 2, cy + 28 + r * 22, cw - 4, 22))
-                            return HIT_SYS_ROW_BASE + r;
-                    if (inside(x, y, cx + cw - 108, cy + th + 10, 108, 28))
-                        return HIT_SYS_KILL;
-                }
-            }
+
         } else {
             if (inside(x, y, w->x + w->w - 42, w->y + 2, 12, 12))
                 return HIT_MIN_BASE + id;
@@ -4988,34 +4487,7 @@ static int hit_test(int x, int y) {
                 return HIT_MAX_BASE + id;
             if (inside(x, y, w->x + w->w - 14, w->y + 2, 12, 12))
                 return HIT_CLOSE_BASE + id;
-            if (id == WIN_ABOUT && inside(x, y, w->x + 80, w->y + 82, 48, 20))
-                return HIT_OK;
-            if (id == WIN_FILES) {
-                int bx = w->x + 6;
-                for (int b = 0; b < 4; b++) {
-                    int bw = (b == 1 || b == 2) ? 30 : 38;
-                    if (inside(x, y, bx, w->y + 19, bw, 12))
-                        return HIT_FILES_BTN_BASE + b;
-                    bx += bw + 4;
-                }
-                int rows = (w->h - 41) / 9;
-                for (int r = 0; r < rows; r++)
-                    if (inside(x, y, w->x + 2, w->y + 34 + r * 9, w->w - 4, 9))
-                        return HIT_FILES_ROW_BASE + r;
-            }
-            if (id == WIN_SYS) {
-                int tw = (w->w >= 300) ? 76 : 72;
-                for (int t = 0; t < 3; t++)
-                    if (inside(x, y, w->x + 6 + t * (tw + 4), w->y + 18, tw, 13))
-                        return HIT_SYS_TAB_BASE + t;
-                if (sys_tab == 1) {
-                    for (int r = 0; r < 8; r++)
-                        if (inside(x, y, w->x + 2, w->y + 44 + r * 9, w->w - 4, 9))
-                            return HIT_SYS_ROW_BASE + r;
-                    if (inside(x, y, w->x + w->w - 90, w->y + w->h - 18, 84, 12))
-                        return HIT_SYS_KILL;
-                }
-            }
+
         }
         if (!w->maximized) {
             int edge = UI_HI ? 4 : 2;
@@ -5144,8 +4616,6 @@ static void resize_move(int x, int y) {
     if (south) bottom = y;
     int rci = console_index_for_window(resize_win);
     int minw = UI_HI ? ((rci >= 0) ? 320 : 280) : ((rci >= 0) ? 208 : 160);
-    if (resize_win == WIN_SYS && minw < (UI_HI ? 380 : 232))
-        minw = UI_HI ? 380 : 232;
     int minh = UI_HI ? 180 : ((rci >= 0) ? 96 :
                (canvas_slot_for_window(resize_win) >= 0 ? 110 : 90));
     if (right - left < minw) {
@@ -5275,78 +4745,7 @@ static void activate_hit(int hit) {
         taskbar_window(hit - HIT_TB_WINDOW_BASE);
         return;
     }
-    if (hit >= HIT_SYS_TAB_BASE && hit < HIT_SYS_TAB_BASE + 3) {
-        sys_tab = hit - HIT_SYS_TAB_BASE;
-        focus_window(WIN_SYS);
-        mark_window(WIN_SYS);
-        return;
-    }
-    if (hit >= HIT_SYS_ROW_BASE && hit < HIT_SYS_ROW_BASE + 8) {
-        sys_task_sel = hit - HIT_SYS_ROW_BASE;
-        mark_window(WIN_SYS);
-        return;
-    }
-    if (hit >= HIT_FILES_ROW_BASE && hit < HIT_FILES_ROW_BASE + 32) {
-        static u32 last_file_tick;
-        static int last_file_row = -1;
-        int row = hit - HIT_FILES_ROW_BASE;
-        if (last_file_row == row && (u32)(ticks - last_file_tick) < 20) {
-            extern int kernel_runtime_busy(void);
-            last_file_row = -1;
-            files_sel = row;
-            if (!kernel_runtime_busy())
-                files_open_selected();
-        } else {
-            last_file_row = row;
-            last_file_tick = ticks;
-            files_sel = row;
-            mark_window(WIN_FILES);
-        }
-        return;
-    }
-    if (hit >= HIT_FILES_BTN_BASE && hit < HIT_FILES_BTN_BASE + 4) {
-        extern int kernel_readdir_gui(u32 index, char *name, u32 *size, u32 *kind);
-        extern int kernel_unlink_gui(const char *name);
-        extern int run_user_module(const char *name);
-        extern void sync_savefs(void);
-        extern int kernel_runtime_busy(void);
-        if (kernel_runtime_busy())
-            return;
-        char name[17];
-        u32 size = 0, kind = 0;
-        if (!kernel_readdir_gui((u32)(files_scroll + files_sel), name, &size, &kind))
-            return;
-        int b = hit - HIT_FILES_BTN_BASE;
-        if (b == 0) {
-            open_file_entry(name);
-        } else if (b == 1) {
-            char cmd[32];
-            cmd[0] = 'x'; cmd[1] = 'x'; cmd[2] = 'd'; cmd[3] = ' ';
-            int cn = 4;
-            for (int i = 0; name[i] && cn < 30; i++)
-                cmd[cn++] = name[i];
-            cmd[cn] = 0;
-            gui_shell_exec(cmd);
-        } else if (b == 2) {
-            kernel_unlink_gui(name);
-            mark_window(WIN_FILES);
-        } else {
-            sync_savefs();
-        }
-        return;
-    }
-    if (hit == HIT_SYS_KILL) {
-        extern int kernel_task_snapshot(int, u32 *, int *, u32 *, u32 *, char *);
-        extern int task_kill_pid(u32 pid);
-        u32 pid, state, pages;
-        int con;
-        char name[16];
-        if (kernel_task_snapshot(sys_task_sel, &pid, &con, &state, &pages, name))
-            task_kill_pid(pid);
-        mark_window(WIN_SYS);
-        return;
-    }
-    if (hit == HIT_TB_SYS) { taskbar_window(WIN_SYS); return; }
+    if (hit == HIT_TB_SYS) { gui_shell_exec("settings system"); return; }
     if (hit == HIT_TB_WIN) {
         list_open = !list_open;
         list_sel = focus_win >= 0 ? focus_win : 0;
@@ -5374,11 +4773,6 @@ static void activate_hit(int hit) {
         hide_window(id);
         return;
     }
-    if (hit == HIT_OK) {
-        hide_window(WIN_ABOUT);
-        focus_window(WIN_C0);
-        return;
-    }
     if (hit >= HIT_LIST_BASE && hit < HIT_LIST_BASE + win_live) {
         int id = hit - HIT_LIST_BASE;
         list_open = 0;
@@ -5397,13 +4791,13 @@ static void activate_hit(int hit) {
             } else if (icon == 1) {
                 gui_shell_exec("py");
             } else if (icon == 2) {
-                focus_window(WIN_FILES);
+                gui_shell_exec("files");
             } else if (icon == 3) {
                 gui_shell_exec("edit NOTES.TXT");
             } else if (icon == 4) {
                 gui_shell_exec("paint");
             } else {
-                focus_window(WIN_SYS);
+                gui_shell_exec("settings system");
             }
         } else {
             last_icon = icon;
@@ -5415,14 +4809,14 @@ static void activate_hit(int hit) {
         int idx = hit - HIT_MENU_BASE;
         menu_open = 0;
         if (idx == 0) focus_window(WIN_C0);
-        else if (idx == 1) focus_window(WIN_FILES);
+        else if (idx == 1) gui_shell_exec("files");
         else if (idx == 2) gui_shell_exec("edit NOTES.TXT");
         else if (idx == 3) gui_shell_exec("paint");
         else if (idx == 4) gui_shell_exec("py");
         else if (idx == 5) gui_shell_exec("top -g");
         else if (idx == 6) gui_shell_exec("snake");
-        else if (idx == 7) focus_window(WIN_SYS);
-        else if (idx == 8) focus_window(WIN_ABOUT);
+        else if (idx == 7) gui_shell_exec("settings");
+        else if (idx == 8) gui_shell_exec("settings about");
         else if (idx == 9) {
             extern void machine_reboot(void);
             machine_reboot();
@@ -5443,11 +4837,6 @@ void gui_mouse_wheel(int dz) {
     struct console *fcw = console_for_window(focus_win);
     if (fcw) {
         term_scroll_by(fcw, dz * 3);
-    } else if (focus_win == WIN_FILES) {
-        files_scroll -= dz;
-        if (files_scroll < 0) files_scroll = 0;
-        if (files_scroll > 24) files_scroll = 24;
-        mark_window(WIN_FILES);
     }
 }
 
@@ -5693,22 +5082,6 @@ void gui_key(char ch) {
             menu_open = 0;
         return;
     }
-    if (ch == 27) {
-        if (focus_win == WIN_ABOUT)
-            hide_window(WIN_ABOUT);
-        else if (focus_win == WIN_SYS)
-            hide_window(WIN_SYS);
-        if (console_index_for_window(focus_win) < 0)
-            focus_window(WIN_C0);
-        return;
-    }
-    if (focus_win == WIN_ABOUT) {
-        if (ch == '\n') {
-            hide_window(WIN_ABOUT);
-            focus_window(WIN_C0);
-        }
-        return;
-    }
     if (canvas_slot_for_window(focus_win) >= 0) {
         int ci = canvas_slot_for_window(focus_win);
         if (ci >= 0) {
@@ -5717,44 +5090,9 @@ void gui_key(char ch) {
         }
         return;
     }
-    if (focus_win == WIN_FILES) {
-        extern int kernel_readdir_gui(u32 index, char *name, u32 *size, u32 *kind);
-        extern int kernel_unlink_gui(const char *name);
-        extern void sync_savefs(void);
-        extern int kernel_runtime_busy(void);
-        if (kernel_runtime_busy() &&
-            (ch == '\n' || ch == 'x' || ch == 'X' || ch == 's' || ch == 'S'))
-            return;
-        if (key == GUI_KEY_UP) {
-            if (files_sel > 0) files_sel--;
-            mark_window(WIN_FILES);
-        } else if (key == GUI_KEY_DOWN) {
-            char n[17]; u32 s, k;
-            if (kernel_readdir_gui((u32)(files_scroll + files_sel + 1), n, &s, &k))
-                files_sel++;
-            mark_window(WIN_FILES);
-        } else if (ch == '\n') {
-            files_open_selected();
-        } else if (ch == 'x' || ch == 'X') {
-            char n[17]; u32 s, k;
-            if (kernel_readdir_gui((u32)(files_scroll + files_sel), n, &s, &k)) {
-                char cmd[32];
-                cmd[0] = 'x'; cmd[1] = 'x'; cmd[2] = 'd'; cmd[3] = ' ';
-                int cn = 4;
-                for (int i = 0; n[i] && cn < 30; i++)
-                    cmd[cn++] = n[i];
-                cmd[cn] = 0;
-                gui_shell_exec(cmd);
-            }
-        } else if (ch == 'd' || ch == 'D') {
-            char n[17]; u32 s, k;
-            if (kernel_readdir_gui((u32)(files_scroll + files_sel), n, &s, &k)) {
-                kernel_unlink_gui(n);
-                mark_window(WIN_FILES);
-            }
-        } else if (ch == 's' || ch == 'S') {
-            sync_savefs();
-        }
+    if (ch == 27) {
+        if (console_index_for_window(focus_win) < 0)
+            focus_window(WIN_C0);
         return;
     }
     struct console *fck = console_for_window(focus_win);
@@ -5789,13 +5127,13 @@ void gui_special(int key) {
     if (key == 7 || key == 8) {
         gui_cycle_window(key == 7 ? 1 : -1);
     } else if (key == 1) {
-        focus_window(WIN_ABOUT);
         menu_open = 0;
         list_open = 0;
+        gui_shell_exec("settings about");
     } else if (key == 2) {
-        focus_window(WIN_SYS);
         menu_open = 0;
         list_open = 0;
+        gui_shell_exec("settings system");
     } else if (key == 3) {
         focus_window(WIN_C0);
         menu_open = 0;

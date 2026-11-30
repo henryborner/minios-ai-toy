@@ -336,20 +336,16 @@ static void tdt_run(void) {
     tdt_mouse(scr_w - 1, tdt_taskbar_y() - 1, 0);
     TDT_STEP("pointer-bottom-right");
 
-    /* Launcher menu, menu hover, and opening Files (index 1). */
+    /* Launcher menu, menu hover, and activating Terminal (index 0). */
     tdt_click(10, tdt_taskbar_y() + 8);
     TDT_STEP("menu-open");
-    tdt_mouse(20, tdt_menu_item_cy(1), 0);
+    tdt_mouse(20, tdt_menu_item_cy(0), 0);
     TDT_STEP("menu-hover");
-    tdt_click(20, tdt_menu_item_cy(1));
-    TDT_STEP("menu-open-files");
+    tdt_click(20, tdt_menu_item_cy(0));
+    TDT_STEP("menu-open-term");
 
-    TDT_REQUIRE(wins[WIN_FILES].visible, "menu-open-files",
-                "files window did not become visible");
-
-    /* Keep the Files window from covering later geometry checks. */
-    minimize_window(WIN_FILES);
-    TDT_STEP("files-minimized");
+    TDT_REQUIRE(wins[WIN_C0].visible && focus_win == WIN_C0, "menu-open-term",
+                "terminal window did not take focus from launcher menu");
 
     /* Open second console via F5 for subsequent window-geometry checks. */
     gui_special(5);
@@ -364,11 +360,6 @@ static void tdt_run(void) {
     TDT_STEP("list-tab");
     gui_key('\n');
     TDT_STEP("list-enter");
-
-    /* The list may have selected another window; keep Files out of the
-       geometry checks and make console 2 the focused drag target. */
-    minimize_window(WIN_FILES);
-    TDT_STEP("list-files-minimized");
     gui_special(5);
     TDT_STEP("list-refocus-console2");
     TDT_REQUIRE(focus_win == WIN_C1, "list-refocus-console2",
