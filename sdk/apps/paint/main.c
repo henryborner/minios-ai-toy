@@ -41,8 +41,9 @@ static uint32_t g_color = 0x000078D4u;   /* 24-bit 0x00RRGGBB */
 static char g_name[32];
 static char g_status[32];
 static int  g_hover_tool = -1;
+static int  g_has_undo = 0;
 
-static const char k_tools[] = { 'P', 'L', 'R', 'C', 'F', 'E', 'B', 'X', 'S', 'Q' };
+static const char k_tools[] = { 'P', 'L', 'R', 'C', 'F', 'E', 'B', 'U', 'X', 'S' };
 #define N_TOOLS 10
 
 static const uint32_t k_swatches[N_SWATCH] = {
@@ -193,6 +194,23 @@ static void clear_canvas_buf(void) {
         g_pix[i] = 0x00FFFFFFu;
 }
 
+static void save_undo(void) {
+    memcpy(g_base, g_pix, (size_t)g_cw * (size_t)g_ch * sizeof(uint32_t));
+    g_has_undo = 1;
+}
+
+static void do_undo(void) {
+    if (!g_has_undo)
+        return;
+    int total = g_cw * g_ch;
+    for (int i = 0; i < total; i++) {
+        uint32_t tmp = g_pix[i];
+        g_pix[i] = g_base[i];
+        g_base[i] = tmp;
+    }
+    strcpy(g_status, "Undo");
+}
+
 static void save_ppm(void) {
     FILE *fp = fopen(g_name, "wb");
     if (!fp) {
@@ -258,6 +276,71 @@ static int tool_btn_h(void) {
     return step - 3;
 }
 
+static void draw_tool_icon(char t, int cx, int cy, uint32_t fg, uint32_t bg) {
+    if (t == 'P') {
+        /* Diagonal pencil */
+        minios_canvas_line(cx - 4, cy + 4, cx + 3, cy - 3, fg);
+        minios_canvas_line(cx - 3, cy + 4, cx + 4, cy - 3, fg);
+        minios_canvas_line(cx - 4, cy + 3, cx + 3, cy - 4, fg);
+        minios_canvas_rect(cx - 5, cy + 4, 2, 2, fg);
+        minios_canvas_line(cx + 2, cy - 4, cx + 4, cy - 2, bg);
+    } else if (t == 'L') {
+        /* Line with endpoint nodes */
+        minios_canvas_line(cx - 5, cy + 4, cx + 5, cy - 4, fg);
+        minios_canvas_rect(cx - 6, cy + 3, 3, 3, fg);
+        minios_canvas_rect(cx + 4, cy - 5, 3, 3, fg);
+    } else if (t == 'R') {
+        /* Hollow rectangle */
+        minios_canvas_box(cx - 6, cy - 4, 13, 9, fg);
+    } else if (t == 'C') {
+        /* Hollow circle */
+        minios_canvas_circle(cx, cy, 5, fg, 0);
+    } else if (t == 'F') {
+        /* Paint bucket + pouring drop */
+        minios_canvas_box(cx - 5, cy - 3, 8, 8, fg);
+        minios_canvas_rect(cx - 4, cy, 6, 4, fg);
+        minios_canvas_line(cx - 3, cy - 5, cx + 1, cy - 5, fg);
+        minios_canvas_pixel(cx - 4, cy - 4, fg);
+        minios_canvas_pixel(cx + 2, cy - 4, fg);
+        minios_canvas_rect(cx + 4, cy + 1, 2, 3, UI_COL_ACCENT);
+        minios_canvas_pixel(cx + 4, cy + 4, UI_COL_ACCENT);
+    } else if (t == 'E') {
+        /* Eyedropper pipette */
+        minios_canvas_rect(cx + 2, cy - 5, 4, 4, fg);
+        minios_canvas_line(cx + 1, cy - 2, cx + 3, cy, fg);
+        minios_canvas_line(cx - 4, cy + 4, cx + 2, cy - 2, fg);
+        minios_canvas_line(cx - 3, cy + 4, cx + 2, cy - 1, fg);
+        minios_canvas_pixel(cx - 5, cy + 5, fg);
+    } else if (t == 'B') {
+        /* Live brush size dot preview */
+        int r = (g_brush <= 1) ? 2 : (g_brush <= 3 ? 4 : 6);
+        minios_canvas_circle(cx, cy, r, fg, 1);
+    } else if (t == 'X') {
+        /* Trash bin (clear canvas) */
+        minios_canvas_rect(cx - 2, cy - 6, 5, 1, fg);
+        minios_canvas_rect(cx - 5, cy - 4, 11, 2, fg);
+        minios_canvas_box(cx - 4, cy - 2, 9, 8, fg);
+        minios_canvas_line(cx - 1, cy, cx - 1, cy + 3, fg);
+        minios_canvas_line(cx + 1, cy, cx + 1, cy + 3, fg);
+    } else if (t == 'S') {
+        /* 3.5-inch floppy disk (save) */
+        minios_canvas_box(cx - 5, cy - 5, 11, 11, fg);
+        minios_canvas_rect(cx - 3, cy - 5, 6, 4, fg);
+        minios_canvas_rect(cx + 1, cy - 4, 1, 2, bg);
+        minios_canvas_box(cx - 3, cy + 1, 7, 5, fg);
+    } else if (t == 'U') {
+        /* Curved left Undo arrow */
+        minios_canvas_line(cx - 5, cy - 2, cx - 1, cy - 5, fg);
+        minios_canvas_line(cx - 5, cy - 2, cx - 1, cy + 1, fg);
+        minios_canvas_line(cx - 4, cy - 2, cx + 3, cy - 2, fg);
+        minios_canvas_line(cx - 4, cy - 1, cx + 3, cy - 1, fg);
+        minios_canvas_line(cx + 4, cy - 1, cx + 4, cy + 3, fg);
+        minios_canvas_line(cx + 3, cy - 1, cx + 3, cy + 3, fg);
+        minios_canvas_line(cx - 1, cy + 3, cx + 3, cy + 3, fg);
+        minios_canvas_line(cx - 1, cy + 4, cx + 3, cy + 4, fg);
+    }
+}
+
 static void redraw_all(void) {
     /* Background & canvas frame */
     minios_canvas_clear(UI_COL_BG);
@@ -273,22 +356,11 @@ static void redraw_all(void) {
         char t = k_tools[i];
         int active = (t == g_tool);
         int hov = (i == g_hover_tool);
-        char lbl[4];
-        if (t == 'B') {
-            lbl[0] = (char)('0' + g_brush);
-            lbl[1] = 'p';
-            lbl[2] = 0;
-        } else if (t == 'X') {
-            strcpy(lbl, "Clr");
-        } else if (t == 'S') {
-            strcpy(lbl, "Sav");
-        } else if (t == 'Q') {
-            strcpy(lbl, "Ext");
-        } else {
-            lbl[0] = t;
-            lbl[1] = 0;
-        }
-        ui_button(3, ty, TOOL_W - 6, bh, lbl, active, hov);
+        uint32_t bg = active ? UI_COL_ACCENT : (hov ? UI_COL_HOV : UI_COL_SURF);
+        uint32_t bdr = active ? UI_COL_ACCENT : (hov ? UI_COL_ACCENT : UI_COL_BDR);
+        uint32_t fg = active ? UI_COL_WHITE : ((t == 'U' && !g_has_undo) ? UI_COL_SEC : UI_COL_PRI);
+        ui_card(3, ty, TOOL_W - 6, bh, bg, bdr);
+        draw_tool_icon(t, 3 + (TOOL_W - 6) / 2, ty + bh / 2, fg, bg);
     }
 
     /* Bottom 32bpp Truecolor Studio Dock */
@@ -441,7 +513,8 @@ int main(int argc, char **argv) {
                 g_status[0] = 0;
                 if (k == 'q' || k == 'Q' || k == 27 || k == 3) { running = 0; break; }
                 else if (k == 's' || k == 'S') { save_ppm(); redraw_all(); }
-                else if (k == 'x' || k == 'X') { clear_canvas_buf(); redraw_all(); }
+                else if (k == 'u' || k == 'U' || k == 26) { do_undo(); redraw_all(); }
+                else if (k == 'x' || k == 'X') { save_undo(); clear_canvas_buf(); redraw_all(); }
                 else if (k == 'p' || k == 'P') { g_tool = 'P'; redraw_all(); }
                 else if (k == 'l' || k == 'L') { g_tool = 'L'; redraw_all(); }
                 else if (k == 'r' || k == 'R') { g_tool = 'R'; redraw_all(); }
@@ -462,9 +535,9 @@ int main(int argc, char **argv) {
                     for (int i = 0; i < N_TOOLS; i++) {
                         if (ui_hit(ev.x, ev.y, 3, tool_btn_y(i), TOOL_W - 6, bh)) {
                             char t = k_tools[i];
-                            if (t == 'Q') running = 0;
+                            if (t == 'U') { do_undo(); redraw_all(); }
                             else if (t == 'S') { save_ppm(); redraw_all(); }
-                            else if (t == 'X') { clear_canvas_buf(); redraw_all(); }
+                            else if (t == 'X') { save_undo(); clear_canvas_buf(); redraw_all(); }
                             else if (t == 'B') { g_brush = (g_brush == 1) ? 3 : (g_brush == 3 ? 5 : 1); redraw_all(); }
                             else { g_tool = t; redraw_all(); }
                             break;
@@ -497,17 +570,19 @@ int main(int argc, char **argv) {
                         g_tool = 'P';
                         redraw_all();
                     } else if (g_tool == 'F') {
+                        save_undo();
                         flood_fill(lx, ly, g_color);
                         redraw_all();
                     } else if (g_tool == 'P') {
+                        save_undo();
                         dragging = 1;
                         dx0 = lx; dy0 = ly;
                         stamp_brush(lx, ly, g_color);
                         redraw_all();
                     } else {
+                        save_undo();
                         dragging = 1;
                         dx0 = lx; dy0 = ly;
-                        memcpy(g_base, g_pix, npix * sizeof(uint32_t));
                     }
                 }
             } else if (ev.type == MINIOS_EV_MOUSE_MOVE) {
