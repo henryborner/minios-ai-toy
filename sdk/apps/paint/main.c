@@ -1,10 +1,12 @@
-/* MiniOS 2.0 Native 256-Color Paint (PAINT.MEX)
+/* MiniOS 2.0 Native 32bpp Truecolor Paint Studio (PAINT.MEX)
  * 100% original MIT code. Built with MiniOS SDK v1 (--gui --slim -O1 --mex).
  *
- * Replaces c/pylib/paint.py with a fast native C paint canvas:
- *   Tools (left toolbar or keys): P=Pencil L=Line R=Rect C=Circle F=Fill
- *                                 X=Clear  S=Save Q=Quit
- *   Palette (bottom bar): 16 VGA colors; RLE .PIC load/save compatible with paint.py
+ * Features:
+ *   - Native 32bpp XRGB8888 canvas buffer rendered via minios_canvas_blit32()
+ *   - Interactive 24-bit HSV rainbow spectrum picker + 14 curated swatches
+ *   - Tools: P=Pencil L=Line R=Rect C=Circle F=Fill E=Eyedropper B=Brush(1/3/5)
+ *            X=Clear  S=Save(PPM P6) Q/Esc=Quit
+ *   - Minimalist card toolbar & dock built on <ui_card.h>
  */
 #include <stdint.h>
 #include <stdio.h>
@@ -12,23 +14,43 @@
 #include <string.h>
 
 #include <minios.h>
+#include <ui_card.h>
 
-#define MAX_W 600
-#define MAX_H 420
+#define MAX_W       600
+#define MAX_H       420
 #define FLOOD_STACK 16384
+#define TOOL_W      38
+#define DOCK_H      52
+#define N_SWATCH    14
 
-static uint8_t *g_pix;
-static uint8_t *g_base;
-static int16_t *g_fx;
-static int16_t *g_fy;
+static uint32_t *g_pix;
+static uint32_t *g_base;
+static uint32_t *g_spec;
+static int16_t  *g_fx;
+static int16_t  *g_fy;
 
-static int g_w, g_h, g_paly, g_pw;
+static int g_w, g_h;
+static int g_cx, g_cy, g_cw, g_ch;       /* drawing canvas rect */
+static int g_dock_y;
+static int g_spec_x, g_spec_y, g_spec_w, g_spec_h;
+static int g_sw_x, g_sw_y, g_sw_step;
+
 static char g_tool = 'P';
-static uint8_t g_color = 0;
+static int  g_brush = 3;                 /* 1, 3, or 5 px */
+static uint32_t g_color = 0x000078D4u;   /* 24-bit 0x00RRGGBB */
 static char g_name[32];
+static char g_status[32];
+static int  g_hover_tool = -1;
 
-static const char k_tools[] = { 'P', 'L', 'R', 'C', 'F', 'X', 'S', 'Q' };
-#define N_TOOLS 8
+static const char k_tools[] = { 'P', 'L', 'R', 'C', 'F', 'E', 'B', 'X', 'S', 'Q' };
+#define N_TOOLS 10
+
+static const uint32_t k_swatches[N_SWATCH] = {
+    0x1D232Au, 0x5C6672u, 0xCFD6DFu, 0xFFFFFFu,
+    0xD93025u, 0xFF6D3Fu, 0xF59E0Bu, 0xFACC15u,
+    0x10B981u, 0x008B94u, 0x38BDF8u, 0x0078D4u,
+    0x6366F1u, 0xD946EFu
+};
 
 static int isqrt_i(int n) {
     if (n <= 0) return 0;
@@ -40,17 +62,71 @@ static int isqrt_i(int n) {
     return x;
 }
 
-static void put_px(int x, int y, uint8_t col) {
-    if (x >= 24 && x < g_w && y >= 2 && y < g_paly - 14)
-        g_pix[y * g_w + x] = col;
+/* Pure-integer HSV -> 0x00RRGGBB (h: 0..359, s: 0..255, v: 0..255) */
+static uint32_t hsv_to_rgb24(int h, int s, int v) {
+    int region = h / 60;
+    int rem = ((h % 60) * 255) / 60;
+    int p = (v * (255 - s)) / 255;
+    int q = (v * (255 - ((s * rem) / 255))) / 255;
+    int t = (v * (255 - ((s * (255 - rem)) / 255))) / 255;
+    int r = v, g = t, b = p;
+    if (region == 1)      { r = q; g = v; b = p; }
+    else if (region == 2) { r = p; g = v; b = t; }
+    else if (region == 3) { r = p; g = q; b = v; }
+    else if (region == 4) { r = t; g = p; b = v; }
+    else if (region >= 5) { r = v; g = p; b = q; }
+    return ((uint32_t)(r & 255) << 16) | ((uint32_t)(g & 255) << 8) | (uint32_t)(b & 255);
 }
 
-static void draw_line_buf(int x0, int y0, int x1, int y1, uint8_t col) {
+static void build_spectrum(void) {
+    if (!g_spec || g_spec_w <= 0 || g_spec_h <= 0)
+        return;
+    int mid = g_spec_h / 2;
+    if (mid < 1) mid = 1;
+    for (int y = 0; y < g_spec_h; y++) {
+        int s, v;
+        if (y <= mid) {
+            /* Top half: pastel -> vivid */
+            s = 70 + ((185 * y) / mid);
+            v = 255;
+        } else {
+            /* Bottom half: vivid -> deep rich shade */
+            s = 255;
+            v = 255 - ((175 * (y - mid)) / (g_spec_h - mid));
+        }
+        for (int x = 0; x < g_spec_w; x++) {
+            int h = (x * 359) / (g_spec_w > 1 ? g_spec_w - 1 : 1);
+            g_spec[y * g_spec_w + x] = hsv_to_rgb24(h, s, v);
+        }
+    }
+}
+
+static void put_px(int x, int y, uint32_t col) {
+    if ((unsigned)x < (unsigned)g_cw && (unsigned)y < (unsigned)g_ch)
+        g_pix[y * g_cw + x] = col;
+}
+
+static void stamp_brush(int x, int y, uint32_t col) {
+    if (g_brush <= 1) {
+        put_px(x, y, col);
+        return;
+    }
+    int r = g_brush / 2;
+    int r2 = r * r + r;
+    for (int dy = -r; dy <= r; dy++) {
+        for (int dx = -r; dx <= r; dx++) {
+            if (dx * dx + dy * dy <= r2)
+                put_px(x + dx, y + dy, col);
+        }
+    }
+}
+
+static void draw_line_buf(int x0, int y0, int x1, int y1, uint32_t col) {
     int dx = abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
     int dy = -abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
     int err = dx + dy;
     for (;;) {
-        put_px(x0, y0, col);
+        stamp_brush(x0, y0, col);
         if (x0 == x1 && y0 == y1) break;
         int e2 = 2 * err;
         if (e2 >= dy) { err += dy; x0 += sx; }
@@ -58,35 +134,35 @@ static void draw_line_buf(int x0, int y0, int x1, int y1, uint8_t col) {
     }
 }
 
-static void draw_rect_buf(int x0, int y0, int x1, int y1, uint8_t col) {
+static void draw_rect_buf(int x0, int y0, int x1, int y1, uint32_t col) {
     if (x0 > x1) { int t = x0; x0 = x1; x1 = t; }
     if (y0 > y1) { int t = y0; y0 = y1; y1 = t; }
     for (int x = x0; x <= x1; x++) {
-        put_px(x, y0, col);
-        put_px(x, y1, col);
+        stamp_brush(x, y0, col);
+        stamp_brush(x, y1, col);
     }
     for (int y = y0; y <= y1; y++) {
-        put_px(x0, y, col);
-        put_px(x1, y, col);
+        stamp_brush(x0, y, col);
+        stamp_brush(x1, y, col);
     }
 }
 
-static void draw_circle_buf(int cx, int cy, int r, uint8_t col) {
+static void draw_circle_buf(int cx, int cy, int r, uint32_t col) {
     int x = r, y = 0;
     while (x >= y) {
-        put_px(cx + x, cy + y, col); put_px(cx + y, cy + x, col);
-        put_px(cx - x, cy + y, col); put_px(cx - y, cy + x, col);
-        put_px(cx - x, cy - y, col); put_px(cx - y, cy - x, col);
-        put_px(cx + x, cy - y, col); put_px(cx + y, cy - x, col);
+        stamp_brush(cx + x, cy + y, col); stamp_brush(cx + y, cy + x, col);
+        stamp_brush(cx - x, cy + y, col); stamp_brush(cx - y, cy + x, col);
+        stamp_brush(cx - x, cy - y, col); stamp_brush(cx - y, cy - x, col);
+        stamp_brush(cx + x, cy - y, col); stamp_brush(cx + y, cy - x, col);
         y++;
         if (x * x + y * y > r * r) x--;
     }
 }
 
-static void flood_fill(int sx, int sy, uint8_t col) {
-    if (sx < 24 || sx >= g_w || sy < 2 || sy >= g_paly - 14)
+static void flood_fill(int sx, int sy, uint32_t col) {
+    if ((unsigned)sx >= (unsigned)g_cw || (unsigned)sy >= (unsigned)g_ch)
         return;
-    uint8_t old = g_pix[sy * g_w + sx];
+    uint32_t old = g_pix[sy * g_cw + sx];
     if (old == col)
         return;
     int top = 0;
@@ -96,9 +172,9 @@ static void flood_fill(int sx, int sy, uint8_t col) {
     while (top > 0) {
         top--;
         int cx = g_fx[top], cy = g_fy[top];
-        if (cx < 24 || cx >= g_w || cy < 2 || cy >= g_paly - 14)
+        if ((unsigned)cx >= (unsigned)g_cw || (unsigned)cy >= (unsigned)g_ch)
             continue;
-        int idx = cy * g_w + cx;
+        int idx = cy * g_cw + cx;
         if (g_pix[idx] != old)
             continue;
         g_pix[idx] = col;
@@ -112,102 +188,167 @@ static void flood_fill(int sx, int sy, uint8_t col) {
 }
 
 static void clear_canvas_buf(void) {
-    memset(g_pix, 15, (size_t)(g_w * g_h));
+    int total = g_cw * g_ch;
+    for (int i = 0; i < total; i++)
+        g_pix[i] = 0x00FFFFFFu;
 }
 
-static void save_pic(void) {
+static void save_ppm(void) {
     FILE *fp = fopen(g_name, "wb");
-    if (!fp) return;
-    char hdr[32];
-    int hn = snprintf(hdr, sizeof(hdr), "%d %d\n", g_w, g_h);
-    (void)fwrite(hdr, 1, (size_t)hn, fp);
-    int total = g_w * g_h;
-    uint8_t last = g_pix[0];
-    int run = 0;
-    char tok[16];
-    for (int i = 0; i < total; i++) {
-        if (g_pix[i] == last && run < 255) {
-            run++;
-        } else {
-            int tn = snprintf(tok, sizeof(tok), "%d:%u ", run, (unsigned)last);
-            (void)fwrite(tok, 1, (size_t)tn, fp);
-            last = g_pix[i];
-            run = 1;
-        }
+    if (!fp) {
+        strcpy(g_status, "Save err");
+        return;
     }
-    int tn = snprintf(tok, sizeof(tok), "%d:%u\n", run, (unsigned)last);
-    (void)fwrite(tok, 1, (size_t)tn, fp);
+    char hdr[32];
+    int hn = snprintf(hdr, sizeof(hdr), "P6\n%d %d\n255\n", g_cw, g_ch);
+    (void)fwrite(hdr, 1, (size_t)hn, fp);
+    uint8_t row[MAX_W * 3];
+    for (int y = 0; y < g_ch; y++) {
+        for (int x = 0; x < g_cw; x++) {
+            uint32_t c = g_pix[y * g_cw + x];
+            row[x * 3 + 0] = (uint8_t)((c >> 16) & 255u);
+            row[x * 3 + 1] = (uint8_t)((c >> 8) & 255u);
+            row[x * 3 + 2] = (uint8_t)(c & 255u);
+        }
+        (void)fwrite(row, 1, (size_t)(g_cw * 3), fp);
+    }
     fclose(fp);
+    strcpy(g_status, "Saved!");
 }
 
-static void load_pic(void) {
+static void load_ppm(void) {
     FILE *fp = fopen(g_name, "rb");
     if (!fp) return;
-    int w = 0, h = 0;
-    char line[256];
-    if (!fgets(line, sizeof(line), fp)) { fclose(fp); return; }
-    w = atoi(line);
-    const char *sp = strchr(line, ' ');
-    if (sp) h = atoi(sp + 1);
-    if (w != g_w || h != g_h) { fclose(fp); return; }
-    int pos = 0, total = g_w * g_h;
-    int cur_n = 0, cur_c = 0, in_c = 0, have = 0;
-    uint8_t buf[256];
-    size_t nr;
-    while ((nr = fread(buf, 1, sizeof(buf), fp)) > 0 && pos < total) {
-        for (size_t i = 0; i < nr && pos < total; i++) {
-            char ch = (char)buf[i];
-            if (ch >= '0' && ch <= '9') {
-                if (!in_c) cur_n = cur_n * 10 + (ch - '0');
-                else cur_c = cur_c * 10 + (ch - '0');
-                have = 1;
-            } else if (ch == ':') {
-                in_c = 1;
-            } else if (have) {
-                for (int k = 0; k < cur_n && pos < total; k++)
-                    g_pix[pos++] = (uint8_t)(cur_c & 255);
-                cur_n = cur_c = in_c = have = 0;
-            }
+    char hdr[64];
+    if (!fgets(hdr, sizeof(hdr), fp) || hdr[0] != 'P' || hdr[1] != '6') {
+        fclose(fp);
+        return;
+    }
+    if (!fgets(hdr, sizeof(hdr), fp)) { fclose(fp); return; }
+    int w = atoi(hdr);
+    const char *sp = strchr(hdr, ' ');
+    int h = sp ? atoi(sp + 1) : 0;
+    if (!fgets(hdr, sizeof(hdr), fp)) { fclose(fp); return; }
+    if (w != g_cw || h != g_ch) { fclose(fp); return; }
+    uint8_t row[MAX_W * 3];
+    for (int y = 0; y < g_ch; y++) {
+        if (fread(row, 1, (size_t)(g_cw * 3), fp) != (size_t)(g_cw * 3))
+            break;
+        for (int x = 0; x < g_cw; x++) {
+            g_pix[y * g_cw + x] =
+                ((uint32_t)row[x * 3 + 0] << 16) |
+                ((uint32_t)row[x * 3 + 1] << 8) |
+                (uint32_t)row[x * 3 + 2];
         }
     }
-    if (have) {
-        for (int k = 0; k < cur_n && pos < total; k++)
-            g_pix[pos++] = (uint8_t)(cur_c & 255);
-    }
     fclose(fp);
+}
+
+static int tool_btn_y(int idx) {
+    int step = (g_h - 10) / N_TOOLS;
+    if (step > 26) step = 26;
+    if (step < 16) step = 16;
+    return 4 + idx * step;
+}
+
+static int tool_btn_h(void) {
+    int step = (g_h - 10) / N_TOOLS;
+    if (step > 26) step = 26;
+    if (step < 16) step = 16;
+    return step - 3;
 }
 
 static void redraw_all(void) {
-    minios_canvas_blit(0, 0, g_w, g_h, g_pix);
-    /* Left toolbar */
-    minios_canvas_rect(0, 0, 23, g_h, 7);
-    minios_canvas_line(23, 0, 23, g_h - 1, 8);
+    /* Background & canvas frame */
+    minios_canvas_clear(UI_COL_BG);
+    minios_canvas_box(g_cx - 1, g_cy - 1, g_cw + 2, g_ch + 2, UI_COL_BDR);
+    minios_canvas_blit32(g_cx, g_cy, g_cw, g_ch, g_pix);
+
+    /* Left minimalist card toolbar */
+    minios_canvas_rect(0, 0, TOOL_W, g_h, UI_COL_SURF);
+    minios_canvas_rect(TOOL_W, 0, 1, g_h, UI_COL_DIV);
+    int bh = tool_btn_h();
     for (int i = 0; i < N_TOOLS; i++) {
-        int ty = 4 + i * 16;
-        uint32_t bg = (k_tools[i] == g_tool) ? 11 : 7;
-        minios_canvas_rect(2, ty, 19, 14, bg);
-        minios_canvas_box(2, ty, 19, 14, 8);
-        char lbl[2] = { k_tools[i], 0 };
-        minios_canvas_text(7, ty + 3, lbl, 0);
+        int ty = tool_btn_y(i);
+        char t = k_tools[i];
+        int active = (t == g_tool);
+        int hov = (i == g_hover_tool);
+        char lbl[4];
+        if (t == 'B') {
+            lbl[0] = (char)('0' + g_brush);
+            lbl[1] = 'p';
+            lbl[2] = 0;
+        } else if (t == 'X') {
+            strcpy(lbl, "Clr");
+        } else if (t == 'S') {
+            strcpy(lbl, "Sav");
+        } else if (t == 'Q') {
+            strcpy(lbl, "Ext");
+        } else {
+            lbl[0] = t;
+            lbl[1] = 0;
+        }
+        ui_button(3, ty, TOOL_W - 6, bh, lbl, active, hov);
     }
-    /* Bottom palette & status bar */
-    minios_canvas_rect(24, g_paly - 14, g_w - 24, g_h - (g_paly - 14), 7);
-    minios_canvas_line(24, g_paly - 14, g_w - 1, g_paly - 14, 8);
-    for (int i = 0; i < 16; i++) {
-        int px = 26 + i * g_pw;
-        minios_canvas_rect(px, g_paly, g_pw - 2, 13, (uint32_t)i);
-        if ((uint8_t)i == g_color)
-            minios_canvas_box(px - 1, g_paly - 1, g_pw, 15, 15);
+
+    /* Bottom 32bpp Truecolor Studio Dock */
+    minios_canvas_rect(TOOL_W + 1, g_dock_y, g_w - TOOL_W - 1, DOCK_H, UI_COL_SURF);
+    ui_divider(TOOL_W + 1, g_dock_y, g_w - TOOL_W - 1);
+
+    /* Active color preview swatch */
+    int pv_x = TOOL_W + 6, pv_y = g_dock_y + 5;
+    ui_card(pv_x, pv_y, 24, 20, MINIOS_COLOR_RGB32 | g_color, UI_COL_BDR);
+
+    /* 24-bit continuous HSV rainbow spectrum */
+    minios_canvas_box(g_spec_x - 1, g_spec_y - 1, g_spec_w + 2, g_spec_h + 2, UI_COL_BDR);
+    minios_canvas_blit32(g_spec_x, g_spec_y, g_spec_w, g_spec_h, g_spec);
+
+    /* Hex color readout + tool status */
+    int info_x = g_spec_x + g_spec_w + 8;
+    int info_w = g_w - info_x - 4;
+    if (info_w >= 56) {
+        char hex[24];
+        snprintf(hex, sizeof(hex), "#%06X", (unsigned)(g_color & 0xFFFFFFu));
+        ui_text_clip(info_x, g_dock_y + 6, hex, info_w, UI_COL_PRI);
+        char sub[32];
+        if (g_status[0])
+            snprintf(sub, sizeof(sub), "%s", g_status);
+        else
+            snprintf(sub, sizeof(sub), "%c %dpx %s", g_tool, g_brush, g_name);
+        ui_text_clip(info_x, g_dock_y + 16, sub, info_w, UI_COL_SEC);
     }
-    char st[48];
-    snprintf(st, sizeof(st), "Tool:%c  File:%s  S=save Q=quit", g_tool, g_name);
-    minios_canvas_text(28, g_paly - 11, st, 0);
+
+    /* 14 curated 24-bit quick swatches */
+    for (int i = 0; i < N_SWATCH; i++) {
+        int sx = g_sw_x + i * g_sw_step;
+        if (sx + g_sw_step - 3 > g_w - 4)
+            break;
+        uint32_t sc = k_swatches[i];
+        int sel = (sc == g_color);
+        ui_card(sx, g_sw_y, g_sw_step - 4, 16,
+                MINIOS_COLOR_RGB32 | sc,
+                sel ? UI_COL_ACCENT : UI_COL_BDR);
+        if (sel)
+            minios_canvas_box(sx - 1, g_sw_y - 1, g_sw_step - 2, 18, UI_COL_ACCENT);
+    }
+
     minios_canvas_present();
+}
+
+static void pick_spectrum(int mx, int my) {
+    int sx = mx - g_spec_x;
+    int sy = my - g_spec_y;
+    if (sx < 0) sx = 0;
+    if (sx >= g_spec_w) sx = g_spec_w - 1;
+    if (sy < 0) sy = 0;
+    if (sy >= g_spec_h) sy = g_spec_h - 1;
+    g_color = g_spec[sy * g_spec_w + sx];
+    g_status[0] = 0;
 }
 
 int main(int argc, char **argv) {
     int selftest = 0;
-    strcpy(g_name, "ART.PIC");
+    strcpy(g_name, "ART.PPM");
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--selftest") == 0) selftest = 1;
         else if (argv[i][0] != '-') {
@@ -216,51 +357,74 @@ int main(int argc, char **argv) {
         }
     }
 
-    if (minios_canvas_open("Paint") != 0) {
+    if (minios_canvas_open("Paint 32bpp") != 0) {
         printf("paint: cannot open canvas\n");
         return 1;
     }
     minios_canvas_size(&g_w, &g_h);
     if (g_w > MAX_W) g_w = MAX_W;
     if (g_h > MAX_H) g_h = MAX_H;
-    g_paly = g_h - 16;
-    g_pw = (g_w - 28) / 16;
-    if (g_pw < 6) g_pw = 6;
 
-    size_t npix = (size_t)g_w * (size_t)g_h;
-    g_pix = (uint8_t *)malloc(npix);
-    g_base = (uint8_t *)malloc(npix);
-    g_fx = (int16_t *)malloc(FLOOD_STACK * sizeof(int16_t));
-    g_fy = (int16_t *)malloc(FLOOD_STACK * sizeof(int16_t));
-    if (!g_pix || !g_base || !g_fx || !g_fy) {
+    g_dock_y = g_h - DOCK_H;
+    g_cx = TOOL_W + 4;
+    g_cy = 4;
+    g_cw = g_w - g_cx - 4;
+    g_ch = g_dock_y - g_cy - 4;
+    if (g_cw < 32) g_cw = 32;
+    if (g_ch < 32) g_ch = 32;
+
+    g_spec_x = TOOL_W + 36;
+    g_spec_y = g_dock_y + 5;
+    g_spec_w = g_w - g_spec_x - 92;
+    if (g_spec_w < 80) g_spec_w = g_w - g_spec_x - 8;
+    if (g_spec_w > 240) g_spec_w = 240;
+    g_spec_h = 20;
+
+    g_sw_x = TOOL_W + 6;
+    g_sw_y = g_dock_y + 30;
+    g_sw_step = (g_w - TOOL_W - 12) / N_SWATCH;
+    if (g_sw_step < 14) g_sw_step = 14;
+    if (g_sw_step > 30) g_sw_step = 30;
+
+    size_t npix = (size_t)g_cw * (size_t)g_ch;
+    g_pix  = (uint32_t *)malloc(npix * sizeof(uint32_t));
+    g_base = (uint32_t *)malloc(npix * sizeof(uint32_t));
+    g_spec = (uint32_t *)malloc((size_t)(g_spec_w * g_spec_h) * sizeof(uint32_t));
+    g_fx   = (int16_t *)malloc(FLOOD_STACK * sizeof(int16_t));
+    g_fy   = (int16_t *)malloc(FLOOD_STACK * sizeof(int16_t));
+    if (!g_pix || !g_base || !g_spec || !g_fx || !g_fy) {
+        free(g_pix); free(g_base); free(g_spec); free(g_fx); free(g_fy);
         minios_canvas_close();
         printf("paint: out of memory\n");
         return 1;
     }
 
+    build_spectrum();
     clear_canvas_buf();
     if (!selftest)
-        load_pic();
+        load_ppm();
 
     minios_canvas_batch(1);
     minios_canvas_capture(1);
     redraw_all();
 
     if (selftest) {
-        draw_rect_buf(36, 12, 96, 60, 4);
-        draw_circle_buf(66, 36, 16, 1);
-        flood_fill(66, 36, 14);
+        g_brush = 3;
+        draw_rect_buf(16, 12, 96, 68, 0x00D93025u);
+        draw_circle_buf(56, 40, 20, 0x000078D4u);
+        flood_fill(56, 40, 0x00FACC15u);
         redraw_all();
         minios_canvas_capture(0);
         minios_canvas_batch(0);
         minios_canvas_close();
+        free(g_pix); free(g_base); free(g_spec); free(g_fx); free(g_fy);
         printf("[paint-mex] PASS\n");
         fflush(stdout);
         return 0;
     }
 
     int running = 1;
-    int dragging = 0;
+    int dragging = 0;   /* 1=canvas draw, 2=spectrum pick */
     int dx0 = 0, dy0 = 0;
 
     while (running) {
@@ -274,65 +438,116 @@ int main(int argc, char **argv) {
             }
             if (ev.type == MINIOS_EV_KEY) {
                 uint32_t k = ev.key;
+                g_status[0] = 0;
                 if (k == 'q' || k == 'Q' || k == 27 || k == 3) { running = 0; break; }
-                else if (k == 's' || k == 'S') { save_pic(); }
+                else if (k == 's' || k == 'S') { save_ppm(); redraw_all(); }
                 else if (k == 'x' || k == 'X') { clear_canvas_buf(); redraw_all(); }
                 else if (k == 'p' || k == 'P') { g_tool = 'P'; redraw_all(); }
                 else if (k == 'l' || k == 'L') { g_tool = 'L'; redraw_all(); }
                 else if (k == 'r' || k == 'R') { g_tool = 'R'; redraw_all(); }
                 else if (k == 'c' || k == 'C') { g_tool = 'C'; redraw_all(); }
                 else if (k == 'f' || k == 'F') { g_tool = 'F'; redraw_all(); }
+                else if (k == 'e' || k == 'E') { g_tool = 'E'; redraw_all(); }
+                else if (k == 'b' || k == 'B') { g_brush = (g_brush == 1) ? 3 : (g_brush == 3 ? 5 : 1); redraw_all(); }
+                else if (k == '1') { g_brush = 1; redraw_all(); }
+                else if (k == '2') { g_brush = 3; redraw_all(); }
+                else if (k == '3') { g_brush = 5; redraw_all(); }
                 continue;
             }
             if (ev.type == MINIOS_EV_MOUSE_DOWN) {
-                if (ev.x >= 24 && ev.y >= g_paly) {
-                    int idx = (ev.x - 26) / g_pw;
-                    if (idx >= 0 && idx < 16) {
-                        g_color = (uint8_t)idx;
+                g_status[0] = 0;
+                /* Left toolbar click */
+                if (ev.x < TOOL_W) {
+                    int bh = tool_btn_h();
+                    for (int i = 0; i < N_TOOLS; i++) {
+                        if (ui_hit(ev.x, ev.y, 3, tool_btn_y(i), TOOL_W - 6, bh)) {
+                            char t = k_tools[i];
+                            if (t == 'Q') running = 0;
+                            else if (t == 'S') { save_ppm(); redraw_all(); }
+                            else if (t == 'X') { clear_canvas_buf(); redraw_all(); }
+                            else if (t == 'B') { g_brush = (g_brush == 1) ? 3 : (g_brush == 3 ? 5 : 1); redraw_all(); }
+                            else { g_tool = t; redraw_all(); }
+                            break;
+                        }
+                    }
+                    continue;
+                }
+                /* Bottom rainbow spectrum click/drag */
+                if (ui_hit(ev.x, ev.y, g_spec_x, g_spec_y, g_spec_w, g_spec_h)) {
+                    dragging = 2;
+                    pick_spectrum(ev.x, ev.y);
+                    redraw_all();
+                    continue;
+                }
+                /* Bottom quick swatch click */
+                if (ev.y >= g_sw_y && ev.y < g_sw_y + 18 && ev.x >= g_sw_x) {
+                    int idx = (ev.x - g_sw_x) / g_sw_step;
+                    if (idx >= 0 && idx < N_SWATCH) {
+                        g_color = k_swatches[idx];
                         redraw_all();
                     }
                     continue;
                 }
-                if (ev.x < 24) {
-                    int idx = (ev.y - 4) / 16;
-                    if (idx >= 0 && idx < N_TOOLS) {
-                        char t = k_tools[idx];
-                        if (t == 'Q') running = 0;
-                        else if (t == 'S') save_pic();
-                        else if (t == 'X') { clear_canvas_buf(); redraw_all(); }
-                        else { g_tool = t; redraw_all(); }
+                /* Canvas drawing area */
+                if (ui_hit(ev.x, ev.y, g_cx, g_cy, g_cw, g_ch)) {
+                    int lx = ev.x - g_cx;
+                    int ly = ev.y - g_cy;
+                    if (g_tool == 'E') {
+                        g_color = g_pix[ly * g_cw + lx];
+                        g_tool = 'P';
+                        redraw_all();
+                    } else if (g_tool == 'F') {
+                        flood_fill(lx, ly, g_color);
+                        redraw_all();
+                    } else if (g_tool == 'P') {
+                        dragging = 1;
+                        dx0 = lx; dy0 = ly;
+                        stamp_brush(lx, ly, g_color);
+                        redraw_all();
+                    } else {
+                        dragging = 1;
+                        dx0 = lx; dy0 = ly;
+                        memcpy(g_base, g_pix, npix * sizeof(uint32_t));
                     }
-                    continue;
                 }
-                if (g_tool == 'F') {
-                    flood_fill(ev.x, ev.y, g_color);
+            } else if (ev.type == MINIOS_EV_MOUSE_MOVE) {
+                if (dragging == 2) {
+                    pick_spectrum(ev.x, ev.y);
                     redraw_all();
-                } else if (g_tool == 'P') {
-                    dragging = 1;
-                    dx0 = ev.x; dy0 = ev.y;
-                    put_px(ev.x, ev.y, g_color);
-                    redraw_all();
-                } else {
-                    dragging = 1;
-                    dx0 = ev.x; dy0 = ev.y;
-                    memcpy(g_base, g_pix, (size_t)(g_w * g_h));
-                }
-            } else if (ev.type == MINIOS_EV_MOUSE_MOVE && dragging) {
-                if (g_tool == 'P') {
-                    draw_line_buf(dx0, dy0, ev.x, ev.y, g_color);
-                    dx0 = ev.x; dy0 = ev.y;
-                    redraw_all();
-                } else {
-                    memcpy(g_pix, g_base, (size_t)(g_w * g_h));
-                    if (g_tool == 'L')
-                        draw_line_buf(dx0, dy0, ev.x, ev.y, g_color);
-                    else if (g_tool == 'R')
-                        draw_rect_buf(dx0, dy0, ev.x, ev.y, g_color);
-                    else if (g_tool == 'C') {
-                        int ddx = ev.x - dx0, ddy = ev.y - dy0;
-                        draw_circle_buf(dx0, dy0, isqrt_i(ddx * ddx + ddy * ddy), g_color);
+                } else if (dragging == 1) {
+                    int lx = ev.x - g_cx;
+                    int ly = ev.y - g_cy;
+                    if (g_tool == 'P') {
+                        draw_line_buf(dx0, dy0, lx, ly, g_color);
+                        dx0 = lx; dy0 = ly;
+                        redraw_all();
+                    } else {
+                        memcpy(g_pix, g_base, npix * sizeof(uint32_t));
+                        if (g_tool == 'L')
+                            draw_line_buf(dx0, dy0, lx, ly, g_color);
+                        else if (g_tool == 'R')
+                            draw_rect_buf(dx0, dy0, lx, ly, g_color);
+                        else if (g_tool == 'C') {
+                            int ddx = lx - dx0, ddy = ly - dy0;
+                            draw_circle_buf(dx0, dy0, isqrt_i(ddx * ddx + ddy * ddy), g_color);
+                        }
+                        redraw_all();
                     }
-                    redraw_all();
+                } else {
+                    int nh = -1;
+                    if (ev.x < TOOL_W) {
+                        int bh = tool_btn_h();
+                        for (int i = 0; i < N_TOOLS; i++) {
+                            if (ui_hit(ev.x, ev.y, 3, tool_btn_y(i), TOOL_W - 6, bh)) {
+                                nh = i;
+                                break;
+                            }
+                        }
+                    }
+                    if (nh != g_hover_tool) {
+                        g_hover_tool = nh;
+                        redraw_all();
+                    }
                 }
             } else if (ev.type == MINIOS_EV_MOUSE_UP && dragging) {
                 dragging = 0;
@@ -347,5 +562,6 @@ int main(int argc, char **argv) {
     minios_canvas_capture(0);
     minios_canvas_batch(0);
     minios_canvas_close();
+    free(g_pix); free(g_base); free(g_spec); free(g_fx); free(g_fy);
     return 0;
 }
