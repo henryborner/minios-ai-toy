@@ -1967,6 +1967,7 @@ static const char hdr_minios[] =
 "int minios_cont(int pid);\n"
 "void minios_reboot(void);\n"
 "void minios_halt(void);\n"
+"void minios_shutdown(void);\n"
 "int minios_theme(int dark);\n"
 "int minios_open_win(int which);\n"
 "int minios_new_console(void);\n"

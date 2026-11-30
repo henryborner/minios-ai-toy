@@ -336,15 +336,25 @@ static void tdt_run(void) {
     tdt_mouse(scr_w - 1, tdt_taskbar_y() - 1, 0);
     TDT_STEP("pointer-bottom-right");
 
-    /* Start menu, menu hover, and focusing the second console. */
+    /* Launcher menu, menu hover, and opening Files (index 1). */
     tdt_click(10, tdt_taskbar_y() + 8);
     TDT_STEP("menu-open");
     tdt_mouse(20, tdt_menu_item_cy(1), 0);
     TDT_STEP("menu-hover");
     tdt_click(20, tdt_menu_item_cy(1));
-    TDT_STEP("menu-focus-console2");
+    TDT_STEP("menu-open-files");
 
-    TDT_REQUIRE(wins[1].visible, "menu-focus-console2",
+    TDT_REQUIRE(wins[WIN_FILES].visible, "menu-open-files",
+                "files window did not become visible");
+
+    /* Keep the Files window from covering later geometry checks. */
+    minimize_window(WIN_FILES);
+    TDT_STEP("files-minimized");
+
+    /* Open second console via F5 for subsequent window-geometry checks. */
+    gui_special(5);
+    TDT_STEP("focus-console2");
+    TDT_REQUIRE(wins[1].visible, "focus-console2",
                 "console 2 did not become visible");
 
     /* Window list: taskbar toggle, tab selection, enter activation. */
@@ -435,13 +445,13 @@ static void tdt_run(void) {
         int cx, cy;
         tdt_right_click(x, y);
         TDT_STEP("context-desktop-open");
-        tdt_context_pos(x, y, 11, &cx, &cy);
-        tdt_click(cx + 4, cy + (UI_HI ? 4 : 2) + 9 * CTX_ITEM_H + CTX_ITEM_H / 2);
+        tdt_context_pos(x, y, 9, &cx, &cy);
+        tdt_click(cx + 4, cy + (UI_HI ? 4 : 2) + 6 * CTX_ITEM_H + CTX_ITEM_H / 2);
         TDT_STEP("context-theme-midnight");
         tdt_right_click(x, y);
         TDT_STEP("context-desktop-open-2");
-        tdt_context_pos(x, y, 11, &cx, &cy);
-        tdt_click(cx + 4, cy + (UI_HI ? 4 : 2) + 8 * CTX_ITEM_H + CTX_ITEM_H / 2);
+        tdt_context_pos(x, y, 9, &cx, &cy);
+        tdt_click(cx + 4, cy + (UI_HI ? 4 : 2) + 5 * CTX_ITEM_H + CTX_ITEM_H / 2);
         TDT_STEP("context-theme-classic");
     }
 

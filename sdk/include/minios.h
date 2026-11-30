@@ -149,6 +149,7 @@ int minios_stop(int pid);
 int minios_cont(int pid);
 void minios_reboot(void);
 void minios_halt(void);
+void minios_shutdown(void);
 int minios_theme(int dark);
 int minios_open_win(int which);
 int minios_new_console(void);

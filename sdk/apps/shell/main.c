@@ -298,7 +298,7 @@ static const char *const k_builtin_names[] = {
     "help", "ver", "clear", "cls", "echo", "ls", "dir", "cat", "grep",
     "head", "wc", "cp", "rm", "touch", "ps", "jobs", "kill", "stop", "bg",
     "fg", "mem", "uptime", "sync", "files", "sysinfo", "about", "newcon",
-    "theme", "reboot", "halt", "sh", "exec", "exit", "cc", "py", "python",
+    "theme", "reboot", "halt", "shutdown", "poweroff", "sh", "exec", "exit", "cc", "py", "python",
     "calc", "top", "snake", "life", "games", "paint", "bench", "demos",
     "plot", "futil", "df", "xxd", "edit", "selftest", "metrics", "regress",
     "upload", "uploadb", "download", "keymap", "cpu", "time", "date", NULL
@@ -641,7 +641,7 @@ static int is_builtin_cmd(const char *cmd) {
         "help", "ver", "clear", "cls", "echo", "ls", "dir", "cat", "grep",
         "head", "wc", "cp", "rm", "touch", "ps", "jobs", "kill", "stop", "bg",
         "fg", "mem", "uptime", "sync", "files", "sysinfo", "about", "newcon",
-        "theme", "reboot", "halt", "sh", "exit", NULL
+        "theme", "reboot", "halt", "shutdown", "poweroff", "sh", "exit", NULL
     };
     for (int i = 0; list[i]; i++)
         if (ci_eq(cmd, list[i]))
@@ -1181,6 +1181,12 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         sink_puts(out, "CPU halted.\n");
         sink_flush(out);
         minios_halt();
+        return 0;
+    }
+    if (ci_eq(cmd, "shutdown") || ci_eq(cmd, "poweroff")) {
+        sink_puts(out, "Shutting down...\n");
+        sink_flush(out);
+        minios_shutdown();
         return 0;
     }
     if (ci_eq(cmd, "sh")) {

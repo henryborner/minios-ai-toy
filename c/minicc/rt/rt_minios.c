@@ -252,6 +252,10 @@ void minios_halt(void) {
     (void)sys_sys_ctl(2, 0, 0);
 }
 
+void minios_shutdown(void) {
+    (void)sys_sys_ctl(8, 0, 0);
+}
+
 int minios_theme(int dark) {
     return sys_sys_ctl(3, (uint32_t)dark, 0);
 }

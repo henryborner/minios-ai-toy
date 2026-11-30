@@ -73,7 +73,7 @@
 #define MENU_W (UI_HI ? 232 : 120)
 #define MENU_ITEM_H (UI_HI ? 28 : 12)
 #define MENU_HDR_H (UI_HI ? 34 : 0)
-#define MENU_ITEMS 10
+#define MENU_ITEMS 11
 #define MENU_H (MENU_HDR_H + MENU_ITEMS * MENU_ITEM_H + (UI_HI ? 12 : 4))
 #define MENU_Y (TASKBAR_Y - MENU_H - (UI_HI ? 8 : 4))
 
@@ -3285,12 +3285,13 @@ static void draw_menu(void) {
     if (!menu_open)
         return;
     const char *items[MENU_ITEMS] = {
-        "Console 1", "Console 2", "Console 3", "System Info",
-        "Windows", "About MiniOS", "Reboot", "Paint", "Demos", "Snake"
+        "Terminal", "Files", "Editor", "Paint", "Python",
+        "Task Monitor", "Games", "System Info", "About MiniOS",
+        "Reboot", "Shut Down"
     };
     static const u8 mcols[MENU_ITEMS] = {
-        COL_DARK_WIN, COL_DARK_WIN, COL_DARK_WIN, COL_ACCENT,
-        COL_TEXT_SEC, COL_ACCENT_HOV, 4, 12, 5, 2
+        COL_DARK_WIN, 14, COL_ACCENT, 12, COL_ACCENT_HOV,
+        3, 2, COL_TEXT_SEC, COL_ACCENT, 6, 4
     };
     if (UI_HI) {
         draw_shadow(MENU_X, MENU_Y, MENU_W, MENU_H);
@@ -3302,6 +3303,8 @@ static void draw_menu(void) {
 
         for (int i = 0; i < MENU_ITEMS; i++) {
             int iy = MENU_Y + MENU_HDR_H + 6 + i * MENU_ITEM_H;
+            if (i == 7 || i == 9)
+                fill_rect(MENU_X + 10, iy - 1, MENU_W - 20, 1, COL_BORDER_IN);
             int hov = inside(pointer_x, pointer_y, MENU_X + 6, iy, MENU_W - 12, MENU_ITEM_H);
             int hit = HIT_MENU_BASE + i;
             if (is_pressed(hit)) {
@@ -3474,12 +3477,13 @@ static const char *ctx_label(int i) {
         };
         return (i >= 0 && i < 7) ? items[i] : "";
     }
-    static const char *items[11] = {
-        "Console 1", "Console 2", "Console 3", "Windows", "System", "About",
-        "Tile Windows", "Cascade", "Theme Classic", "Theme Midnight",
-        "Theme Amber"
+    static const char *items[9] = {
+        "Refresh", "Show Desktop",
+        "New Text File", "Open in Terminal", "New Drawing",
+        "Theme: Slate", "Theme: Midnight", "Theme: Light",
+        "Display & System"
     };
-    return (i >= 0 && i < 11) ? items[i] : "";
+    return (i >= 0 && i < 9) ? items[i] : "";
 }
 
 static int ctx_height(void) {
@@ -3496,7 +3500,7 @@ static void open_context(int x, int y) {
             break;
         }
     }
-    ctx_count = ctx_target >= 0 ? 7 : 11;
+    ctx_count = ctx_target >= 0 ? 7 : 9;
     ctx_x = x + 2;
     ctx_y = y + 2;
     if (ctx_x + CTX_W > scr_w) ctx_x = scr_w - CTX_W;
@@ -3546,50 +3550,34 @@ static void activate_context(int idx) {
         }
         return;
     }
-    if (idx >= 0 && idx <= 2) focus_window(idx);
-    else if (idx == 3) { list_open = 1; list_sel = focus_win >= 0 ? focus_win : 0; }
-    else if (idx == 4) focus_window(WIN_SYS);
-    else if (idx == 5) focus_window(WIN_ABOUT);
-    else if (idx == 6) {
-        int top = UI_TOP_Y;
-        int bottom = TASKBAR_Y;
-        for (int id = WIN_C0; id <= WIN_C1; id++) {
-            struct window *w = &wins[id];
-            w->visible = 1;
-            w->minimized = 0;
-            w->maximized = 0;
-            w->x = (id == WIN_C0) ? 0 : scr_w / 2;
-            w->y = top;
-            w->w = scr_w / 2;
-            w->h = bottom - top;
-            sync_console_layout(id);
-        }
-        focus_window(WIN_C1);
-    } else if (idx == 7) {
-        int ox = 20, oy = 24;
+    if (idx == 0) {
+        gui_mark_dirty();
+    } else if (idx == 1) {
+        int any_open = 0;
         for (int id = 0; id < win_live; id++) {
-            if (!wins[id].visible)
-                continue;
-            struct window *w = &wins[id];
-            w->maximized = 0;
-            w->x = ox;
-            w->y = oy;
-            if (w->x + w->w > scr_w)
-                w->x = scr_w - w->w;
-            if (w->y + w->h > TASKBAR_Y)
-                w->y = TASKBAR_Y - w->h;
-            sync_console_layout(id);
-            ox += 20;
-            oy += 18;
+            if (wins[id].visible && !wins[id].minimized) {
+                minimize_window(id);
+                any_open = 1;
+            }
         }
-    } else if (idx == 8) {
+        if (!any_open)
+            focus_window(WIN_C0);
+    } else if (idx == 2) {
+        gui_shell_exec("edit NEW.TXT");
+    } else if (idx == 3) {
+        focus_window(WIN_C0);
+    } else if (idx == 4) {
+        gui_shell_exec("paint");
+    } else if (idx == 5) {
         gui_desktop_theme(0);
-    } else if (idx == 9) {
+    } else if (idx == 6) {
         gui_theme(1);
         gui_desktop_theme(1);
-    } else if (idx == 10) {
+    } else if (idx == 7) {
         gui_theme(0);
         gui_desktop_theme(2);
+    } else if (idx == 8) {
+        focus_window(WIN_SYS);
     }
 }
 
@@ -3604,6 +3592,8 @@ static void draw_context(void) {
         draw_card(ctx_x, ctx_y, w, h, COL_CARD_SURF, COL_BORDER);
         for (int i = 0; i < ctx_count; i++) {
             int iy = ctx_y + 4 + i * ih;
+            if (ctx_target < 0 && (i == 2 || i == 5 || i == 8))
+                fill_rect(ctx_x + 10, iy - 1, w - 20, 1, COL_BORDER_IN);
             int hit = HIT_CTX_BASE + i;
             if (is_pressed(hit)) {
                 fill_rect(ctx_x + 4, iy, w - 8, ih, COL_ACCENT);
@@ -5279,24 +5269,21 @@ static void activate_hit(int hit) {
     if (hit >= HIT_MENU_BASE && hit < HIT_MENU_BASE + MENU_ITEMS) {
         int idx = hit - HIT_MENU_BASE;
         menu_open = 0;
-        if (idx < 3) {
-            focus_window(WIN_C0 + idx);
-        } else if (idx == 3) {
-            focus_window(WIN_SYS);
-        } else if (idx == 4) {
-            list_open = 1;
-            list_sel = focus_win >= 0 ? focus_win : 0;
-        } else if (idx == 5) {
-            focus_window(WIN_ABOUT);
-        } else if (idx == 6) {
+        if (idx == 0) focus_window(WIN_C0);
+        else if (idx == 1) focus_window(WIN_FILES);
+        else if (idx == 2) gui_shell_exec("edit NOTES.TXT");
+        else if (idx == 3) gui_shell_exec("paint");
+        else if (idx == 4) gui_shell_exec("py");
+        else if (idx == 5) gui_shell_exec("top -g");
+        else if (idx == 6) gui_shell_exec("snake");
+        else if (idx == 7) focus_window(WIN_SYS);
+        else if (idx == 8) focus_window(WIN_ABOUT);
+        else if (idx == 9) {
             extern void machine_reboot(void);
             machine_reboot();
-        } else if (idx == 7) {
-            gui_shell_exec("paint");
-        } else if (idx == 8) {
-            gui_shell_exec("demos");
         } else {
-            gui_shell_exec("snake");
+            extern void machine_shutdown(void);
+            machine_shutdown();
         }
     }
 }

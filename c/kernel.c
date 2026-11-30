@@ -260,8 +260,21 @@ void machine_halt(void) {
         __asm__ __volatile__("cli; hlt");
 }
 
+static inline void outw(u16 port, u16 val) {
+    __asm__ __volatile__("outw %0, %1" : : "a"(val), "Nd"(port));
+}
+
 void machine_reboot(void) {
     outb(0x64, 0xFE);
+    machine_halt();
+}
+
+void machine_shutdown(void) {
+    __asm__ __volatile__("cli");
+    /* ACPI S5 power-off: QEMU (PIIX4), Bochs/legacy QEMU, VirtualBox. */
+    outw(0x604, 0x2000);
+    outw(0xB004, 0x2000);
+    outw(0x4004, 0x3400);
     machine_halt();
 }
 
@@ -6928,6 +6941,8 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
         } else if (op == 2) {
             __asm__ __volatile__("sti");
             machine_halt();
+        } else if (op == 8) {
+            machine_shutdown();
         } else if (op == 3) {
             gui_theme((int)a1);
             r = 0;
