@@ -1,0 +1,879 @@
+/* MiniOS 2.0 Notepad & Lightweight Code Editor (sdk/apps/notepad/main.c)
+ *
+ * Flagship Ring-3 GUI editor built on theme-aware <ui_kit.h>:
+ *   - Top Menu Bar (File | Edit | View) with separators & shortcut hints
+ *   - Toolbar: New, Open, Save, Run (.C -> CC.MEX, .PY -> MPY.BIN, .SH -> SHELL.MEX),
+ *     Line-number toggle, and live filename + modified (*) badge
+ *   - Toggleable line-number gutter, subtle active-line highlight, click-to-place
+ *     cursor, and synchronized vertical + horizontal scrollbars
+ *   - Full multi-line editing: Enter, Backspace, Delete, Tab (4 spaces),
+ *     Arrows, Home, End, PgUp, PgDn, Ctrl+N/O/S/W/R/D/K/Q
+ *   - Modal Open / Save As prompts (ui_modal_prompt) and unsaved-changes
+ *     confirm dialog (ui_modal_confirm)
+ *
+ * 100% original MIT code. Integer-only, MiniCC --slim -O1 --gui safe.
+ */
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <minios.h>
+#include <ui_kit.h>
+
+#define MAX_LINES  384
+#define LINE_CAP   160
+#define LINE_H     14
+#define MENU_H     22
+#define TOOLBAR_H  28
+#define STATUS_H   22
+#define SB_SIZE    16
+#define GUTTER_W   38
+
+/* Modal states */
+#define MODAL_NONE        0
+#define MODAL_OPEN        1
+#define MODAL_SAVE_AS     2
+#define MODAL_CONFIRM     3
+
+/* Pending action after unsaved-changes confirm */
+#define PEND_NONE   0
+#define PEND_NEW    1
+#define PEND_OPEN   2
+#define PEND_EXIT   3
+
+static char g_lines[MAX_LINES][LINE_CAP];
+static int g_nlines = 1;
+static int g_row = 0;
+static int g_col = 0;
+static int g_top = 0;
+static int g_left = 0;
+static int g_mod = 0;
+static int g_show_ln = 1;
+static int g_hi_line = 1;
+static int g_modal = MODAL_NONE;
+static int g_pending = PEND_NONE;
+static char g_name[16] = "NOTES.TXT";
+static char g_prompt_buf[24] = "";
+static char g_status[80] = "Ready";
+
+static const char *const k_menus[3] = { "File", "Edit", "View" };
+static const char *const k_menu_file[9] = {
+    "New\tCtrl+N",
+    "Open...\tCtrl+O",
+    "Save\tCtrl+S",
+    "Save As...",
+    "Save + Sync\tCtrl+W",
+    "---",
+    "Run / Build\tCtrl+R",
+    "---",
+    "Exit\tCtrl+Q"
+};
+static const char *const k_menu_edit[6] = {
+    "Delete Line\tCtrl+D",
+    "Duplicate Line\tCtrl+K",
+    "Insert Tab\tTab",
+    "---",
+    "Go to Top",
+    "Go to Bottom"
+};
+
+static int ends_ci(const char *s, const char *suf) {
+    int ls = (int)strlen(s), lf = (int)strlen(suf);
+    if (ls < lf) return 0;
+    s += ls - lf;
+    for (int i = 0; i < lf; i++) {
+        char a = s[i], b = suf[i];
+        if (a >= 'a' && a <= 'z') a = (char)(a - 32);
+        if (b >= 'a' && b <= 'z') b = (char)(b - 32);
+        if (a != b) return 0;
+    }
+    return 1;
+}
+
+static void normalize_name(char *dst, int cap, const char *src) {
+    int p = 0;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    while (*src == ' ') src++;
+    while (*src && p < cap - 1 && p < 15) {
+        char c = *src++;
+        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+            c == '.' || c == '_' || c == '-') {
+            dst[p++] = c;
+        }
+    }
+    dst[p] = '\0';
+}
+
+static const char *file_kind_tag(const char *name) {
+    if (ends_ci(name, ".C") || ends_ci(name, ".H")) return "C";
+    if (ends_ci(name, ".PY")) return "PY";
+    if (ends_ci(name, ".SH")) return "SH";
+    return "TXT";
+}
+
+static int is_runnable(const char *name) {
+    return ends_ci(name, ".C") || ends_ci(name, ".PY") || ends_ci(name, ".SH");
+}
+
+static void reset_buffer(const char *name) {
+    g_nlines = 1;
+    g_lines[0][0] = '\0';
+    g_row = 0;
+    g_col = 0;
+    g_top = 0;
+    g_left = 0;
+    g_mod = 0;
+    normalize_name(g_name, sizeof(g_name), name);
+    if (g_name[0] == '\0')
+        strcpy(g_name, "NEW.TXT");
+}
+
+static void load_file(const char *raw_name) {
+    char clean[16];
+    normalize_name(clean, sizeof(clean), raw_name);
+    if (clean[0] == '\0')
+        strcpy(clean, "NOTES.TXT");
+    strcpy(g_name, clean);
+
+    g_nlines = 0;
+    g_row = 0;
+    g_col = 0;
+    g_top = 0;
+    g_left = 0;
+    g_mod = 0;
+
+    FILE *fp = fopen(g_name, "rb");
+    if (!fp) {
+        g_lines[0][0] = '\0';
+        g_nlines = 1;
+        strcpy(g_status, "New file: ");
+        strcat(g_status, g_name);
+        return;
+    }
+
+    char buf[512];
+    int cur = 0;
+    int col = 0;
+    g_lines[0][0] = '\0';
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
+        for (size_t i = 0; i < n; i++) {
+            char ch = buf[i];
+            if (ch == '\r')
+                continue;
+            if (ch == '\n') {
+                g_lines[cur][col] = '\0';
+                if (cur + 1 < MAX_LINES) {
+                    cur++;
+                    col = 0;
+                    g_lines[cur][0] = '\0';
+                }
+            } else if (ch == '\t') {
+                for (int s = 0; s < 4 && col < LINE_CAP - 1; s++)
+                    g_lines[cur][col++] = ' ';
+                g_lines[cur][col] = '\0';
+            } else if ((unsigned char)ch >= 32 && (unsigned char)ch < 127) {
+                if (col < LINE_CAP - 1) {
+                    g_lines[cur][col++] = ch;
+                    g_lines[cur][col] = '\0';
+                }
+            }
+        }
+    }
+    fclose(fp);
+    g_nlines = cur + 1;
+    if (g_nlines > 1 && g_lines[g_nlines - 1][0] == '\0')
+        g_nlines--;
+    if (g_nlines < 1) {
+        g_nlines = 1;
+        g_lines[0][0] = '\0';
+    }
+    char nb[16];
+    ui_fmt_i32(nb, g_nlines);
+    strcpy(g_status, "Opened ");
+    strcat(g_status, g_name);
+    strcat(g_status, " (");
+    strcat(g_status, nb);
+    strcat(g_status, " lines)");
+}
+
+static int save_file(const char *path) {
+    FILE *fp = fopen(path, "wb");
+    if (!fp) {
+        strcpy(g_status, "Save FAILED: ");
+        strcat(g_status, path);
+        return 0;
+    }
+    for (int i = 0; i < g_nlines; i++) {
+        size_t len = strlen(g_lines[i]);
+        if (len > 0)
+            (void)fwrite(g_lines[i], 1, len, fp);
+        (void)fwrite("\n", 1, 1, fp);
+    }
+    fclose(fp);
+    g_mod = 0;
+    char nb[16];
+    ui_fmt_i32(nb, g_nlines);
+    strcpy(g_status, "Saved ");
+    strcat(g_status, path);
+    strcat(g_status, " (");
+    strcat(g_status, nb);
+    strcat(g_status, " lines)");
+    return 1;
+}
+
+static void save_and_sync(void) {
+    if (!save_file(g_name))
+        return;
+    if (minios_sync() == 0) {
+        strcpy(g_status, "Saved + synced ");
+        strcat(g_status, g_name);
+    } else {
+        strcpy(g_status, "Saved to RAMFS (sync unavailable)");
+    }
+}
+
+static void run_current_file(void) {
+    if (!is_runnable(g_name)) {
+        strcpy(g_status, "Run supports .C, .PY, or .SH files");
+        return;
+    }
+    if (!save_file(g_name))
+        return;
+
+    struct minios_spawn_req req;
+    memset(&req, 0, sizeof(req));
+    req.console_id = -1;
+    req.pipe_in = -1;
+    req.pipe_out = -1;
+    req.flags = MINIOS_SPAWN_BG;
+
+    const char *av[4];
+    if (ends_ci(g_name, ".PY")) {
+        req.name = "MPY.BIN";
+        av[0] = "py";
+        av[1] = g_name;
+        req.argv = av;
+        req.argc = 2;
+        if (minios_spawn_ex(&req) > 0) {
+            strcpy(g_status, "Running ");
+            strcat(g_status, g_name);
+            strcat(g_status, " via MPY.BIN (see Terminal)");
+        } else {
+            strcpy(g_status, "Failed to launch MPY.BIN");
+        }
+    } else if (ends_ci(g_name, ".SH")) {
+        req.name = "SHELL.MEX";
+        av[0] = "sh";
+        av[1] = g_name;
+        req.argv = av;
+        req.argc = 2;
+        if (minios_spawn_ex(&req) > 0) {
+            strcpy(g_status, "Running ");
+            strcat(g_status, g_name);
+            strcat(g_status, " via SHELL.MEX");
+        } else {
+            strcpy(g_status, "Failed to launch SHELL.MEX");
+        }
+    } else if (ends_ci(g_name, ".C")) {
+        struct minios_stat st;
+        req.name = (minios_stat("CC.BIN", &st) == 0) ? "CC.BIN" : "CC.MEX";
+        av[0] = "cc";
+        av[1] = "-O1";
+        av[2] = "--slim";
+        av[3] = g_name;
+        req.argv = av;
+        req.argc = 4;
+        if (minios_spawn_ex(&req) > 0) {
+            strcpy(g_status, "Compiling ");
+            strcat(g_status, g_name);
+            strcat(g_status, " via CC.MEX (see Terminal)");
+        } else {
+            strcpy(g_status, "Failed to launch CC.MEX");
+        }
+    }
+}
+
+static int max_line_length(void) {
+    int mx = 0;
+    for (int i = 0; i < g_nlines; i++) {
+        int l = (int)strlen(g_lines[i]);
+        if (l > mx) mx = l;
+    }
+    return mx;
+}
+
+static void clamp_cursor(void) {
+    if (g_nlines < 1) g_nlines = 1;
+    if (g_row < 0) g_row = 0;
+    if (g_row >= g_nlines) g_row = g_nlines - 1;
+    int len = (int)strlen(g_lines[g_row]);
+    if (g_col < 0) g_col = 0;
+    if (g_col > len) g_col = len;
+}
+
+static void ensure_cursor_visible(int vis_rows, int vis_cols) {
+    clamp_cursor();
+    if (vis_rows < 1) vis_rows = 1;
+    if (vis_cols < 1) vis_cols = 1;
+    if (g_row < g_top)
+        g_top = g_row;
+    if (g_row >= g_top + vis_rows)
+        g_top = g_row - vis_rows + 1;
+    if (g_top < 0) g_top = 0;
+
+    if (g_col < g_left)
+        g_left = g_col;
+    if (g_col >= g_left + vis_cols)
+        g_left = g_col - vis_cols + 1;
+    if (g_left < 0) g_left = 0;
+}
+
+static void ed_insert_char(char ch) {
+    char *ln = g_lines[g_row];
+    int len = (int)strlen(ln);
+    if (len >= LINE_CAP - 1)
+        return;
+    memmove(ln + g_col + 1, ln + g_col, (size_t)(len - g_col + 1));
+    ln[g_col++] = ch;
+    g_mod = 1;
+}
+
+static void ed_enter(void) {
+    if (g_nlines >= MAX_LINES)
+        return;
+    for (int i = g_nlines; i > g_row + 1; i--)
+        memcpy(g_lines[i], g_lines[i - 1], LINE_CAP);
+    g_nlines++;
+    strcpy(g_lines[g_row + 1], g_lines[g_row] + g_col);
+    g_lines[g_row][g_col] = '\0';
+    g_row++;
+    g_col = 0;
+    g_mod = 1;
+}
+
+static void ed_backspace(void) {
+    if (g_col > 0) {
+        char *ln = g_lines[g_row];
+        int len = (int)strlen(ln);
+        memmove(ln + g_col - 1, ln + g_col, (size_t)(len - g_col + 1));
+        g_col--;
+        g_mod = 1;
+    } else if (g_row > 0) {
+        int prev_len = (int)strlen(g_lines[g_row - 1]);
+        int cur_len = (int)strlen(g_lines[g_row]);
+        if (prev_len + cur_len < LINE_CAP) {
+            strcat(g_lines[g_row - 1], g_lines[g_row]);
+            for (int i = g_row; i < g_nlines - 1; i++)
+                memcpy(g_lines[i], g_lines[i + 1], LINE_CAP);
+            g_nlines--;
+            g_row--;
+            g_col = prev_len;
+            g_mod = 1;
+        }
+    }
+}
+
+static void ed_delete(void) {
+    char *ln = g_lines[g_row];
+    int len = (int)strlen(ln);
+    if (g_col < len) {
+        memmove(ln + g_col, ln + g_col + 1, (size_t)(len - g_col));
+        g_mod = 1;
+    } else if (g_row + 1 < g_nlines) {
+        int next_len = (int)strlen(g_lines[g_row + 1]);
+        if (len + next_len < LINE_CAP) {
+            strcat(ln, g_lines[g_row + 1]);
+            for (int i = g_row + 1; i < g_nlines - 1; i++)
+                memcpy(g_lines[i], g_lines[i + 1], LINE_CAP);
+            g_nlines--;
+            g_mod = 1;
+        }
+    }
+}
+
+static void ed_delete_line(void) {
+    if (g_nlines == 1) {
+        g_lines[0][0] = '\0';
+        g_col = 0;
+        g_mod = 1;
+        return;
+    }
+    for (int i = g_row; i < g_nlines - 1; i++)
+        memcpy(g_lines[i], g_lines[i + 1], LINE_CAP);
+    g_nlines--;
+    if (g_row >= g_nlines) g_row = g_nlines - 1;
+    clamp_cursor();
+    g_mod = 1;
+}
+
+static void ed_dup_line(void) {
+    if (g_nlines >= MAX_LINES)
+        return;
+    for (int i = g_nlines; i > g_row + 1; i--)
+        memcpy(g_lines[i], g_lines[i - 1], LINE_CAP);
+    g_nlines++;
+    memcpy(g_lines[g_row + 1], g_lines[g_row], LINE_CAP);
+    g_row++;
+    g_mod = 1;
+}
+
+static void request_action(UiCtx *u, int action) {
+    if (action == PEND_NEW) {
+        if (g_mod) {
+            g_pending = PEND_NEW;
+            g_modal = MODAL_CONFIRM;
+            u->dirty = 1;
+        } else {
+            reset_buffer("NEW.TXT");
+            strcpy(g_status, "New document: NEW.TXT");
+            u->dirty = 1;
+        }
+    } else if (action == PEND_OPEN) {
+        if (g_mod) {
+            g_pending = PEND_OPEN;
+            g_modal = MODAL_CONFIRM;
+            u->dirty = 1;
+        } else {
+            strcpy(g_prompt_buf, g_name);
+            g_modal = MODAL_OPEN;
+            u->dirty = 1;
+        }
+    } else if (action == PEND_EXIT) {
+        if (g_mod) {
+            g_pending = PEND_EXIT;
+            g_modal = MODAL_CONFIRM;
+            u->dirty = 1;
+        } else {
+            u->closed = 1;
+        }
+    }
+}
+
+static void handle_editor_key(UiCtx *u, int k, int vis_rows, int vis_cols) {
+    if (k == 14) { /* Ctrl+N */
+        request_action(u, PEND_NEW);
+        return;
+    }
+    if (k == 15) { /* Ctrl+O */
+        request_action(u, PEND_OPEN);
+        return;
+    }
+    if (k == 19) { /* Ctrl+S */
+        save_file(g_name);
+        return;
+    }
+    if (k == 23) { /* Ctrl+W */
+        save_and_sync();
+        return;
+    }
+    if (k == 18) { /* Ctrl+R */
+        run_current_file();
+        return;
+    }
+    if (k == 17) { /* Ctrl+Q */
+        request_action(u, PEND_EXIT);
+        return;
+    }
+    if (k == 4) { /* Ctrl+D */
+        ed_delete_line();
+        ensure_cursor_visible(vis_rows, vis_cols);
+        return;
+    }
+    if (k == 11) { /* Ctrl+K */
+        ed_dup_line();
+        ensure_cursor_visible(vis_rows, vis_cols);
+        return;
+    }
+
+    if (k == MINIOS_KEY_UP) {
+        if (g_row > 0) g_row--;
+        ensure_cursor_visible(vis_rows, vis_cols);
+    } else if (k == MINIOS_KEY_DOWN) {
+        if (g_row + 1 < g_nlines) g_row++;
+        ensure_cursor_visible(vis_rows, vis_cols);
+    } else if (k == MINIOS_KEY_LEFT) {
+        if (g_col > 0) {
+            g_col--;
+        } else if (g_row > 0) {
+            g_row--;
+            g_col = (int)strlen(g_lines[g_row]);
+        }
+        ensure_cursor_visible(vis_rows, vis_cols);
+    } else if (k == MINIOS_KEY_RIGHT) {
+        int len = (int)strlen(g_lines[g_row]);
+        if (g_col < len) {
+            g_col++;
+        } else if (g_row + 1 < g_nlines) {
+            g_row++;
+            g_col = 0;
+        }
+        ensure_cursor_visible(vis_rows, vis_cols);
+    } else if (k == MINIOS_KEY_HOME) {
+        g_col = 0;
+        ensure_cursor_visible(vis_rows, vis_cols);
+    } else if (k == MINIOS_KEY_END) {
+        g_col = (int)strlen(g_lines[g_row]);
+        ensure_cursor_visible(vis_rows, vis_cols);
+    } else if (k == MINIOS_KEY_PGUP) {
+        g_row -= (vis_rows > 1 ? vis_rows - 1 : 1);
+        if (g_row < 0) g_row = 0;
+        ensure_cursor_visible(vis_rows, vis_cols);
+    } else if (k == MINIOS_KEY_PGDN) {
+        g_row += (vis_rows > 1 ? vis_rows - 1 : 1);
+        if (g_row >= g_nlines) g_row = g_nlines - 1;
+        ensure_cursor_visible(vis_rows, vis_cols);
+    } else if (k == '\r' || k == '\n') {
+        ed_enter();
+        ensure_cursor_visible(vis_rows, vis_cols);
+    } else if (k == '\b' || k == 127) {
+        ed_backspace();
+        ensure_cursor_visible(vis_rows, vis_cols);
+    } else if (k == MINIOS_KEY_DEL) {
+        ed_delete();
+        ensure_cursor_visible(vis_rows, vis_cols);
+    } else if (k == '\t') {
+        for (int s = 0; s < 4; s++)
+            ed_insert_char(' ');
+        ensure_cursor_visible(vis_rows, vis_cols);
+    } else if (k >= 32 && k < 127) {
+        ed_insert_char((char)k);
+        ensure_cursor_visible(vis_rows, vis_cols);
+    }
+}
+
+int main(int argc, char **argv) {
+    const char *init_path = (argc >= 2 && argv[1][0]) ? argv[1] : "NOTES.TXT";
+    load_file(init_path);
+
+    if (minios_canvas_open("Notepad") < 0)
+        return 1;
+    minios_canvas_batch(1);
+    minios_canvas_capture(1);
+
+    UiCtx ui;
+    ui_ctx_init(&ui);
+    int last_theme = minios_get_theme();
+
+    while (!ui.closed) {
+        struct minios_canvas_event ev;
+        while (minios_canvas_event(&ev) > 0)
+            ui_ctx_event(&ui, &ev);
+
+        int tnow = minios_get_theme();
+        if (tnow != last_theme) {
+            last_theme = tnow;
+            ui.dirty = 1;
+        }
+
+        if (!ui.dirty) {
+            minios_sleep_ms(16);
+            continue;
+        }
+
+        ui_ctx_begin_frame(&ui);
+        int w = ui.w;
+        int h = ui.h;
+        int cur_theme = ui_theme_sync();
+
+        /* 1. Top Menu Bar */
+        int menu_xs[3] = { 4, 52, 100 };
+        int open_menu = ui_menubar(&ui, 500, 0, 0, w, MENU_H, k_menus, 3, menu_xs);
+
+        /* 2. Top Toolbar */
+        ui_toolbar(0, MENU_H, w, TOOLBAR_H);
+        int ty = MENU_H + 3;
+        int bx = 6;
+        if (ui_tool_btn(&ui, 10, bx, ty, 44, 22, "New", 0))
+            request_action(&ui, PEND_NEW);
+        bx += 48;
+        if (ui_tool_btn(&ui, 11, bx, ty, 48, 22, "Open", 0))
+            request_action(&ui, PEND_OPEN);
+        bx += 52;
+        if (ui_tool_btn(&ui, 12, bx, ty, 48, 22, "Save", 0))
+            save_file(g_name);
+        bx += 52;
+        if (ui_tool_btn(&ui, 13, bx, ty, 44, 22, "Run", is_runnable(g_name)))
+            run_current_file();
+
+        /* Right-aligned filename + modified (*) badge on toolbar */
+        char fbadge[24];
+        strcpy(fbadge, g_name);
+        if (g_mod) strcat(fbadge, " *");
+        int bw = (int)strlen(fbadge) * UI_CHAR_W + 14;
+        if (bw < 60) bw = 60;
+        int badge_x = w - bw - 8;
+        if (badge_x > bx + 52) {
+            ui_badge(badge_x, ty + 2, fbadge,
+                     g_mod ? UI_COL_WARN : ui_accent(), UI_COL_WHITE);
+        }
+
+        /* 3. Editor Geometry */
+        int ed_x = 0;
+        int ed_y = MENU_H + TOOLBAR_H;
+        int ed_w = w - SB_SIZE;
+        int ed_h = h - ed_y - STATUS_H - SB_SIZE;
+        if (ed_w < 64) ed_w = 64;
+        if (ed_h < 32) ed_h = 32;
+
+        int gut_w = g_show_ln ? GUTTER_W : 0;
+        int text_x = ed_x + 2 + gut_w + 4;
+        int text_y = ed_y + 4;
+        int text_w = ed_w - 4 - gut_w - 6;
+        int text_h = ed_h - 6;
+        int vis_rows = text_h / LINE_H;
+        int vis_cols = text_w / UI_CHAR_W;
+        if (vis_rows < 1) vis_rows = 1;
+        if (vis_cols < 4) vis_cols = 4;
+
+        /* Handle editor keyboard input when no modal/popup is open */
+        int can_edit = (g_modal == MODAL_NONE && ui.open_popup_id == 0);
+        if (can_edit && ui.key != 0) {
+            int prev_mod = g_mod;
+            handle_editor_key(&ui, ui.key, vis_rows, vis_cols);
+            if (g_mod != prev_mod)
+                ui.dirty = 1;
+        }
+
+        /* Handle mouse click inside editor area to position cursor */
+        if (can_edit && ui.mouse_pressed &&
+            ui_hit(ui.mx, ui.my, ed_x + 2 + gut_w, ed_y + 2, ed_w - 4 - gut_w, ed_h - 4)) {
+            int r = g_top + (ui.my - text_y) / LINE_H;
+            int c = g_left + (ui.mx - text_x + UI_CHAR_W / 2) / UI_CHAR_W;
+            if (r < 0) r = 0;
+            if (r >= g_nlines) r = g_nlines - 1;
+            if (c < 0) c = 0;
+            int llen = (int)strlen(g_lines[r]);
+            if (c > llen) c = llen;
+            g_row = r;
+            g_col = c;
+            ui.focus_id = 0;
+        }
+
+        /* 4. Draw Editor Well, Gutter, Lines, and Cursor */
+        ui_well(ed_x, ed_y, ed_w, ed_h);
+        if (g_show_ln) {
+            uint32_t gbg = (cur_theme == 3) ? UI_COL_CL_FACE : ui_surf();
+            minios_canvas_rect(ed_x + 2, ed_y + 2, gut_w, ed_h - 4, gbg);
+            minios_canvas_rect(ed_x + 2 + gut_w - 1, ed_y + 2, 1, ed_h - 4, ui_div());
+        }
+
+        for (int i = 0; i < vis_rows; i++) {
+            int ln_idx = g_top + i;
+            int ry = text_y + i * LINE_H;
+            if (ln_idx >= g_nlines) {
+                if (g_show_ln)
+                    minios_canvas_text(ed_x + 16, ry + 3, "~", ui_sec());
+                continue;
+            }
+            if (g_hi_line && ln_idx == g_row) {
+                uint32_t hcol = (cur_theme == 3) ? UI_COL_CL_LIGHT : ui_hov();
+                minios_canvas_rect(ed_x + 2 + gut_w, ry, ed_w - 4 - gut_w, LINE_H, hcol);
+            }
+            if (g_show_ln) {
+                char lnb[8];
+                ui_fmt_i32(lnb, ln_idx + 1);
+                int lx = ed_x + 2 + gut_w - 6 - (int)strlen(lnb) * UI_CHAR_W;
+                uint32_t lcol = (ln_idx == g_row) ? ui_accent() : ui_sec();
+                minios_canvas_text(lx, ry + 3, lnb, lcol);
+            }
+            const char *ln = g_lines[ln_idx];
+            int llen = (int)strlen(ln);
+            if (llen > g_left) {
+                char tmp[128];
+                int n = llen - g_left;
+                if (n > vis_cols) n = vis_cols;
+                if (n > 127) n = 127;
+                memcpy(tmp, ln + g_left, (size_t)n);
+                tmp[n] = '\0';
+                minios_canvas_text(text_x, ry + 3, tmp, ui_pri());
+            }
+        }
+
+        /* Draw caret when editor is active */
+        if (g_row >= g_top && g_row < g_top + vis_rows &&
+            g_col >= g_left && g_col <= g_left + vis_cols) {
+            int cx = text_x + (g_col - g_left) * UI_CHAR_W;
+            int cy = text_y + (g_row - g_top) * LINE_H + 1;
+            uint32_t ccol = (cur_theme == 3) ? UI_COL_CL_DARK : ui_accent();
+            if (cx >= text_x && cx < ed_x + ed_w - 3)
+                minios_canvas_rect(cx, cy, 2, LINE_H - 2, ccol);
+        }
+
+        /* 5. Vertical & Horizontal Scrollbars + Corner Box */
+        ui_scrollbar_v(&ui, 70, ed_w, ed_y, ed_h, g_nlines, vis_rows, &g_top);
+        int max_cols = max_line_length() + 4;
+        if (max_cols < vis_cols) max_cols = vis_cols;
+        ui_scrollbar_h(&ui, 71, 0, ed_y + ed_h, ed_w, max_cols, vis_cols, &g_left);
+        minios_canvas_rect(ed_w, ed_y + ed_h, SB_SIZE, SB_SIZE,
+                           (cur_theme == 3) ? UI_COL_CL_FACE : ui_surf());
+
+        /* 6. Bottom Status Bar (left: status, right: Ln/Col/Type) */
+        int sy = h - STATUS_H;
+        ui_statusbar(0, sy, w, STATUS_H, g_status);
+        char rinfo[48], nb[12];
+        strcpy(rinfo, "Ln ");
+        ui_fmt_i32(nb, g_row + 1);
+        strcat(rinfo, nb);
+        strcat(rinfo, "/");
+        ui_fmt_i32(nb, g_nlines);
+        strcat(rinfo, nb);
+        strcat(rinfo, "  Col ");
+        ui_fmt_i32(nb, g_col + 1);
+        strcat(rinfo, nb);
+        strcat(rinfo, "  [");
+        strcat(rinfo, file_kind_tag(g_name));
+        strcat(rinfo, "]");
+        int rw = (int)strlen(rinfo) * UI_CHAR_W + 12;
+        if (w - rw > 140) {
+            minios_canvas_rect(w - rw - 4, sy + 2, rw + 2, STATUS_H - 4,
+                               (cur_theme == 3) ? UI_COL_CL_FACE : ui_surf());
+            minios_canvas_text(w - rw, sy + (STATUS_H - UI_CHAR_H) / 2, rinfo, ui_sec());
+        }
+
+        /* 7. Menu Bar Popups (rendered on top of editor) */
+        if (open_menu == 0) {
+            int mi = ui_menu_popup(&ui, 500, menu_xs[0], MENU_H, 186, k_menu_file, 9);
+            if (mi == 0) request_action(&ui, PEND_NEW);
+            else if (mi == 1) request_action(&ui, PEND_OPEN);
+            else if (mi == 2) save_file(g_name);
+            else if (mi == 3) {
+                strcpy(g_prompt_buf, g_name);
+                g_modal = MODAL_SAVE_AS;
+                ui.dirty = 1;
+            } else if (mi == 4) save_and_sync();
+            else if (mi == 6) run_current_file();
+            else if (mi == 8) request_action(&ui, PEND_EXIT);
+        } else if (open_menu == 1) {
+            int mi = ui_menu_popup(&ui, 501, menu_xs[1], MENU_H, 194, k_menu_edit, 6);
+            if (mi == 0) {
+                ed_delete_line();
+                ensure_cursor_visible(vis_rows, vis_cols);
+                strcpy(g_status, "Deleted line");
+            } else if (mi == 1) {
+                ed_dup_line();
+                ensure_cursor_visible(vis_rows, vis_cols);
+                strcpy(g_status, "Duplicated line");
+            } else if (mi == 2) {
+                for (int s = 0; s < 4; s++) ed_insert_char(' ');
+                ensure_cursor_visible(vis_rows, vis_cols);
+            } else if (mi == 4) {
+                g_row = 0; g_col = 0;
+                ensure_cursor_visible(vis_rows, vis_cols);
+            } else if (mi == 5) {
+                g_row = g_nlines - 1;
+                g_col = (int)strlen(g_lines[g_row]);
+                ensure_cursor_visible(vis_rows, vis_cols);
+            }
+        } else if (open_menu == 2) {
+            const char *vitems[7];
+            vitems[0] = g_show_ln ? "[x] Line Numbers" : "[ ] Line Numbers";
+            vitems[1] = g_hi_line ? "[x] Highlight Line" : "[ ] Highlight Line";
+            vitems[2] = "---";
+            vitems[3] = "Theme: Slate";
+            vitems[4] = "Theme: Midnight";
+            vitems[5] = "Theme: Light";
+            vitems[6] = "Theme: Classic";
+            int mi = ui_menu_popup(&ui, 502, menu_xs[2], MENU_H, 172, vitems, 7);
+            if (mi == 0) {
+                g_show_ln = !g_show_ln;
+                strcpy(g_status, g_show_ln ? "Line numbers: ON" : "Line numbers: OFF");
+                ui.dirty = 1;
+            } else if (mi == 1) {
+                g_hi_line = !g_hi_line;
+                strcpy(g_status, g_hi_line ? "Line highlight: ON" : "Line highlight: OFF");
+                ui.dirty = 1;
+            } else if (mi == 3) {
+                minios_kdiag("theme classic"); ui.dirty = 1;
+            } else if (mi == 4) {
+                minios_kdiag("theme midnight"); ui.dirty = 1;
+            } else if (mi == 5) {
+                minios_kdiag("theme amber"); ui.dirty = 1;
+            } else if (mi == 6) {
+                minios_kdiag("theme retro"); ui.dirty = 1;
+            }
+        }
+
+        /* 8. Modal Dialogs (Open / Save As / Unsaved Changes Confirm) */
+        ui.modal_active = 0;
+        if (g_modal == MODAL_OPEN) {
+            int mres = ui_modal_prompt(&ui, 210, "Open File",
+                                       "Enter filename (<= 15 chars, e.g. HELLO.C):",
+                                       g_prompt_buf, sizeof(g_prompt_buf),
+                                       "Open", "Cancel");
+            if (mres == 1) {
+                g_modal = MODAL_NONE;
+                ui.focus_id = 0;
+                if (g_prompt_buf[0])
+                    load_file(g_prompt_buf);
+                ui.dirty = 1;
+            } else if (mres == -1) {
+                g_modal = MODAL_NONE;
+                ui.focus_id = 0;
+                strcpy(g_status, "Open cancelled");
+                ui.dirty = 1;
+            }
+        } else if (g_modal == MODAL_SAVE_AS) {
+            int mres = ui_modal_prompt(&ui, 220, "Save As",
+                                       "Enter filename (<= 15 chars, ASCII):",
+                                       g_prompt_buf, sizeof(g_prompt_buf),
+                                       "Save", "Cancel");
+            if (mres == 1) {
+                char clean[16];
+                normalize_name(clean, sizeof(clean), g_prompt_buf);
+                g_modal = MODAL_NONE;
+                ui.focus_id = 0;
+                if (clean[0]) {
+                    strcpy(g_name, clean);
+                    save_file(g_name);
+                } else {
+                    strcpy(g_status, "Invalid filename");
+                }
+                ui.dirty = 1;
+            } else if (mres == -1) {
+                g_modal = MODAL_NONE;
+                ui.focus_id = 0;
+                strcpy(g_status, "Save As cancelled");
+                ui.dirty = 1;
+            }
+        } else if (g_modal == MODAL_CONFIRM) {
+            const char *msg1 = "You have unsaved changes in this file.";
+            const char *msg2 = "Discard changes and continue?";
+            int mres = ui_modal_confirm(&ui, 230, "Unsaved Changes",
+                                        msg1, msg2, "Discard", "Cancel");
+            if (mres == 1) {
+                int act = g_pending;
+                g_pending = PEND_NONE;
+                g_modal = MODAL_NONE;
+                ui.focus_id = 0;
+                if (act == PEND_NEW) {
+                    reset_buffer("NEW.TXT");
+                    strcpy(g_status, "New document: NEW.TXT");
+                } else if (act == PEND_OPEN) {
+                    strcpy(g_prompt_buf, g_name);
+                    g_modal = MODAL_OPEN;
+                } else if (act == PEND_EXIT) {
+                    ui.closed = 1;
+                }
+                ui.dirty = 1;
+            } else if (mres == -1) {
+                g_pending = PEND_NONE;
+                g_modal = MODAL_NONE;
+                ui.focus_id = 0;
+                strcpy(g_status, "Cancelled");
+                ui.dirty = 1;
+            }
+        }
+
+        ui_ctx_end_frame(&ui);
+    }
+
+    minios_canvas_capture(0);
+    minios_canvas_batch(0);
+    minios_canvas_close();
+    return 0;
+}

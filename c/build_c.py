@@ -360,6 +360,7 @@ def main() -> int:
     files_mex = BUILD / "files.mex"
     settings_mex = BUILD / "settings.mex"
     uikit_mex = BUILD / "uikit.mex"
+    notepad_mex = BUILD / "notepad.mex"
     for src_rel, out_path, app_name, extra in [
         ("sdk/apps/edit/main.c", edit_mex, "MiniOS Edit", []),
         ("sdk/apps/xxd/main.c", xxd_mex, "MiniOS Hex", []),
@@ -370,6 +371,7 @@ def main() -> int:
         ("sdk/apps/files/main.c", files_mex, "MiniOS Files", ["--gui"]),
         ("sdk/apps/settings/main.c", settings_mex, "MiniOS Settings", ["--gui"]),
         ("sdk/apps/uikit/main.c", uikit_mex, "MiniOS UIKit", ["--gui"]),
+        ("sdk/apps/notepad/main.c", notepad_mex, "MiniOS Notepad", ["--gui"]),
     ]:
         run([
             sys.executable, str(ROOT / "sdk" / "minios-sdk.py"), "build",
@@ -441,6 +443,7 @@ def main() -> int:
         ("FILES.MEX", files_mex),
         ("SETTINGS.MEX", settings_mex),
         ("UIKIT.MEX", uikit_mex),
+        ("NOTEPAD.MEX", notepad_mex),
         ("CC.MEX", cc_mex),
         ("HELLO.C", CDIR / "minicc" / "examples" / "HELLO.C"),
         ("DRAW.C", CDIR / "minicc" / "examples" / "DRAW.C"),

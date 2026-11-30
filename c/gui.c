@@ -3278,7 +3278,7 @@ static void activate_context(int idx) {
         if (!any_open)
             focus_window(WIN_C0);
     } else if (idx == 2) {
-        gui_shell_exec("edit NEW.TXT");
+        gui_shell_exec("notepad NEW.TXT");
     } else if (idx == 3) {
         focus_window(WIN_C0);
     } else if (idx == 4) {
@@ -4793,7 +4793,7 @@ static void activate_hit(int hit) {
             } else if (icon == 2) {
                 gui_shell_exec("files");
             } else if (icon == 3) {
-                gui_shell_exec("edit NOTES.TXT");
+                gui_shell_exec("notepad NOTES.TXT");
             } else if (icon == 4) {
                 gui_shell_exec("paint");
             } else {
@@ -4810,7 +4810,7 @@ static void activate_hit(int hit) {
         menu_open = 0;
         if (idx == 0) focus_window(WIN_C0);
         else if (idx == 1) gui_shell_exec("files");
-        else if (idx == 2) gui_shell_exec("edit NOTES.TXT");
+        else if (idx == 2) gui_shell_exec("notepad NOTES.TXT");
         else if (idx == 3) gui_shell_exec("paint");
         else if (idx == 4) gui_shell_exec("py");
         else if (idx == 5) gui_shell_exec("top -g");
