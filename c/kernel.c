@@ -2515,7 +2515,8 @@ static void vbe_init(void) {
 
     if (vi->magic[0] == 'V' && vi->magic[1] == 'B' &&
         vi->magic[2] == 'E' && vi->magic[3] == '1' &&
-        vi->width == 640 && vi->height == 480 &&
+        vi->width >= 640 && vi->width <= 1280 &&
+        vi->height >= 480 && vi->height <= 1024 &&
         vi->bpp == 8 && vi->phys_base >= 0x00100000u) {
         u32 map_base = vi->phys_base & 0xFFC00000u;
         u32 map_off = vi->phys_base - map_base;

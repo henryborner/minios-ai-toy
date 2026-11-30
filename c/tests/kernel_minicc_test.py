@@ -966,14 +966,16 @@ def boot_vbe_and_verify(image: Path, td: Path) -> None:
         wait_boot(session)
         video = guest_video_handoff(session)
         if (video["magic"] != VBE_HANDOFF_MAGIC
-                or video["width"] != 640 or video["height"] != 480
+                or video["width"] < 640 or video["height"] < 480
                 or video["bpp"] != 8 or video["vbe_active"] != 1):
             raise AssertionError(f"unexpected VBE handoff: {video}")
         print(f"[kernel-minicc] stage2 handoff: VBE1 {video['width']}x"
               f"{video['height']}x{video['bpp']} LFB=0x{video['lfb']:08x}")
 
         guest_screendump(session, shot)
-        width, height = assert_screendump(shot, [(640, 480)], "640x480 VBE")
+        expected_vbe = (video["width"], video["height"])
+        width, height = assert_screendump(
+            shot, [expected_vbe], f"{expected_vbe[0]}x{expected_vbe[1]} VBE")
         print(f"[kernel-minicc] VBE desktop: {width}x{height}, non-blank")
 
         guest_selftest(session)
@@ -1009,7 +1011,8 @@ def boot_vbe_and_verify(image: Path, td: Path) -> None:
         # A final non-blank shot proves the desktop survived everything.
         final = td / "screendump-vbe-final.ppm"
         guest_screendump(session, final)
-        assert_screendump(final, [(640, 480)], "640x480 VBE (final)")
+        assert_screendump(
+            final, [expected_vbe], f"{expected_vbe[0]}x{expected_vbe[1]} VBE (final)")
 
 
 def boot_vga_and_verify(image: Path, td: Path) -> None:

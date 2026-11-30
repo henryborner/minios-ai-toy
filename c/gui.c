@@ -1,7 +1,42 @@
 #include "gui.h"
 #include "gui_damage.h"
+#include "gui_font.h"
 
-#define TASKBAR_Y (scr_h - 14)
+/* Win10 High-Resolution Minimalist Card metrics (active at >= 800px wide). */
+#define UI_HI        (scr_w >= 800)
+#define UI_FONT_H    (UI_HI ? 16 : 8)
+#define UI_ROW_H     (UI_HI ? 18 : 9)
+#define UI_TOP_Y     (UI_HI ? 0 : 18)
+#define TASKBAR_H    (UI_HI ? 38 : 14)
+#define TASKBAR_Y    (scr_h - TASKBAR_H)
+#define SHADOW_PX    (UI_HI ? 5 : 3)
+#define TERM_PAD_X   (UI_HI ? 10 : 4)
+
+/* Bespoke Win10 Fluent Card palette indices (232..255). */
+#define COL_WP_TOP      232
+#define COL_WP_MID1     233
+#define COL_WP_MID2     234
+#define COL_WP_BOT      235
+#define COL_WP_ACCENT   236
+#define COL_CARD_BG     237
+#define COL_CARD_SURF   15
+#define COL_CARD_HOV    239
+#define COL_BORDER      240
+#define COL_BORDER_IN   241
+#define COL_TEXT_PRI    242
+#define COL_TEXT_SEC    243
+#define COL_TB_BG       244
+#define COL_TB_HOV      245
+#define COL_TB_ACT      246
+#define COL_TB_LINE     247
+#define COL_DARK_WIN    248
+#define COL_DARK_CARD   249
+#define COL_DARK_BDR    250
+#define COL_ACCENT      251
+#define COL_ACCENT_SOFT 252
+#define COL_ACCENT_HOV  253
+#define COL_SHADOW_1    254
+#define COL_SHADOW_2    255
 
 #define TERM_ROWS 96
 #define TERM_COLS 80
@@ -14,10 +49,10 @@
 #define GUI_KEY_HOME 0xFB
 #define GUI_KEY_END 0xFC
 #define GUI_KEY_DEL 0xFD
-#define SYS_W 236
-#define SYS_H 98
-#define ABOUT_W 208
-#define ABOUT_H 104
+#define SYS_W (UI_HI ? 520 : 236)
+#define SYS_H (UI_HI ? 336 : 98)
+#define ABOUT_W (UI_HI ? 360 : 208)
+#define ABOUT_H (UI_HI ? 236 : 104)
 
 #define NCONS 8
 #define WIN_C0 0
@@ -34,15 +69,21 @@
 #define WIN_SYS_COUNT 11
 #define WIN_CANVAS_BASE WIN_SYS_COUNT
 
-#define MENU_X 2
-#define MENU_W 120
-#define MENU_ITEM_H 12
+#define MENU_X (UI_HI ? 8 : 2)
+#define MENU_W (UI_HI ? 232 : 120)
+#define MENU_ITEM_H (UI_HI ? 28 : 12)
+#define MENU_HDR_H (UI_HI ? 34 : 0)
 #define MENU_ITEMS 10
-#define MENU_H (MENU_ITEMS * MENU_ITEM_H + 4)
-#define MENU_Y (TASKBAR_Y - MENU_H - 4)
+#define MENU_H (MENU_HDR_H + MENU_ITEMS * MENU_ITEM_H + (UI_HI ? 12 : 4))
+#define MENU_Y (TASKBAR_Y - MENU_H - (UI_HI ? 8 : 4))
 
-#define LIST_W 188
+#define LIST_W (UI_HI ? 280 : 188)
 #define LIST_X ((scr_w - LIST_W) / 2)
+#define LIST_ITEM_H (UI_HI ? 28 : 16)
+#define LIST_HDR_H (UI_HI ? 34 : 14)
+
+#define CTX_W (UI_HI ? 192 : 128)
+#define CTX_ITEM_H (UI_HI ? 26 : 12)
 
 #define HIT_NONE 0
 #define HIT_START 1
@@ -63,9 +104,11 @@
 /* Per-window ranges are spaced so a growable window table cannot collide. */
 #define HIT_CLOSE_BASE 10000
 #define HIT_LIST_BASE 20000
-#define TITLE_H 16
+#define TITLE_H (UI_HI ? 32 : 16)
 #define BODY_DY (TITLE_H - 11)
-#define TEXT_DY (TITLE_H + 3)
+#define TEXT_DY (TITLE_H + (UI_HI ? 8 : 3))
+#define CAP_BTN_W (UI_HI ? 36 : 12)
+#define CAP_BTN_H (UI_HI ? 30 : 12)
 #define HIT_TITLE_BASE 30000
 #define HIT_BODY_BASE 40000
 #define HIT_SCROLL_BASE 50000
@@ -126,10 +169,11 @@ static int *zorder;
 static int win_cap, win_live;
 
 static int list_height(void) {
-    int h = 28 + win_live * 16;
-    int max = TASKBAR_Y - 16;
+    int pad = UI_HI ? 62 : 28;
+    int h = pad + win_live * LIST_ITEM_H;
+    int max = TASKBAR_Y - (UI_HI ? 48 : 16);
     if (h > max) h = max;
-    if (h < 44) h = 44;
+    if (h < (UI_HI ? 96 : 44)) h = (UI_HI ? 96 : 44);
     return h;
 }
 
@@ -288,11 +332,52 @@ static inline void outb(u16 port, u8 value) {
 /* -----------------------------------------------------------------------------
  * Framebuffer primitives
  * ----------------------------------------------------------------------------- */
+/* Modern Windows-Terminal / Win10 Fluent ANSI 16 palette (6-bit VGA DAC 0..63). */
 static const u8 base_palette[48] = {
-    0, 0, 0,       0, 0, 42,      0, 42, 0,       0, 42, 42,
-    42, 0, 0,      42, 0, 42,     42, 42, 0,      42, 42, 42,
-    21, 21, 21,    0, 0, 63,      0, 63, 0,       0, 63, 63,
-    63, 0, 0,      63, 0, 63,     63, 63, 0,      63, 63, 63
+    4,  5,  6,      /*  0: deep charcoal black (#111318) */
+    0,  30, 52,     /*  1: Win10 Fluent Blue (#0078D4) */
+    4,  31, 4,      /*  2: Fluent Forest Green (#107C10) */
+    0,  35, 37,     /*  3: Modern Teal (#008B94) */
+    48, 11, 7,      /*  4: Fluent Red (#C42B1C) */
+    34, 6,  38,     /*  5: Fluent Purple (#881798) */
+    39, 23, 0,      /*  6: Warm Amber (#9D5D00) */
+    56, 57, 59,     /*  7: Soft Light Gray (#E5E8EE) */
+    27, 29, 32,     /*  8: Muted Slate Gray (#6E7681) */
+    15, 39, 63,     /*  9: Bright Sky Blue (#3B9EFF) */
+    9,  49, 23,     /* 10: Fresh Terminal Green (#22C55E) */
+    14, 47, 61,     /* 11: Crisp Terminal Cyan (#38BDF8) */
+    58, 4,  9,      /* 12: Win10 Close Hover Red (#E81123) */
+    48, 33, 62,     /* 13: Soft Lavender Magenta (#C084FC) */
+    62, 50, 5,      /* 14: Crisp Terminal Yellow (#FACC15) */
+    63, 63, 63      /* 15: Pure White (#FFFFFF) */
+};
+
+/* Bespoke Win10 Minimalist Card UI colors for indices 232..255 (6-bit DAC). */
+static const u8 win10_ui_palette[72] = {
+    4,  8,  15,     /* 232 COL_WP_TOP      #0F1F3D */
+    5,  11, 22,     /* 233 COL_WP_MID1     #152E58 */
+    7,  16, 30,     /* 234 COL_WP_MID2     #1D4279 */
+    10, 22, 38,     /* 235 COL_WP_BOT      #28599C */
+    13, 26, 44,     /* 236 COL_WP_ACCENT   #346BB3 */
+    60, 61, 62,     /* 237 COL_CARD_BG     #F3F5F8 */
+    63, 63, 63,     /* 238 reserved white  #FFFFFF */
+    57, 59, 60,     /* 239 COL_CARD_HOV    #E8EDF3 */
+    51, 53, 55,     /* 240 COL_BORDER      #CFD6DF */
+    56, 57, 59,     /* 241 COL_BORDER_IN   #E3E8EE */
+    7,  9,  10,     /* 242 COL_TEXT_PRI    #1D232A */
+    23, 25, 28,     /* 243 COL_TEXT_SEC    #5C6672 */
+    6,  7,  9,      /* 244 COL_TB_BG       #181C24 */
+    9,  11, 13,     /* 245 COL_TB_HOV      #252B36 */
+    12, 14, 17,     /* 246 COL_TB_ACT      #2F3746 */
+    12, 14, 18,     /* 247 COL_TB_LINE     #303846 */
+    7,  8,  10,     /* 248 COL_DARK_WIN    #1C2028 */
+    9,  10, 13,     /* 249 COL_DARK_CARD   #252A34 */
+    14, 15, 19,     /* 250 COL_DARK_BDR    #373E4C */
+    0,  30, 52,     /* 251 COL_ACCENT      #0078D4 */
+    54, 58, 62,     /* 252 COL_ACCENT_SOFT #DCEBFB */
+    7,  34, 55,     /* 253 COL_ACCENT_HOV  #1B8AE0 */
+    3,  5,  9,      /* 254 COL_SHADOW_1    #0D1526 */
+    5,  9,  15      /* 255 COL_SHADOW_2    #16243D */
 };
 
 static void set_palette(void) {
@@ -309,12 +394,8 @@ static void set_palette(void) {
             }
         }
     }
-    for (int i = 232; i < 256; i++) {
-        int v = 2 + ((i - 232) * 61 + 11) / 23;
-        pal[i * 3 + 0] = (u8)v;
-        pal[i * 3 + 1] = (u8)v;
-        pal[i * 3 + 2] = (u8)v;
-    }
+    for (int i = 0; i < 72; i++)
+        pal[232 * 3 + i] = win10_ui_palette[i];
     outb(0x3C8, 0);
     for (int i = 0; i < 768; i++)
         outb(0x3C9, pal[i]);
@@ -353,7 +434,8 @@ static struct rect window_bounds(int id) {
     if (id < 0 || id >= win_live || !wins[id].visible)
         return (struct rect){0};
     const struct window *w = &wins[id];
-    return (struct rect){w->x, w->y, w->x + w->w + 3, w->y + w->h + 3};
+    int sh = SHADOW_PX;
+    return (struct rect){w->x, w->y, w->x + w->w + sh, w->y + w->h + sh};
 }
 
 static void mark_window(int id) {
@@ -379,13 +461,17 @@ static void mark_cells(struct console *c, int row, int first, int end) {
         !wins[c->win_id].visible)
         return;
     int visible = row - first_console_row(c);
+    int rh = UI_ROW_H;
     if (visible >= 0 && visible < c->rows)
-        mark_rect(c->x + 4 + first * 8, c->y + TEXT_DY + visible * 9,
-                  (min_i(c->cols, end) - first) * 8, 9);
+        mark_rect(c->x + TERM_PAD_X + first * 8, c->y + TEXT_DY + visible * rh,
+                  (min_i(c->cols, end) - first) * 8, rh);
 }
 
 static void mark_clock_rect(void) {
-    mark_rect(scr_w - 56, TASKBAR_Y, 52, 14);
+    if (UI_HI)
+        mark_rect(scr_w - 132, TASKBAR_Y, 132, TASKBAR_H);
+    else
+        mark_rect(scr_w - 56, TASKBAR_Y, 52, 14);
 }
 
 static void clip_full(void) {
@@ -448,9 +534,35 @@ static void fill_rect(int x, int y, int w, int h, u8 color) {
 }
 
 static void draw_char(int x, int y, char ch, u8 color, int scale) {
-    const u8 *glyph = FONT + (u8)ch * 8;
     if (scale < 1)
         scale = 1;
+    if (UI_HI) {
+        u8 uc = (u8)ch;
+        if (uc >= 32 && uc <= 126) {
+            const u8 *glyph = gui_font_8x16[uc - 32];
+            for (int r = 0; r < 16; r++) {
+                u8 bits = glyph[r];
+                if (!bits)
+                    continue;
+                int c = 0;
+                while (c < 8) {
+                    if (!(bits & (0x80u >> c))) {
+                        c++;
+                        continue;
+                    }
+                    int run = 1;
+                    while (c + run < 8 && (bits & (0x80u >> (c + run))))
+                        run++;
+                    fill_rect(x + c * scale, y + r * scale,
+                              run * scale, scale, color);
+                    c += run;
+                }
+            }
+            return;
+        }
+    }
+    const u8 *glyph = FONT + (u8)ch * 8;
+    int yoff = UI_HI ? 4 * scale : 0;
     for (int r = 0; r < 8; r++) {
         u8 bits = glyph[r];
         int c = 0;
@@ -462,7 +574,7 @@ static void draw_char(int x, int y, char ch, u8 color, int scale) {
             int run = 1;
             while (c + run < 8 && (bits & (0x80u >> (c + run))))
                 run++;
-            fill_rect(x + c * scale, y + r * scale,
+            fill_rect(x + c * scale, y + yoff + r * scale,
                       run * scale, scale, color);
             c += run;
         }
@@ -498,6 +610,62 @@ static int inside(int x, int y, int rx, int ry, int rw, int rh);
 
 static u8 is_pressed(int hit) {
     return pressed_hit == hit && (last_buttons & 1);
+}
+
+static void stroke_rect(int x, int y, int w, int h, u8 col) {
+    if (w <= 0 || h <= 0)
+        return;
+    fill_rect(x, y, w, 1, col);
+    fill_rect(x, y + h - 1, w, 1, col);
+    fill_rect(x, y, 1, h, col);
+    fill_rect(x + w - 1, y, 1, h, col);
+}
+
+static void draw_card(int x, int y, int w, int h, u8 fill, u8 border) {
+    fill_rect(x, y, w, h, fill);
+    stroke_rect(x, y, w, h, border);
+}
+
+static void draw_shadow(int x, int y, int w, int h) {
+    if (UI_HI) {
+        /* Crisp, subtle 3px Win10 card elevation shadow (right + bottom). */
+        fill_rect(x + w, y + 3, 2, h, COL_SHADOW_2);
+        fill_rect(x + 3, y + h, w, 2, COL_SHADOW_2);
+        fill_rect(x + w, y + 2, 1, h, COL_SHADOW_1);
+        fill_rect(x + 2, y + h, w, 1, COL_SHADOW_1);
+    } else {
+        fill_rect(x + 3, y + 3, w, h, 8);
+    }
+}
+
+static void draw_4pane_icon(int x, int y, int sz, u8 col) {
+    int g = (sz >= 6) ? 2 : 1;
+    fill_rect(x, y, sz, sz, col);
+    fill_rect(x + sz + g, y, sz, sz, col);
+    fill_rect(x, y + sz + g, sz, sz, col);
+    fill_rect(x + sz + g, y + sz + g, sz, sz, col);
+}
+
+static void draw_btn_flat(int x, int y, int w, int h, const char *label,
+                          int hit, int primary) {
+    int hov = inside(pointer_x, pointer_y, x, y, w, h);
+    int prs = is_pressed(hit);
+    u8 bg, bdr, fg;
+    if (primary) {
+        bg = prs ? 1 : (hov ? COL_ACCENT_HOV : COL_ACCENT);
+        bdr = bg;
+        fg = 15;
+    } else {
+        bg = prs ? COL_ACCENT_SOFT : (hov ? COL_CARD_HOV : COL_CARD_SURF);
+        bdr = (hov || prs) ? COL_ACCENT : COL_BORDER;
+        fg = COL_TEXT_PRI;
+    }
+    draw_card(x, y, w, h, bg, bdr);
+    int len = 0;
+    while (label[len]) len++;
+    int tx = x + (w - len * 8) / 2;
+    int ty = y + (h - UI_FONT_H) / 2;
+    text(tx, ty, label, fg);
 }
 
 static void raise_box_col(int x, int y, int w, int h, u8 face) {
@@ -708,8 +876,8 @@ static int canvas_alloc_slot(void) {
     struct canvas_state *cs = &canvases[slot];
     for (u32 i = 0; i < sizeof(*cs); i++)
         ((u8 *)cs)[i] = 0;
-    cs->w = (scr_w >= 640) ? 300 : 180;
-    cs->h = (scr_w >= 640) ? 200 : 120;
+    cs->w = UI_HI ? 480 : ((scr_w >= 640) ? 300 : 180);
+    cs->h = UI_HI ? 320 : ((scr_w >= 640) ? 200 : 120);
     cs->win_id = win_add();
     if (cs->win_id < 0) {
         canvas_live--;
@@ -845,7 +1013,26 @@ static void init_windows(void) {
     win_tables_grow();
     canvas_tables_grow();
     canvas_active = &canvases[0];
-    if (scr_w >= 640) {
+    if (UI_HI) {
+        con_w = (scr_w >= 1000) ? 688 : 632;
+        con_h = (scr_h >= 720) ? 516 : 436;
+        term_width = (con_w - 28) / 8;
+        if (term_width > TERM_COLS - 2) term_width = TERM_COLS - 2;
+        term_vis = (con_h - TITLE_H - 14) / UI_ROW_H;
+        canvas_w = 480;
+        canvas_h = 320;
+
+        int base_x = (scr_w >= 1000) ? 168 : 124;
+        int base_y = (scr_h >= 720) ? 56 : 30;
+        for (int i = 0; i < NCONS; i++) {
+            wins[WIN_C0 + i].x = base_x + i * 26;
+            wins[WIN_C0 + i].y = base_y + i * 24;
+        }
+        wins[WIN_SYS].x = (scr_w - SYS_W) / 2 + 40;
+        wins[WIN_SYS].y = (TASKBAR_Y - SYS_H) / 2;
+        wins[WIN_ABOUT].x = (scr_w - ABOUT_W) / 2;
+        wins[WIN_ABOUT].y = (TASKBAR_Y - ABOUT_H) / 2;
+    } else if (scr_w >= 640) {
         term_width = 72;
         term_vis = 26;
         con_w = 596;
@@ -905,8 +1092,8 @@ static void init_windows(void) {
         wins[i].title = consoles[i].title;
     }
 
-    wins[WIN_SYS].w = (scr_w >= 640) ? 320 : SYS_W;
-    wins[WIN_SYS].h = (scr_w >= 640) ? 190 : SYS_H;
+    wins[WIN_SYS].w = UI_HI ? SYS_W : ((scr_w >= 640) ? 320 : SYS_W);
+    wins[WIN_SYS].h = UI_HI ? SYS_H : ((scr_w >= 640) ? 190 : SYS_H);
     wins[WIN_SYS].visible = 0;
     wins[WIN_SYS].minimized = 0;
     wins[WIN_SYS].title = "System Information";
@@ -916,13 +1103,13 @@ static void init_windows(void) {
     wins[WIN_ABOUT].minimized = 0;
     wins[WIN_ABOUT].title = "About MiniOS";
 
-    wins[WIN_FILES].x = (scr_w >= 640) ? 24 : 20;
-    wins[WIN_FILES].y = (scr_w >= 640) ? 286 : 104;
-    wins[WIN_FILES].w = (scr_w >= 640) ? 380 : 272;
-    wins[WIN_FILES].h = (scr_w >= 640) ? 160 : 82;
+    wins[WIN_FILES].w = UI_HI ? 520 : ((scr_w >= 640) ? 380 : 272);
+    wins[WIN_FILES].h = UI_HI ? 380 : ((scr_w >= 640) ? 160 : 82);
+    wins[WIN_FILES].x = UI_HI ? 180 : ((scr_w >= 640) ? 24 : 20);
+    wins[WIN_FILES].y = UI_HI ? 120 : ((scr_w >= 640) ? 286 : 104);
     wins[WIN_FILES].visible = 0;
     wins[WIN_FILES].minimized = 0;
-    wins[WIN_FILES].title = "Files - MiniOS";
+    wins[WIN_FILES].title = "Files";
 
     win_live = WIN_SYS_COUNT;
     for (int i = 0; i < win_live; i++)
@@ -1009,14 +1196,15 @@ static void term_scroll_by(struct console *c, int delta) {
 
 static void scroll_metrics(struct console *c, int *bx, int *by, int *bh,
                            int *thumb, int *pos) {
-    int track_h = c->rows * 9 - 2;
+    int track_h = c->rows * UI_ROW_H - 2;
     int t = track_h * c->rows / (c->n > 0 ? c->n : 1);
-    if (t < 8) t = 8;
+    int min_t = UI_HI ? 24 : 8;
+    if (t < min_t) t = min_t;
     if (t > track_h) t = track_h;
     int max = c->n > c->rows ? c->n - c->rows : 0;
     int travel = track_h - t;
     int p = max > 0 ? travel * (max - c->scroll) / max : 0;
-    *bx = c->x + c->w - 8;
+    *bx = c->x + c->w - (UI_HI ? 10 : 8);
     *by = c->y + TEXT_DY;
     *bh = track_h;
     *thumb = t;
@@ -1030,7 +1218,7 @@ static int scrollbar_hit(struct console *c, int x, int y) {
     scroll_metrics(c, &bx, &by, &bh, &thumb, &pos);
     (void)thumb;
     (void)pos;
-    return x >= bx - 1 && x < bx + 5 && y >= by && y < by + bh;
+    return x >= bx - 2 && x < bx + (UI_HI ? 8 : 5) && y >= by && y < by + bh;
 }
 
 static void scrollbar_set_from_y(struct console *c, int y) {
@@ -1058,8 +1246,15 @@ static void scrollbar_draw(struct console *c) {
         return;
     int bx, by, bh, thumb, pos;
     scroll_metrics(c, &bx, &by, &bh, &thumb, &pos);
-    fill_rect(bx, by, 4, bh, 8);
-    fill_rect(bx, by + pos, 4, thumb, 11);
+    if (UI_HI) {
+        u8 track = term_dark ? COL_DARK_CARD : COL_CARD_HOV;
+        u8 bar = term_dark ? COL_DARK_BDR : COL_BORDER;
+        fill_rect(bx, by, 6, bh, track);
+        fill_rect(bx + 1, by + pos, 4, thumb, bar);
+    } else {
+        fill_rect(bx, by, 4, bh, 8);
+        fill_rect(bx, by + pos, 4, thumb, 11);
+    }
 }
 
 static void term_attr_put(struct console *c, int row, int col, u8 attr) {
@@ -1084,6 +1279,7 @@ static void term_sgr(struct console *c) {
     }
     if (n == 0)
         vals[n++] = 0;
+    static const u8 ansi_to_vga[8] = { 0, 4, 2, 6, 1, 5, 3, 7 };
     u8 fg = c->cur_attr & 15;
     u8 bg = c->cur_attr >> 4;
     for (int i = 0; i < n; i++) {
@@ -1091,11 +1287,11 @@ static void term_sgr(struct console *c) {
         if (x == 0) { fg = term_default_attr & 15; bg = term_default_attr >> 4; }
         else if (x == 1) fg |= 8;
         else if (x == 22) fg &= 7;
-        else if (x >= 30 && x <= 37) fg = (u8)(x - 30);
-        else if (x >= 90 && x <= 97) fg = (u8)(x - 90 + 8);
+        else if (x >= 30 && x <= 37) fg = ansi_to_vga[x - 30];
+        else if (x >= 90 && x <= 97) fg = (u8)(ansi_to_vga[x - 90] | 8);
         else if (x == 39) fg = term_default_attr & 15;
-        else if (x >= 40 && x <= 47) bg = (u8)(x - 40);
-        else if (x >= 100 && x <= 107) bg = (u8)(x - 100 + 8);
+        else if (x >= 40 && x <= 47) bg = ansi_to_vga[x - 40];
+        else if (x >= 100 && x <= 107) bg = (u8)(ansi_to_vga[x - 100] | 8);
         else if (x == 49) bg = term_default_attr >> 4;
     }
     c->cur_attr = (u8)((bg << 4) | (fg & 15));
@@ -1498,8 +1694,8 @@ static int gui_new_console(void) {
         console_count--;
         return 0;
     }
-    c->x = (scr_w >= 640) ? 36 + id * 5 : 8 + id * 2;
-    c->y = (scr_w >= 640) ? 28 + id * 6 : 12 + id * 3;
+    c->x = UI_HI ? 168 + (id & 7) * 26 : ((scr_w >= 640) ? 36 + id * 5 : 8 + id * 2);
+    c->y = UI_HI ? 56 + (id & 7) * 24 : ((scr_w >= 640) ? 28 + id * 6 : 12 + id * 3);
     c->w = con_w;
     c->h = con_h;
     wins[c->win_id].x = c->x;
@@ -2021,6 +2217,23 @@ static struct console *active_console(void) {
  * Window drawing
  * ----------------------------------------------------------------------------- */
 static void taskbar_button(int x, int y, int w, const char *label, int hit, int active) {
+    if (UI_HI) {
+        int h = TASKBAR_H - 1;
+        int hov = inside(pointer_x, pointer_y, x, y, w, h);
+        u8 bg = active ? COL_TB_ACT : ((hov || is_pressed(hit)) ? COL_TB_HOV : COL_TB_BG);
+        if (bg != COL_TB_BG)
+            fill_rect(x, y, w, h, bg);
+        int len = 0;
+        while (label[len]) len++;
+        int tx = x + (w - len * 8) / 2;
+        if (tx < x + 6) tx = x + 6;
+        text_clip(tx, y + (h - 16) / 2, label, active ? 15 : 7, x + w - 4);
+        if (active)
+            fill_rect(x + 8, y + h - 2, w - 16, 2, COL_ACCENT_HOV);
+        else if (hit >= HIT_TB_WINDOW_BASE)
+            fill_rect(x + 14, y + h - 2, w - 28, 2, COL_TEXT_SEC);
+        return;
+    }
     if (is_pressed(hit))
         sunken_box(x, y, w, 10);
     else
@@ -2033,7 +2246,65 @@ static const char *icon_names[6] = {
 };
 static const u8 icon_cols[6] = { 1, 2, 3, 5, 12, 6 };
 
+static void draw_icon_badge(int i, int bx, int by) {
+    if (i == 0) {
+        /* Terminal card badge: dark slate with cyan >_ */
+        draw_card(bx, by, 34, 34, COL_DARK_WIN, COL_DARK_BDR);
+        fill_rect(bx + 1, by + 1, 32, 6, COL_DARK_CARD);
+        text(bx + 6, by + 11, ">_", 11);
+    } else if (i == 1) {
+        /* Python card badge: Fluent blue + gold/white accent */
+        draw_card(bx, by, 34, 34, COL_ACCENT, COL_ACCENT_HOV);
+        fill_rect(bx + 7, by + 9, 14, 6, 15);
+        fill_rect(bx + 13, by + 19, 14, 6, 14);
+        fill_rect(bx + 10, by + 11, 2, 2, COL_ACCENT);
+        fill_rect(bx + 22, by + 21, 2, 2, COL_ACCENT);
+    } else if (i == 2) {
+        /* Files folder icon: crisp amber folder silhouette */
+        fill_rect(bx + 3, by + 7, 13, 5, 14);
+        draw_card(bx + 2, by + 11, 30, 19, 14, 6);
+        fill_rect(bx + 3, by + 12, 28, 2, 15);
+    } else if (i == 3) {
+        /* Editor document card */
+        draw_card(bx + 4, by + 2, 26, 30, 15, COL_BORDER);
+        fill_rect(bx + 8, by + 8, 16, 2, COL_ACCENT);
+        fill_rect(bx + 8, by + 13, 18, 2, COL_TEXT_SEC);
+        fill_rect(bx + 8, by + 18, 14, 2, COL_TEXT_SEC);
+        fill_rect(bx + 8, by + 23, 17, 2, COL_BORDER);
+    } else if (i == 4) {
+        /* Paint palette card */
+        draw_card(bx, by, 34, 34, 15, COL_BORDER);
+        fill_rect(bx + 6, by + 6, 9, 9, 12);
+        fill_rect(bx + 19, by + 6, 9, 9, COL_ACCENT);
+        fill_rect(bx + 6, by + 19, 9, 9, 10);
+        fill_rect(bx + 19, by + 19, 9, 9, 14);
+    } else {
+        /* System monitor bar-chart card */
+        draw_card(bx, by, 34, 34, COL_DARK_CARD, COL_ACCENT);
+        fill_rect(bx + 6, by + 20, 5, 8, 11);
+        fill_rect(bx + 14, by + 13, 5, 15, COL_ACCENT_HOV);
+        fill_rect(bx + 22, by + 8, 5, 20, 10);
+    }
+}
+
 static void draw_icons(void) {
+    if (UI_HI) {
+        u8 label_fg = (desktop_theme == 2) ? COL_TEXT_PRI : 15;
+        for (int i = 0; i < 6; i++) {
+            int x = 18, y = 20 + i * 86;
+            int sel = (i == icon_sel);
+            if (sel) {
+                u8 sel_bg = (desktop_theme == 2) ? COL_ACCENT_SOFT : COL_WP_ACCENT;
+                draw_card(x, y, 84, 76, sel_bg, COL_ACCENT_HOV);
+            }
+            draw_icon_badge(i, x + 25, y + 10);
+            int len = 0;
+            while (icon_names[i][len]) len++;
+            int tx = x + (84 - len * 8) / 2;
+            text(tx, y + 50, icon_names[i], (sel && desktop_theme == 2) ? COL_TEXT_PRI : label_fg);
+        }
+        return;
+    }
     for (int i = 0; i < 6; i++) {
         int x = 8, y = 34 + i * 34;
         if (i == icon_sel) {
@@ -2072,6 +2343,58 @@ void gui_desktop_theme(int t) {
 }
 
 static void draw_desktop(void) {
+    if (UI_HI) {
+        int h = TASKBAR_Y;
+        if (desktop_theme == 1) {
+            /* Midnight Minimal: clean deep graphite bands */
+            int b1 = h / 3, b2 = (h * 2) / 3;
+            fill_rect(0, 0, scr_w, b1, COL_TB_BG);
+            fill_rect(0, b1, scr_w, b2 - b1, COL_DARK_WIN);
+            fill_rect(0, b2, scr_w, h - b2, COL_DARK_CARD);
+        } else if (desktop_theme == 2) {
+            /* Clean Light Minimal */
+            int b1 = h / 2;
+            fill_rect(0, 0, scr_w, b1, COL_CARD_BG);
+            fill_rect(0, b1, scr_w, h - b1, COL_CARD_HOV);
+            fill_rect(scr_w - 300, h - 180, 260, 140, COL_ACCENT_SOFT);
+        } else {
+            /* Win10 Clean Deep Slate-Blue Minimalist Wallpaper */
+            fill_rect(0, 0, scr_w, h, COL_WP_MID1);
+            /* Subtle ambient top vignette & soft horizon glow */
+            fill_rect(0, 0, scr_w, h / 5, COL_WP_TOP);
+            fill_rect(0, (h * 4) / 5, scr_w, h - (h * 4) / 5, COL_WP_MID2);
+            /* Subtle ordered 12px dither transitions (eliminates hard band seams) */
+            int seam1 = h / 5 - 6;
+            int seam2 = (h * 4) / 5 - 6;
+            for (int sy = 0; sy < 12; sy++) {
+                int y1 = seam1 + sy;
+                int y2 = seam2 + sy;
+                for (int sx = 0; sx < scr_w; sx += 2) {
+                    int odd = (sy & 1);
+                    if (sy >= 6 && y1 >= clip_y0 && y1 < clip_y1 &&
+                        sx + odd >= clip_x0 && sx + odd < clip_x1)
+                        fb[y1 * scr_w + sx + odd] = COL_WP_TOP;
+                    else if (sy < 6 && y1 >= clip_y0 && y1 < clip_y1 &&
+                             sx + odd >= clip_x0 && sx + odd < clip_x1)
+                        fb[y1 * scr_w + sx + odd] = COL_WP_MID1;
+                    if (sy >= 6 && y2 >= clip_y0 && y2 < clip_y1 &&
+                        sx + odd >= clip_x0 && sx + odd < clip_x1)
+                        fb[y2 * scr_w + sx + odd] = COL_WP_MID1;
+                    else if (sy < 6 && y2 >= clip_y0 && y2 < clip_y1 &&
+                             sx + odd >= clip_x0 && sx + odd < clip_x1)
+                        fb[y2 * scr_w + sx + odd] = COL_WP_MID2;
+                }
+            }
+            /* Subtle Win10 minimalist geometric light pane on bottom-right */
+            int gx = scr_w - 308, gy = h - 208;
+            fill_rect(gx, gy, 124, 82, COL_WP_BOT);
+            fill_rect(gx + 136, gy, 124, 82, COL_WP_BOT);
+            fill_rect(gx, gy + 94, 124, 82, COL_WP_BOT);
+            fill_rect(gx + 136, gy + 94, 124, 82, COL_WP_BOT);
+        }
+        draw_icons();
+        return;
+    }
     u8 bg = desktop_theme == 1 ? 1 : (desktop_theme == 2 ? 6 : 3);
     fill_rect(0, 0, scr_w, TASKBAR_Y, bg);
     if (scr_w >= 640) {
@@ -2101,6 +2424,20 @@ static int taskbar_show(int id) {
 static int taskbar_label(int id, char *buf) {
     int ci = console_index_for_window(id);
     if (ci >= 0) {
+        if (UI_HI) {
+            const char *p = "Console ";
+            int n = 0;
+            while (p[n]) { buf[n] = p[n]; n++; }
+            int num = ci + 1;
+            if (num >= 10) {
+                buf[n++] = (char)('0' + num / 10);
+                buf[n++] = (char)('0' + num % 10);
+            } else {
+                buf[n++] = (char)('0' + num);
+            }
+            buf[n] = 0;
+            return n;
+        }
         buf[0] = 'C'; buf[1] = 'o'; buf[2] = 'n';
         int num = ci + 1;
         if (num >= 10) {
@@ -2115,8 +2452,9 @@ static int taskbar_label(int id, char *buf) {
     const char *s = wins[id].title;
     if (id == WIN_FILES) s = "Files";
     else if (id == WIN_ABOUT) s = "About";
+    int lim = UI_HI ? 12 : 8;
     int n = 0;
-    while (n < 8 && s && s[n])
+    while (n < lim && s && s[n])
         n++;
     for (int i = 0; i < n; i++)
         buf[i] = s[i];
@@ -2124,31 +2462,52 @@ static int taskbar_label(int id, char *buf) {
     return n;
 }
 
-static void title_icon(int kind, int bx, int by, int maximized) {
+static void title_icon_col(int kind, int bx, int by, int maximized, u8 col) {
+    if (UI_HI) {
+        int cx = bx + CAP_BTN_W / 2 - 5;
+        int cy = by + CAP_BTN_H / 2 - 5;
+        if (kind == 1) {
+            fill_rect(cx, cy + 5, 10, 1, col);
+        } else if (kind == 0) {
+            if (!maximized) {
+                stroke_rect(cx, cy, 10, 10, col);
+            } else {
+                stroke_rect(cx + 2, cy, 8, 8, col);
+                fill_rect(cx, cy + 2, 8, 8, col);
+                fill_rect(cx + 1, cy + 3, 6, 6, (col == 15) ? COL_DARK_CARD : COL_CARD_SURF);
+            }
+        } else {
+            for (int i = 0; i < 10; i++) {
+                fill_rect(cx + i, cy + i, 1, 1, col);
+                fill_rect(cx + 9 - i, cy + i, 1, 1, col);
+            }
+        }
+        return;
+    }
     int x = bx + 2;
     int y = by + 2;
     if (kind == 0) {
         if (!maximized) {
-            fill_rect(x, y, 8, 1, 0);
-            fill_rect(x, y + 7, 8, 1, 0);
-            fill_rect(x, y + 1, 1, 6, 0);
-            fill_rect(x + 7, y + 1, 1, 6, 0);
+            fill_rect(x, y, 8, 1, col);
+            fill_rect(x, y + 7, 8, 1, col);
+            fill_rect(x, y + 1, 1, 6, col);
+            fill_rect(x + 7, y + 1, 1, 6, col);
         } else {
-            fill_rect(x + 3, y, 5, 1, 0);
-            fill_rect(x + 3, y + 1, 1, 4, 0);
-            fill_rect(x + 7, y + 1, 1, 4, 0);
-            fill_rect(x + 3, y + 4, 5, 1, 0);
-            fill_rect(x, y + 3, 5, 1, 0);
-            fill_rect(x, y + 4, 1, 4, 0);
-            fill_rect(x + 4, y + 4, 1, 4, 0);
-            fill_rect(x, y + 7, 5, 1, 0);
+            fill_rect(x + 3, y, 5, 1, col);
+            fill_rect(x + 3, y + 1, 1, 4, col);
+            fill_rect(x + 7, y + 1, 1, 4, col);
+            fill_rect(x + 3, y + 4, 5, 1, col);
+            fill_rect(x, y + 3, 5, 1, col);
+            fill_rect(x, y + 4, 1, 4, col);
+            fill_rect(x + 4, y + 4, 1, 4, col);
+            fill_rect(x, y + 7, 5, 1, col);
         }
     } else if (kind == 1) {
-        fill_rect(x, y + 4, 8, 1, 0);
+        fill_rect(x, y + 4, 8, 1, col);
     } else {
         for (int i = 0; i < 8; i++) {
-            fill_rect(x + i, y + i, 1, 1, 0);
-            fill_rect(x + 7 - i, y + i, 1, 1, 0);
+            fill_rect(x + i, y + i, 1, 1, col);
+            fill_rect(x + 7 - i, y + i, 1, 1, col);
         }
     }
 }
@@ -2156,12 +2515,27 @@ static void title_icon(int kind, int bx, int by, int maximized) {
 static int taskbar_dynamic_hit(int mx, int my) {
     if (my < TASKBAR_Y)
         return -1;
+    if (UI_HI) {
+        int dx = 166;
+        int limit = scr_w - 140;
+        for (int id = 0; id < win_live; id++) {
+            if (!taskbar_show(id))
+                continue;
+            int bw = 114;
+            if (dx + bw > limit)
+                break;
+            if (mx >= dx && mx < dx + bw)
+                return id;
+            dx += bw + 4;
+        }
+        return -1;
+    }
     int dx = 160;
     int limit = scr_w - 60;
     for (int id = 0; id < win_live; id++) {
         if (!taskbar_show(id))
             continue;
-        char label[10];
+        char label[16];
         int n = taskbar_label(id, label);
         int bw = n * 8 + 10;
         if (bw < 28) bw = 28;
@@ -2176,6 +2550,49 @@ static int taskbar_dynamic_hit(int mx, int my) {
 
 static void draw_taskbar(void) {
     int ty = TASKBAR_Y;
+    if (UI_HI) {
+        fill_rect(0, ty, scr_w, TASKBAR_H, COL_TB_BG);
+        fill_rect(0, ty, scr_w, 1, COL_TB_LINE);
+
+        /* Win10 Start button with 4-pane grid emblem */
+        int s_hov = inside(pointer_x, pointer_y, 0, ty + 1, 48, TASKBAR_H - 1);
+        if (menu_open || is_pressed(HIT_START))
+            fill_rect(0, ty + 1, 48, TASKBAR_H - 1, COL_TB_ACT);
+        else if (s_hov)
+            fill_rect(0, ty + 1, 48, TASKBAR_H - 1, COL_TB_HOV);
+        draw_4pane_icon(16, ty + 11, 7, (menu_open || s_hov) ? COL_ACCENT_HOV : 15);
+        if (menu_open)
+            fill_rect(10, ty + TASKBAR_H - 2, 28, 2, COL_ACCENT_HOV);
+
+        taskbar_button(50, ty + 1, 52, "Sys", HIT_TB_SYS, focus_win == WIN_SYS);
+        taskbar_button(104, ty + 1, 56, "Wins", HIT_TB_WIN, list_open);
+
+        int dx = 166;
+        int limit = scr_w - 140;
+        for (int id = 0; id < win_live; id++) {
+            if (!taskbar_show(id))
+                continue;
+            char label[16];
+            taskbar_label(id, label);
+            int bw = 114;
+            if (dx + bw > limit)
+                break;
+            taskbar_button(dx, ty + 1, bw, label, HIT_TB_WINDOW_BASE + id,
+                           focus_win == id);
+            dx += bw + 4;
+        }
+
+        /* Minimalist right tray: subtle RAM meter + clean clock */
+        int rx = scr_w - 126;
+        fill_rect(rx, ty + 16, 44, 6, COL_TB_LINE);
+        int fill = memory_bar;
+        if (fill < 2) fill = 2;
+        if (fill > 42) fill = 42;
+        fill_rect(rx + 1, ty + 17, fill, 4, COL_ACCENT_HOV);
+        text(scr_w - 64, ty + 11, clock_hm, 15);
+        return;
+    }
+
     fill_rect(0, ty, scr_w, 14, 7);
     fill_rect(0, ty, scr_w, 1, 15);
     fill_rect(0, ty + 1, scr_w, 1, 8);
@@ -2189,7 +2606,7 @@ static void draw_taskbar(void) {
     for (int id = 0; id < win_live; id++) {
         if (!taskbar_show(id))
             continue;
-        char label[10];
+        char label[16];
         int n = taskbar_label(id, label);
         int bw = n * 8 + 10;
         if (bw < 28) bw = 28;
@@ -2210,6 +2627,49 @@ static void window_frame(int id) {
     clip_full();
     struct window *w = &wins[id];
     int active = (focus_win == id);
+
+    if (UI_HI) {
+        int is_dark = (console_index_for_window(id) >= 0 && term_dark);
+        u8 tb_bg = is_dark ? COL_DARK_CARD : COL_CARD_SURF;
+        u8 body_bg = is_dark ? COL_DARK_WIN : COL_CARD_BG;
+        u8 bdr = active ? COL_ACCENT : (is_dark ? COL_DARK_BDR : COL_BORDER);
+        u8 sep = is_dark ? COL_DARK_BDR : COL_BORDER_IN;
+        u8 tfg = active ? (is_dark ? 15 : COL_TEXT_PRI) : (is_dark ? 8 : COL_TEXT_SEC);
+        u8 hov_bg = is_dark ? COL_TB_ACT : COL_CARD_HOV;
+
+        draw_shadow(w->x, w->y, w->w, w->h);
+        draw_card(w->x, w->y, w->w, w->h, body_bg, bdr);
+        fill_rect(w->x + 1, w->y + 1, w->w - 2, TITLE_H - 2, tb_bg);
+        fill_rect(w->x + 1, w->y + TITLE_H - 1, w->w - 2, 1, sep);
+
+        /* Minimalist left accent indicator + crisp title */
+        fill_rect(w->x + 10, w->y + 9, 3, 14, active ? COL_ACCENT : sep);
+        int cap_x0 = w->x + w->w - 1 - CAP_BTN_W * 3;
+        text_clip(w->x + 20, w->y + 8, w->title, tfg, cap_x0 - 6);
+
+        int by = w->y + 1;
+        int min_x = cap_x0;
+        int max_x = cap_x0 + CAP_BTN_W;
+        int cls_x = cap_x0 + CAP_BTN_W * 2;
+
+        if (is_pressed(HIT_MIN_BASE + id) ||
+            inside(pointer_x, pointer_y, min_x, by, CAP_BTN_W, CAP_BTN_H))
+            fill_rect(min_x, by, CAP_BTN_W, CAP_BTN_H, hov_bg);
+        title_icon_col(1, min_x, by, 0, tfg);
+
+        if (is_pressed(HIT_MAX_BASE + id) ||
+            inside(pointer_x, pointer_y, max_x, by, CAP_BTN_W, CAP_BTN_H))
+            fill_rect(max_x, by, CAP_BTN_W, CAP_BTN_H, hov_bg);
+        title_icon_col(0, max_x, by, w->maximized, tfg);
+
+        int cls_hov = is_pressed(HIT_CLOSE_BASE + id) ||
+                      inside(pointer_x, pointer_y, cls_x, by, CAP_BTN_W, CAP_BTN_H);
+        if (cls_hov)
+            fill_rect(cls_x, by, CAP_BTN_W, CAP_BTN_H, 12);
+        title_icon_col(2, cls_x, by, 0, cls_hov ? 15 : tfg);
+        return;
+    }
+
     fill_rect(w->x + 3, w->y + 3, w->w, w->h, 8);
     fill_rect(w->x, w->y, w->w, w->h, 0);
     fill_rect(w->x + 1, w->y + 1, w->w - 2, w->h - 2, 7);
@@ -2221,21 +2681,21 @@ static void window_frame(int id) {
         sunken_box(w->x + w->w - 42, w->y + 2, 12, 12);
     else
         raise_box_col(w->x + w->w - 42, w->y + 2, 12, 12, 7);
-    title_icon(1, w->x + w->w - 42, w->y + 2, 0);
+    title_icon_col(1, w->x + w->w - 42, w->y + 2, 0, 0);
 
     int max_hit = HIT_MAX_BASE + id;
     if (is_pressed(max_hit))
         sunken_box(w->x + w->w - 28, w->y + 2, 12, 12);
     else
         raise_box_col(w->x + w->w - 28, w->y + 2, 12, 12, 7);
-    title_icon(0, w->x + w->w - 28, w->y + 2, w->maximized);
+    title_icon_col(0, w->x + w->w - 28, w->y + 2, w->maximized, 0);
 
     int close_hit = HIT_CLOSE_BASE + id;
     if (is_pressed(close_hit))
         sunken_box(w->x + w->w - 14, w->y + 2, 12, 12);
     else
         raise_box_col(w->x + w->w - 14, w->y + 2, 12, 12, 7);
-    title_icon(2, w->x + w->w - 14, w->y + 2, 0);
+    title_icon_col(2, w->x + w->w - 14, w->y + 2, 0, 0);
     fill_rect(w->x + 1, w->y + TITLE_H, w->w - 2, w->h - TITLE_H - 1, 15);
     for (int i = 0; i < 4; i++)
         fill_rect(w->x + w->w - 3 - i, w->y + w->h - 3 - i, 2, 2, 8);
@@ -2245,38 +2705,51 @@ static void draw_console(int ci) {
     struct console *c = &consoles[ci];
     window_frame(c->win_id);
     clip_set(c->x + 1, c->y + TITLE_H, c->w - 2, c->h - TITLE_H - 1);
-    fill_rect(c->x + 1, c->y + TITLE_H, c->w - 2, c->h - TITLE_H - 1,
-              term_default_attr >> 4);
+    u8 def_bg = (UI_HI && term_dark) ? COL_DARK_WIN : (term_default_attr >> 4);
+    fill_rect(c->x + 1, c->y + TITLE_H, c->w - 2, c->h - TITLE_H - 1, def_bg);
     int start = c->n > c->rows ? c->n - c->rows - c->scroll : 0;
     int slo = sel_r0 < sel_r1 ? sel_r0 : sel_r1;
     int shi = sel_r0 < sel_r1 ? sel_r1 : sel_r0;
     int clo = sel_c0 < sel_c1 ? sel_c0 : sel_c1;
     int chi = sel_c0 < sel_c1 ? sel_c1 : sel_c0;
+    int rh = UI_ROW_H;
+    int px0 = c->x + TERM_PAD_X;
     for (int r = 0; r < c->rows; r++) {
         int idx = start + r;
         if (idx < 0 || idx >= c->n)
             continue;
-        int cy = c->y + TEXT_DY + r * 9;
-        if (cy + 9 < clip_y0 || cy >= clip_y1)
+        int cy = c->y + TEXT_DY + r * rh;
+        if (cy + rh < clip_y0 || cy >= clip_y1)
             continue;
         for (int col = 0; col < c->cols; col++) {
-            int cx = c->x + 4 + col * 8;
+            int cx = px0 + col * 8;
             if (cx + 8 < clip_x0 || cx >= clip_x1)
                 continue;
             u8 attr = c->attrs ? c->attrs[idx * TERM_COLS + col] : term_default_attr;
             char ch = c->term[idx][col];
             int inv = sel_active && sel_id == c->win_id && idx >= slo && idx <= shi &&
                       col >= clo && col <= chi;
-            fill_rect(cx, cy, 8, 9, inv ? (attr & 15) : (attr >> 4));
+            u8 bg = inv ? (attr & 15) : (attr >> 4);
+            u8 fg = inv ? (attr >> 4) : (attr & 15);
+            if (UI_HI) {
+                if (bg == 0 && term_dark) bg = COL_DARK_WIN;
+                if (fg == 0 && !term_dark) fg = COL_TEXT_PRI;
+                if (inv) { bg = COL_ACCENT; fg = 15; }
+            }
+            if (bg != def_bg)
+                fill_rect(cx, cy, 8, rh, bg);
             if (ch)
-                draw_char(cx, cy, ch, inv ? (attr >> 4) : (attr & 15), 1);
+                draw_char(cx, cy, ch, fg, 1);
         }
     }
     scrollbar_draw(c);
     if (focus_win == c->win_id && c->scroll == 0 && caret_on) {
         int row = c->cur - start;
-        if (row >= 0 && row < c->rows)
-            fill_rect(c->x + 4 + c->col * 8, c->y + TEXT_DY + row * 9, 1, 8, 0);
+        if (row >= 0 && row < c->rows) {
+            u8 cc = term_dark ? 15 : COL_TEXT_PRI;
+            fill_rect(px0 + c->col * 8, c->y + TEXT_DY + row * rh + (UI_HI ? 2 : 0),
+                      UI_HI ? 2 : 1, UI_HI ? 14 : 8, cc);
+        }
     }
 }
 
@@ -2286,6 +2759,55 @@ static void draw_files(void) {
     clip_set(w->x + 1, w->y + TITLE_H, w->w - 2, w->h - TITLE_H - 1);
     int x = w->x, y = w->y;
     extern int kernel_readdir_gui(u32 index, char *name, u32 *size, u32 *kind);
+
+    if (UI_HI) {
+        const char *btns[4] = { "Open", "Hex", "Delete", "Sync" };
+        int bx = x + 14;
+        int by = y + TITLE_H + 10;
+        for (int i = 0; i < 4; i++) {
+            int bw = (i == 2) ? 74 : 64;
+            draw_btn_flat(bx, by, bw, 26, btns[i], HIT_FILES_BTN_BASE + i, i == 0);
+            bx += bw + 8;
+        }
+        int cx = x + 14;
+        int cy = by + 36;
+        int cw = w->w - 28;
+        int ch = w->h - (cy - y) - 14;
+        if (ch < 40) ch = 40;
+        draw_card(cx, cy, cw, ch, COL_CARD_SURF, COL_BORDER);
+        fill_rect(cx + 1, cy + 1, cw - 2, 24, COL_CARD_BG);
+        fill_rect(cx + 1, cy + 25, cw - 2, 1, COL_BORDER_IN);
+        text(cx + 12, cy + 5, "NAME", COL_TEXT_SEC);
+        text(cx + cw - 154, cy + 5, "STORE", COL_TEXT_SEC);
+        text(cx + cw - 72, cy + 5, "SIZE", COL_TEXT_SEC);
+
+        int row_h = 22;
+        int rows = (ch - 30) / row_h;
+        for (int r = 0; r < rows; r++) {
+            char name[17];
+            u32 size = 0, kind = 0;
+            if (!kernel_readdir_gui((u32)(files_scroll + r), name, &size, &kind))
+                break;
+            int ry = cy + 28 + r * row_h;
+            if (r == files_sel)
+                fill_rect(cx + 2, ry, cw - 4, row_h, COL_ACCENT_SOFT);
+            text_clip(cx + 12, ry + 3, name,
+                      (r == files_sel) ? COL_ACCENT : COL_TEXT_PRI, cx + cw - 160);
+            /* Compact RAM/ROM badge */
+            u8 bcol = (kind == 2) ? 2 : COL_ACCENT;
+            fill_rect(cx + cw - 154, ry + 3, 36, 16, bcol);
+            text(cx + cw - 148, ry + 3, (kind == 2) ? "RAM" : "ROM", 15);
+            int n = 0;
+            char sz[16];
+            u32 v = size;
+            do { sz[n++] = (char)('0' + v % 10); v /= 10; } while (v);
+            int sx = cx + cw - 12 - n * 8;
+            for (int k = 0; k < n; k++)
+                draw_char(sx + k * 8, ry + 3, sz[n - 1 - k], COL_TEXT_SEC, 1);
+        }
+        return;
+    }
+
     const char *btns[4] = { "Open", "Hex", "Del", "Sync" };
     int bx = x + 6;
     for (int i = 0; i < 4; i++) {
@@ -2382,6 +2904,116 @@ static void draw_system(void) {
     clip_set(w->x + 1, w->y + TITLE_H, w->w - 2, w->h - TITLE_H - 1);
     int x = w->x, y = w->y;
     const char *tabs[3] = { "Overview", "Tasks", "Memory" };
+
+    if (UI_HI) {
+        int tab_y = y + TITLE_H;
+        fill_rect(x + 1, tab_y, w->w - 2, 32, COL_CARD_SURF);
+        fill_rect(x + 1, tab_y + 31, w->w - 2, 1, COL_BORDER_IN);
+        for (int i = 0; i < 3; i++) {
+            int tx = x + 14 + i * 100;
+            int active = (sys_tab == i);
+            text(tx + 8, tab_y + 8, tabs[i], active ? COL_ACCENT : COL_TEXT_SEC);
+            if (active)
+                fill_rect(tx + 4, tab_y + 29, 80, 2, COL_ACCENT);
+        }
+        int cx = x + 14;
+        int cy = tab_y + 44;
+        int cw = w->w - 28;
+        int ch = w->h - (cy - y) - 14;
+        if (sys_tab == 0) {
+            /* Two stacked clean Win10 Fluent cards */
+            int h1 = 128;
+            draw_card(cx, cy, cw, h1, COL_CARD_SURF, COL_BORDER);
+            text(cx + 14, cy + 12, "Device & Display", COL_ACCENT);
+            fill_rect(cx + 14, cy + 32, cw - 28, 1, COL_BORDER_IN);
+            text(cx + 14, cy + 40, "System:", COL_TEXT_SEC);
+            text(cx + 96, cy + 40, "MiniOS 2.0 (32-bit Ring 3)", COL_TEXT_PRI);
+            text(cx + 14, cy + 62, "CPU:", COL_TEXT_SEC);
+            text(cx + 96, cy + 62, cpu, COL_TEXT_PRI);
+            text(cx + 14, cy + 84, "Display:", COL_TEXT_SEC);
+            num_text(cx + 96, cy + 84, (u32)scr_w, COL_TEXT_PRI);
+            int dx = cx + 96 + (scr_w >= 1000 ? 32 : 24);
+            text(dx, cy + 84, "x", COL_TEXT_PRI);
+            num_text(dx + 8, cy + 84, (u32)scr_h, COL_TEXT_PRI);
+            text(dx + 36, cy + 84, vbe_active ? " x8 VBE LFB" : " x8 VGA", COL_TEXT_SEC);
+            text(cx + 14, cy + 104, "Boot:", COL_TEXT_SEC);
+            text(cx + 96, cy + 104, "1.44 MB Floppy (MiniFS + SaveFS)", COL_TEXT_PRI);
+
+            int cy2 = cy + h1 + 12;
+            int h2 = ch - h1 - 12;
+            if (h2 < 70) h2 = 70;
+            draw_card(cx, cy2, cw, h2, COL_CARD_SURF, COL_BORDER);
+            text(cx + 14, cy2 + 12, "Runtime", COL_ACCENT);
+            text(cx + 14, cy2 + 36, "Uptime:", COL_TEXT_SEC);
+            text(cx + 96, cy2 + 36, uptime_str, COL_TEXT_PRI);
+            text(cx + 240, cy2 + 36, "Heap:", COL_TEXT_SEC);
+            num_text(cx + 292, cy2 + 36, heap_used, COL_TEXT_PRI);
+            extern u32 kernel_free_frames(void);
+            extern u32 kernel_total_frames(void);
+            u32 ft = kernel_total_frames(), ff = kernel_free_frames();
+            int bw = cw - 28;
+            fill_rect(cx + 14, cy2 + 62, bw, 8, COL_CARD_HOV);
+            u32 used = ft ? (ft - ff) * (u32)bw / ft : 0;
+            if (used < 4) used = 4;
+            fill_rect(cx + 14, cy2 + 62, (int)used, 8, COL_ACCENT);
+        } else if (sys_tab == 1) {
+            int th = ch - 38;
+            if (th < 120) th = 120;
+            draw_card(cx, cy, cw, th, COL_CARD_SURF, COL_BORDER);
+            fill_rect(cx + 1, cy + 1, cw - 2, 24, COL_CARD_BG);
+            fill_rect(cx + 1, cy + 25, cw - 2, 1, COL_BORDER_IN);
+            text(cx + 12, cy + 5, "PID", COL_TEXT_SEC);
+            text(cx + 56, cy + 5, "CON", COL_TEXT_SEC);
+            text(cx + 100, cy + 5, "STATE", COL_TEXT_SEC);
+            text(cx + 162, cy + 5, "PAGES", COL_TEXT_SEC);
+            text(cx + 230, cy + 5, "PROCESS", COL_TEXT_SEC);
+            extern int kernel_task_snapshot(int, u32 *, int *, u32 *, u32 *, char *);
+            for (int i = 0; i < 8; i++) {
+                u32 pid, state, pages;
+                int con;
+                char name[16];
+                if (!kernel_task_snapshot(i, &pid, &con, &state, &pages, name))
+                    break;
+                int ry = cy + 28 + i * 22;
+                if (ry + 20 > cy + th - 2)
+                    break;
+                if (i == sys_task_sel)
+                    fill_rect(cx + 2, ry, cw - 4, 22, COL_ACCENT_SOFT);
+                num_text(cx + 12, ry + 3, pid, COL_TEXT_PRI);
+                num_text(cx + 56, ry + 3, (u32)con, COL_TEXT_SEC);
+                text(cx + 100, ry + 3, state == 2 ? "RUN" : (state == 4 ? "BLK" :
+                                  (state == 5 ? "STP" : "RDY")),
+                     state == 2 ? 2 : COL_TEXT_SEC);
+                num_text(cx + 162, ry + 3, pages, COL_TEXT_SEC);
+                text_clip(cx + 230, ry + 3, name, COL_TEXT_PRI, cx + cw - 8);
+            }
+            draw_btn_flat(cx + cw - 108, cy + th + 10, 108, 28, "End Task", HIT_SYS_KILL, 0);
+        } else {
+            extern u32 kernel_free_frames(void);
+            extern u32 kernel_total_frames(void);
+            u32 ft = kernel_total_frames();
+            u32 ff = kernel_free_frames();
+            draw_card(cx, cy, cw, ch, COL_CARD_SURF, COL_BORDER);
+            text(cx + 16, cy + 16, "Physical Memory Pool", COL_ACCENT);
+            fill_rect(cx + 16, cy + 38, cw - 32, 1, COL_BORDER_IN);
+            text(cx + 16, cy + 52, "Free frames:", COL_TEXT_SEC);
+            num_text(cx + 132, cy + 52, ff, COL_TEXT_PRI);
+            text(cx + 196, cy + 52, "/ ", COL_TEXT_SEC);
+            num_text(cx + 212, cy + 52, ft, COL_TEXT_PRI);
+
+            int bw = cw - 32;
+            draw_card(cx + 16, cy + 84, bw, 18, COL_CARD_BG, COL_BORDER);
+            u32 used = ft ? (ft - ff) * (u32)(bw - 2) / ft : 0;
+            if (used < 4) used = 4;
+            fill_rect(cx + 17, cy + 85, (int)used, 16, COL_ACCENT);
+
+            text(cx + 16, cy + 122, "Kernel heap:", COL_TEXT_SEC);
+            num_text(cx + 132, cy + 122, heap_used, COL_TEXT_PRI);
+            text(cx + 16, cy + 150, "RAMFS & Ring-3 address spaces share the 4 KB frame pool.", COL_TEXT_SEC);
+        }
+        return;
+    }
+
     int tw = (w->w >= 300) ? 76 : 72;
     for (int i = 0; i < 3; i++) {
         int tx = x + 6 + i * (tw + 4);
@@ -2394,7 +3026,7 @@ static void draw_system(void) {
         text(x + 6, y + 46, "CPU:", 0); text(x + 46, y + 46, cpu, 0);
         text(x + 6, y + 55, "Heap:", 0); num_text(x + 46, y + 55, heap_used, 0);
         text(x + 6, y + 64,
-             vbe_active ? "Video: VBE 640x480x256 LFB" : "Video: VGA 320x200x256", 0);
+             vbe_active ? "Video: VBE LFB" : "Video: VGA 320x200x256", 0);
         text(x + 6, y + 73, "Boot: 1.44MB floppy", 0);
         text(x + 6, y + 81, "Uptime:", 0);
         text(x + 70, y + 81, uptime_str, 0);
@@ -2487,6 +3119,18 @@ static void draw_about(void) {
     window_frame(WIN_ABOUT);
     clip_set(w->x + 1, w->y + TITLE_H, w->w - 2, w->h - TITLE_H - 1);
     int x = w->x, y = w->y;
+    if (UI_HI) {
+        int cx = x + 16, cy = y + TITLE_H + 14, cw = w->w - 32;
+        draw_card(cx, cy, cw, 128, COL_CARD_SURF, COL_BORDER);
+        draw_4pane_icon(cx + 18, cy + 20, 12, COL_ACCENT);
+        text(cx + 56, cy + 16, "MiniOS 2.0", COL_TEXT_PRI);
+        text(cx + 56, cy + 36, "32-bit Protected-Mode OS", COL_TEXT_SEC);
+        fill_rect(cx + 16, cy + 62, cw - 32, 1, COL_BORDER_IN);
+        text(cx + 16, cy + 72, "Native .MEX + MiniCC + MicroPython", COL_TEXT_PRI);
+        text(cx + 16, cy + 96, "1.44 MB Floppy  |  (c) 2026 MiniOS", COL_TEXT_SEC);
+        draw_btn_flat(x + (w->w - 96) / 2, y + w->h - 42, 96, 28, "OK", HIT_OK, 1);
+        return;
+    }
     text2(x + 56, y + 21, "MiniOS", 1);
     text(x + 12, y + 47, "C + MicroPython in 1.44MB", 0);
     text(x + 28, y + 58, "32-bit Ring 3 desktop", 0);
@@ -2501,14 +3145,45 @@ static void draw_about(void) {
 static void draw_menu(void) {
     if (!menu_open)
         return;
+    const char *items[MENU_ITEMS] = {
+        "Console 1", "Console 2", "Console 3", "System Info",
+        "Windows", "About MiniOS", "Reboot", "Paint", "Demos", "Snake"
+    };
+    static const u8 mcols[MENU_ITEMS] = {
+        COL_DARK_WIN, COL_DARK_WIN, COL_DARK_WIN, COL_ACCENT,
+        COL_TEXT_SEC, COL_ACCENT_HOV, 4, 12, 5, 2
+    };
+    if (UI_HI) {
+        draw_shadow(MENU_X, MENU_Y, MENU_W, MENU_H);
+        draw_card(MENU_X, MENU_Y, MENU_W, MENU_H, COL_CARD_SURF, COL_BORDER);
+        fill_rect(MENU_X + 1, MENU_Y + 1, MENU_W - 2, MENU_HDR_H - 1, COL_CARD_BG);
+        fill_rect(MENU_X + 1, MENU_Y + MENU_HDR_H, MENU_W - 2, 1, COL_BORDER_IN);
+        draw_4pane_icon(MENU_X + 14, MENU_Y + 11, 5, COL_ACCENT);
+        text(MENU_X + 34, MENU_Y + 9, "MiniOS 2.0", COL_TEXT_PRI);
+
+        for (int i = 0; i < MENU_ITEMS; i++) {
+            int iy = MENU_Y + MENU_HDR_H + 6 + i * MENU_ITEM_H;
+            int hov = inside(pointer_x, pointer_y, MENU_X + 6, iy, MENU_W - 12, MENU_ITEM_H);
+            int hit = HIT_MENU_BASE + i;
+            if (is_pressed(hit)) {
+                fill_rect(MENU_X + 6, iy, MENU_W - 12, MENU_ITEM_H, COL_ACCENT);
+                fill_rect(MENU_X + 14, iy + 9, 10, 10, 15);
+                text(MENU_X + 34, iy + 6, items[i], 15);
+            } else if (hov) {
+                fill_rect(MENU_X + 6, iy, MENU_W - 12, MENU_ITEM_H, COL_ACCENT_SOFT);
+                fill_rect(MENU_X + 14, iy + 9, 10, 10, mcols[i]);
+                text(MENU_X + 34, iy + 6, items[i], COL_TEXT_PRI);
+            } else {
+                fill_rect(MENU_X + 14, iy + 9, 10, 10, mcols[i]);
+                text(MENU_X + 34, iy + 6, items[i], COL_TEXT_PRI);
+            }
+        }
+        return;
+    }
+
     fill_rect(MENU_X + 3, MENU_Y + 3, MENU_W, MENU_H, 8);
     fill_rect(MENU_X, MENU_Y, MENU_W, MENU_H, 0);
     fill_rect(MENU_X + 1, MENU_Y + 1, MENU_W - 2, MENU_H - 2, 7);
-
-    const char *items[MENU_ITEMS] = {
-        "Console 1", "Console 2", "Console 3", "System info",
-        "Windows", "About", "Reboot", "Paint", "Plot", "Snake"
-    };
     for (int i = 0; i < MENU_ITEMS; i++) {
         int iy = MENU_Y + 2 + i * MENU_ITEM_H;
         int hov = inside(pointer_x, pointer_y, MENU_X + 2, iy, MENU_W - 4, MENU_ITEM_H);
@@ -2528,16 +3203,50 @@ static void draw_menu(void) {
 static void draw_list(void) {
     if (!list_open)
         return;
-    clip_set(LIST_X + 1, list_y() + 1, LIST_W - 2, list_height() - 2);
-    fill_rect(LIST_X + 3, list_y() + 3, LIST_W, list_height(), 8);
-    fill_rect(LIST_X, list_y(), LIST_W, list_height(), 0);
-    fill_rect(LIST_X + 1, list_y() + 1, LIST_W - 2, list_height() - 2, 7);
-    fill_rect(LIST_X + 1, list_y() + 1, LIST_W - 2, 10, 1);
-    text(LIST_X + 4, list_y() + 2, "Windows (F4)", 15);
+    int ly = list_y(), lh = list_height();
+    if (UI_HI) {
+        draw_shadow(LIST_X, ly, LIST_W, lh);
+        draw_card(LIST_X, ly, LIST_W, lh, COL_CARD_SURF, COL_ACCENT);
+        fill_rect(LIST_X + 1, ly + 1, LIST_W - 2, LIST_HDR_H - 1, COL_CARD_BG);
+        fill_rect(LIST_X + 1, ly + LIST_HDR_H, LIST_W - 2, 1, COL_BORDER_IN);
+        text(LIST_X + 14, ly + 9, "Windows (F4)", COL_TEXT_PRI);
 
-    int list_max = (list_height() - 28) / 16;
+        int list_max = (lh - LIST_HDR_H - 28) / LIST_ITEM_H;
+        for (int i = 0; i < win_live && i < list_max; i++) {
+            int iy = ly + LIST_HDR_H + 6 + i * LIST_ITEM_H;
+            int hit = HIT_LIST_BASE + i;
+            int selected = (list_sel == i);
+            if (is_pressed(hit)) {
+                fill_rect(LIST_X + 6, iy, LIST_W - 12, LIST_ITEM_H - 2, COL_ACCENT);
+                text_clip(LIST_X + 14, iy + 5, wins[i].title, 15, LIST_X + LIST_W - 30);
+            } else if (selected) {
+                fill_rect(LIST_X + 6, iy, LIST_W - 12, LIST_ITEM_H - 2, COL_ACCENT_SOFT);
+                fill_rect(LIST_X + 6, iy + 4, 3, LIST_ITEM_H - 10, COL_ACCENT);
+                text_clip(LIST_X + 14, iy + 5, wins[i].title, COL_TEXT_PRI, LIST_X + LIST_W - 30);
+            } else {
+                text_clip(LIST_X + 14, iy + 5, wins[i].title, COL_TEXT_PRI, LIST_X + LIST_W - 30);
+            }
+            if (focus_win == i)
+                text(LIST_X + LIST_W - 24, iy + 5, "*", COL_ACCENT);
+            else if (wins[i].minimized)
+                text(LIST_X + LIST_W - 24, iy + 5, "m", COL_TEXT_SEC);
+            else if (!wins[i].visible)
+                text(LIST_X + LIST_W - 24, iy + 5, "-", COL_TEXT_SEC);
+        }
+        text(LIST_X + 14, ly + lh - 22, "Tab / Enter / Esc", COL_TEXT_SEC);
+        return;
+    }
+
+    clip_set(LIST_X + 1, ly + 1, LIST_W - 2, lh - 2);
+    fill_rect(LIST_X + 3, ly + 3, LIST_W, lh, 8);
+    fill_rect(LIST_X, ly, LIST_W, lh, 0);
+    fill_rect(LIST_X + 1, ly + 1, LIST_W - 2, lh - 2, 7);
+    fill_rect(LIST_X + 1, ly + 1, LIST_W - 2, 10, 1);
+    text(LIST_X + 4, ly + 2, "Windows (F4)", 15);
+
+    int list_max = (lh - 28) / 16;
     for (int i = 0; i < win_live && i < list_max; i++) {
-        int iy = list_y() + 14 + i * 16;
+        int iy = ly + 14 + i * 16;
         int hit = HIT_LIST_BASE + i;
         int selected = (list_sel == i);
         if (is_pressed(hit) || selected) {
@@ -2553,7 +3262,7 @@ static void draw_list(void) {
         else if (!wins[i].visible)
             text(LIST_X + LIST_W - 16, iy + 3, "-", 8);
     }
-    text(LIST_X + 6, list_y() + list_height() - 12, "Tab/Enter/Esc", 8);
+    text(LIST_X + 6, ly + lh - 12, "Tab/Enter/Esc", 8);
     clip_full();
 }
 
@@ -2631,7 +3340,7 @@ static const char *ctx_label(int i) {
 }
 
 static int ctx_height(void) {
-    return ctx_count * 12 + 4;
+    return ctx_count * CTX_ITEM_H + (UI_HI ? 8 : 4);
 }
 
 static void open_context(int x, int y) {
@@ -2647,7 +3356,7 @@ static void open_context(int x, int y) {
     ctx_count = ctx_target >= 0 ? 7 : 11;
     ctx_x = x + 2;
     ctx_y = y + 2;
-    if (ctx_x + 128 > scr_w) ctx_x = scr_w - 128;
+    if (ctx_x + CTX_W > scr_w) ctx_x = scr_w - CTX_W;
     if (ctx_y + ctx_height() > TASKBAR_Y - 2)
         ctx_y = TASKBAR_Y - 2 - ctx_height();
     if (ctx_x < 0) ctx_x = 0;
@@ -2699,7 +3408,7 @@ static void activate_context(int idx) {
     else if (idx == 4) focus_window(WIN_SYS);
     else if (idx == 5) focus_window(WIN_ABOUT);
     else if (idx == 6) {
-        int top = 18;
+        int top = UI_TOP_Y;
         int bottom = TASKBAR_Y;
         for (int id = WIN_C0; id <= WIN_C1; id++) {
             struct window *w = &wins[id];
@@ -2744,8 +3453,27 @@ static void activate_context(int idx) {
 static void draw_context(void) {
     if (!ctx_open)
         return;
-    int w = 128;
+    int w = CTX_W;
     int h = ctx_height();
+    int ih = CTX_ITEM_H;
+    if (UI_HI) {
+        draw_shadow(ctx_x, ctx_y, w, h);
+        draw_card(ctx_x, ctx_y, w, h, COL_CARD_SURF, COL_BORDER);
+        for (int i = 0; i < ctx_count; i++) {
+            int iy = ctx_y + 4 + i * ih;
+            int hit = HIT_CTX_BASE + i;
+            if (is_pressed(hit)) {
+                fill_rect(ctx_x + 4, iy, w - 8, ih, COL_ACCENT);
+                text(ctx_x + 14, iy + 5, ctx_label(i), 15);
+            } else if (inside(pointer_x, pointer_y, ctx_x + 4, iy, w - 8, ih)) {
+                fill_rect(ctx_x + 4, iy, w - 8, ih, COL_ACCENT_SOFT);
+                text(ctx_x + 14, iy + 5, ctx_label(i), COL_TEXT_PRI);
+            } else {
+                text(ctx_x + 14, iy + 5, ctx_label(i), COL_TEXT_PRI);
+            }
+        }
+        return;
+    }
     fill_rect(ctx_x + 3, ctx_y + 3, w, h, 8);
     fill_rect(ctx_x, ctx_y, w, h, 0);
     fill_rect(ctx_x + 1, ctx_y + 1, w - 2, h - 2, 7);
@@ -3015,8 +3743,8 @@ void gui_canvas_open(const char *title) {
         canvas_qhead = canvas_qtail = 0;
     }
     int id = canvas_active->win_id;
-    wins[id].x = (scr_w >= 640) ? 120 + slot * 24 : 50 + slot * 8;
-    wins[id].y = (scr_w >= 640) ? 34 + slot * 22 : 30 + slot * 6;
+    wins[id].x = UI_HI ? 180 + slot * 28 : ((scr_w >= 640) ? 120 + slot * 24 : 50 + slot * 8);
+    wins[id].y = UI_HI ? 72 + slot * 26 : ((scr_w >= 640) ? 34 + slot * 22 : 30 + slot * 6);
     wins[id].w = canvas_w + 4;
     wins[id].h = canvas_h + TITLE_H + 2;
     int i = 0;
@@ -3039,7 +3767,7 @@ void gui_canvas_open(const char *title) {
     mark_window(id);
     mark_taskbar();
     if (list_open)
-        mark_rect(LIST_X, list_y(), LIST_W + 3, list_height() + 3);
+        mark_rect(LIST_X, list_y(), LIST_W + SHADOW_PX, list_height() + SHADOW_PX);
 }
 
 void gui_canvas_release_owner(u32 pid) {
@@ -3297,8 +4025,12 @@ static int window_zpos(int id) {
 }
 
 static void mark_icon_area(int i) {
-    if (i >= 0 && i < 6)
-        mark_rect(6, 32 + i * 34, 92, 30);
+    if (i >= 0 && i < 6) {
+        if (UI_HI)
+            mark_rect(18, 20 + i * 86, 84, 76);
+        else
+            mark_rect(6, 32 + i * 34, 92, 30);
+    }
 }
 
 static int is_taskbar_hit(int hit) {
@@ -3306,9 +4038,7 @@ static int is_taskbar_hit(int hit) {
            (hit >= HIT_TB_WINDOW_BASE && hit < HIT_TB_WINDOW_BASE + win_live);
 }
 
-static void mark_pressed_button(int hit, int buttons) {
-    if (!(buttons & 1))
-        return;
+static void mark_hover_hit(int hit) {
     int id = -1;
     if (hit >= HIT_MIN_BASE && hit < HIT_MIN_BASE + win_live)
         id = hit - HIT_MIN_BASE;
@@ -3317,11 +4047,29 @@ static void mark_pressed_button(int hit, int buttons) {
     else if (hit >= HIT_CLOSE_BASE && hit < HIT_CLOSE_BASE + win_live)
         id = hit - HIT_CLOSE_BASE;
     if (id >= 0 && id < win_live && wins[id].visible) {
-        mark_rect(wins[id].x + wins[id].w - 42, wins[id].y + 2, 40, 12);
-    } else if (hit == HIT_OK && WIN_ABOUT < win_live &&
-               wins[WIN_ABOUT].visible) {
-        mark_rect(wins[WIN_ABOUT].x + 84, wins[WIN_ABOUT].y + 85, 40, 14);
+        if (UI_HI)
+            mark_rect(wins[id].x + wins[id].w - 1 - CAP_BTN_W * 3,
+                      wins[id].y + 1, CAP_BTN_W * 3, CAP_BTN_H);
+        else
+            mark_rect(wins[id].x + wins[id].w - 42, wins[id].y + 2, 40, 12);
+    } else if (hit == HIT_OK && WIN_ABOUT < win_live && wins[WIN_ABOUT].visible) {
+        if (UI_HI)
+            mark_rect(wins[WIN_ABOUT].x + (wins[WIN_ABOUT].w - 96) / 2,
+                      wins[WIN_ABOUT].y + wins[WIN_ABOUT].h - 42, 96, 28);
+        else
+            mark_rect(wins[WIN_ABOUT].x + 84, wins[WIN_ABOUT].y + 85, 40, 14);
+    } else if (hit >= HIT_FILES_BTN_BASE && hit < HIT_FILES_BTN_BASE + 4 &&
+               WIN_FILES < win_live && wins[WIN_FILES].visible) {
+        mark_window(WIN_FILES);
+    } else if (hit == HIT_SYS_KILL && WIN_SYS < win_live && wins[WIN_SYS].visible) {
+        mark_window(WIN_SYS);
     }
+}
+
+static void mark_pressed_button(int hit, int buttons) {
+    if (!(buttons & 1))
+        return;
+    mark_hover_hit(hit);
 }
 
 static int resize_cursor_shape(int d) {
@@ -3346,7 +4094,7 @@ static int cursor_shape_at(int x, int y) {
 static void mark_snap_edges(int mode) {
     if (!mode)
         return;
-    int x = 0, y = 18, w = scr_w, h = TASKBAR_Y - 18;
+    int x = 0, y = UI_TOP_Y, w = scr_w, h = TASKBAR_Y - UI_TOP_Y;
     if (mode == 1) {
         w = scr_w / 2;
     } else if (mode == 2) {
@@ -3362,29 +4110,33 @@ static void mark_snap_edges(int mode) {
 }
 
 static void mark_menu_area(void) {
-    mark_rect(MENU_X, MENU_Y, MENU_W + 3, MENU_H + 3);
+    mark_rect(MENU_X, MENU_Y, MENU_W + SHADOW_PX, MENU_H + SHADOW_PX);
 }
 
 static void mark_list_area(int y, int h) {
     if (h > 0)
-        mark_rect(LIST_X, y, LIST_W + 3, h + 3);
+        mark_rect(LIST_X, y, LIST_W + SHADOW_PX, h + SHADOW_PX);
 }
 
 static void mark_context_area(int x, int y, int count) {
     if (count > 0)
-        mark_rect(x, y, 128 + 3, count * 12 + 4 + 3);
+        mark_rect(x, y, CTX_W + SHADOW_PX,
+                  count * CTX_ITEM_H + (UI_HI ? 8 : 4) + SHADOW_PX);
 }
 
 static void observe_memory(void) {
     extern u32 kernel_free_frames(void);
     extern u32 kernel_total_frames(void);
-    int bw = 40;
+    int bw = UI_HI ? 44 : 40;
     u32 ft = kernel_total_frames();
     u32 ff = kernel_free_frames();
     int bar = ft ? (int)(((ft - ff) * (u32)(bw - 2)) / ft) : 0;
     if (bar != memory_bar) {
         memory_bar = bar;
-        mark_rect(scr_w - bw - 4, 4, bw, 7);
+        if (UI_HI)
+            mark_rect(scr_w - 126, TASKBAR_Y + 16, 44, 6);
+        else
+            mark_rect(scr_w - bw - 4, 4, bw, 7);
     }
 }
 
@@ -3407,24 +4159,25 @@ static void observe_clock(void) {
 static void observe_caret(void) {
     int valid = 0;
     int cx = 0, cy = 0;
+    int rh = UI_ROW_H;
     struct console *c = console_for_window(focus_win);
     if (c && c->win_id >= 0 && c->win_id < win_live && wins[c->win_id].visible &&
         c->scroll == 0) {
         int first = first_console_row(c);
         int row = c->cur - first;
         if (row >= 0 && row < c->rows && c->col >= 0 && c->col < c->cols) {
-            cx = c->x + 4 + c->col * 8;
-            cy = c->y + TEXT_DY + row * 9;
+            cx = c->x + TERM_PAD_X + c->col * 8;
+            cy = c->y + TEXT_DY + row * rh;
             valid = 1;
         }
     }
     int on = valid && ((ticks / 50) & 1);
     if (prev_caret_valid && prev_caret_on &&
         (!valid || !on || cx != prev_caret_x || cy != prev_caret_y))
-        mark_rect(prev_caret_x, prev_caret_y, 8, 9);
+        mark_rect(prev_caret_x, prev_caret_y, 8, rh);
     if (on && (!prev_caret_valid || !prev_caret_on ||
                cx != prev_caret_x || cy != prev_caret_y))
-        mark_rect(cx, cy, 8, 9);
+        mark_rect(cx, cy, 8, rh);
     caret_on = on;
     prev_caret_valid = valid;
     prev_caret_on = (u8)on;
@@ -3543,10 +4296,20 @@ static void gui_observe(void) {
     }
     if (list_changed || focus_changed || prev_menu_open != menu_open ||
         prev_list_open != list_open ||
+        (UI_HI && pointer_moved &&
+         (prev_pointer_y >= TASKBAR_Y || pointer_y >= TASKBAR_Y)) ||
         (pressed_changed &&
          (prev_pointer_y >= TASKBAR_Y || pointer_y >= TASKBAR_Y ||
           is_taskbar_hit(prev_pressed_hit) || is_taskbar_hit(pressed_hit))))
         mark_taskbar();
+    if (UI_HI && pointer_moved) {
+        int h0 = hit_test(prev_pointer_x, prev_pointer_y);
+        int h1 = hit_test(pointer_x, pointer_y);
+        if (h0 != h1) {
+            mark_hover_hit(h0);
+            mark_hover_hit(h1);
+        }
+    }
 
     if (prev_menu_open != menu_open) {
         if (prev_menu_open)
@@ -3675,7 +4438,7 @@ static void gui_compose_rect(struct rect r) {
         struct window *w = &wins[id];
         if (!w->visible)
             continue;
-        if (!rect_intersects(w->x, w->y, w->w + 3, w->h + 3,
+        if (!rect_intersects(w->x, w->y, w->w + SHADOW_PX, w->h + SHADOW_PX,
                              r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0))
             continue;
         int ci = console_index_for_window(id);
@@ -3784,32 +4547,47 @@ static int inside(int x, int y, int rx, int ry, int rw, int rh) {
 
 static int hit_test(int x, int y) {
     if (ctx_open) {
+        int pad = UI_HI ? 4 : 2;
+        int ih = CTX_ITEM_H;
         for (int i = 0; i < ctx_count; i++) {
-            int iy = ctx_y + 2 + i * 12;
-            if (inside(x, y, ctx_x + 2, iy, 124, 12))
+            int iy = ctx_y + pad + i * ih;
+            if (inside(x, y, ctx_x + pad, iy, CTX_W - pad * 2, ih))
                 return HIT_CTX_BASE + i;
         }
         return HIT_NONE;
     }
     if (list_open) {
-        int list_max = (list_height() - 28) / 16;
+        int ly = list_y(), lh = list_height();
+        int list_max = UI_HI ? ((lh - LIST_HDR_H - 28) / LIST_ITEM_H)
+                             : ((lh - 28) / 16);
         for (int i = 0; i < win_live && i < list_max; i++) {
-            int iy = list_y() + 14 + i * 16;
-            if (inside(x, y, LIST_X + 3, iy, LIST_W - 6, 14))
+            int iy = ly + (UI_HI ? LIST_HDR_H + 6 + i * LIST_ITEM_H : 14 + i * 16);
+            int ih = UI_HI ? LIST_ITEM_H - 2 : 14;
+            int px = UI_HI ? 6 : 3;
+            if (inside(x, y, LIST_X + px, iy, LIST_W - px * 2, ih))
                 return HIT_LIST_BASE + i;
         }
         return HIT_NONE;
     }
     if (menu_open) {
+        int top = UI_HI ? (MENU_HDR_H + 6) : 2;
+        int px = UI_HI ? 6 : 2;
         for (int i = 0; i < MENU_ITEMS; i++) {
-            int iy = MENU_Y + 2 + i * MENU_ITEM_H;
-            if (inside(x, y, MENU_X + 2, iy, MENU_W - 4, MENU_ITEM_H))
+            int iy = MENU_Y + top + i * MENU_ITEM_H;
+            if (inside(x, y, MENU_X + px, iy, MENU_W - px * 2, MENU_ITEM_H))
                 return HIT_MENU_BASE + i;
         }
         return HIT_NONE;
     }
 
     if (y >= TASKBAR_Y) {
+        if (UI_HI) {
+            if (inside(x, y, 0, TASKBAR_Y, 48, TASKBAR_H)) return HIT_START;
+            if (inside(x, y, 50, TASKBAR_Y, 52, TASKBAR_H)) return HIT_TB_SYS;
+            if (inside(x, y, 104, TASKBAR_Y, 56, TASKBAR_H)) return HIT_TB_WIN;
+            int id = taskbar_dynamic_hit(x, y);
+            return id >= 0 ? (HIT_TB_WINDOW_BASE + id) : HIT_NONE;
+        }
         if (inside(x, y, 2, TASKBAR_Y, 44, 14)) return HIT_START;
         if (inside(x, y, 48, TASKBAR_Y, 50, 14)) return HIT_TB_SYS;
         if (inside(x, y, 100, TASKBAR_Y, 56, 14)) return HIT_TB_WIN;
@@ -3822,44 +4600,90 @@ static int hit_test(int x, int y) {
         struct window *w = &wins[id];
         if (!w->visible || !inside(x, y, w->x, w->y, w->w, w->h))
             continue;
-        int iy = 34;
-        (void)iy;
-        if (inside(x, y, w->x + w->w - 42, w->y + 2, 12, 12))
-            return HIT_MIN_BASE + id;
-        if (inside(x, y, w->x + w->w - 28, w->y + 2, 12, 12))
-            return HIT_MAX_BASE + id;
-        if (inside(x, y, w->x + w->w - 14, w->y + 2, 12, 12))
-            return HIT_CLOSE_BASE + id;
-        if (id == WIN_ABOUT && inside(x, y, w->x + 80, w->y + 82, 48, 20))
-            return HIT_OK;
-        if (id == WIN_FILES) {
-            int bx = w->x + 6;
-            for (int b = 0; b < 4; b++) {
-                int bw = (b == 1 || b == 2) ? 30 : 38;
-                if (inside(x, y, bx, w->y + 19, bw, 12))
-                    return HIT_FILES_BTN_BASE + b;
-                bx += bw + 4;
+        if (UI_HI) {
+            int cap_x0 = w->x + w->w - 1 - CAP_BTN_W * 3;
+            if (inside(x, y, cap_x0, w->y + 1, CAP_BTN_W, CAP_BTN_H))
+                return HIT_MIN_BASE + id;
+            if (inside(x, y, cap_x0 + CAP_BTN_W, w->y + 1, CAP_BTN_W, CAP_BTN_H))
+                return HIT_MAX_BASE + id;
+            if (inside(x, y, cap_x0 + CAP_BTN_W * 2, w->y + 1, CAP_BTN_W, CAP_BTN_H))
+                return HIT_CLOSE_BASE + id;
+            if (id == WIN_ABOUT &&
+                inside(x, y, w->x + (w->w - 96) / 2, w->y + w->h - 42, 96, 28))
+                return HIT_OK;
+            if (id == WIN_FILES) {
+                int bx = w->x + 14;
+                int by = w->y + TITLE_H + 10;
+                for (int b = 0; b < 4; b++) {
+                    int bw = (b == 2) ? 74 : 64;
+                    if (inside(x, y, bx, by, bw, 26))
+                        return HIT_FILES_BTN_BASE + b;
+                    bx += bw + 8;
+                }
+                int cy = by + 36;
+                int ch = w->h - (cy - w->y) - 14;
+                int rows = (ch - 30) / 22;
+                for (int r = 0; r < rows; r++)
+                    if (inside(x, y, w->x + 16, cy + 28 + r * 22, w->w - 32, 22))
+                        return HIT_FILES_ROW_BASE + r;
             }
-            int rows = (w->h - 41) / 9;
-            for (int r = 0; r < rows; r++)
-                if (inside(x, y, w->x + 2, w->y + 34 + r * 9, w->w - 4, 9))
-                    return HIT_FILES_ROW_BASE + r;
-        }
-        if (id == WIN_SYS) {
-            int tw = (w->w >= 300) ? 76 : 72;
-            for (int t = 0; t < 3; t++)
-                if (inside(x, y, w->x + 6 + t * (tw + 4), w->y + 18, tw, 13))
-                    return HIT_SYS_TAB_BASE + t;
-            if (sys_tab == 1) {
-                for (int r = 0; r < 8; r++)
-                    if (inside(x, y, w->x + 2, w->y + 44 + r * 9, w->w - 4, 9))
-                        return HIT_SYS_ROW_BASE + r;
-                if (inside(x, y, w->x + w->w - 90, w->y + w->h - 18, 84, 12))
-                    return HIT_SYS_KILL;
+            if (id == WIN_SYS) {
+                int tab_y = w->y + TITLE_H;
+                for (int t = 0; t < 3; t++)
+                    if (inside(x, y, w->x + 14 + t * 100, tab_y, 92, 32))
+                        return HIT_SYS_TAB_BASE + t;
+                if (sys_tab == 1) {
+                    int cx = w->x + 14;
+                    int cy = tab_y + 44;
+                    int cw = w->w - 28;
+                    int ch = w->h - (cy - w->y) - 14;
+                    int th = ch - 38;
+                    if (th < 120) th = 120;
+                    for (int r = 0; r < 8; r++)
+                        if (inside(x, y, cx + 2, cy + 28 + r * 22, cw - 4, 22))
+                            return HIT_SYS_ROW_BASE + r;
+                    if (inside(x, y, cx + cw - 108, cy + th + 10, 108, 28))
+                        return HIT_SYS_KILL;
+                }
+            }
+        } else {
+            if (inside(x, y, w->x + w->w - 42, w->y + 2, 12, 12))
+                return HIT_MIN_BASE + id;
+            if (inside(x, y, w->x + w->w - 28, w->y + 2, 12, 12))
+                return HIT_MAX_BASE + id;
+            if (inside(x, y, w->x + w->w - 14, w->y + 2, 12, 12))
+                return HIT_CLOSE_BASE + id;
+            if (id == WIN_ABOUT && inside(x, y, w->x + 80, w->y + 82, 48, 20))
+                return HIT_OK;
+            if (id == WIN_FILES) {
+                int bx = w->x + 6;
+                for (int b = 0; b < 4; b++) {
+                    int bw = (b == 1 || b == 2) ? 30 : 38;
+                    if (inside(x, y, bx, w->y + 19, bw, 12))
+                        return HIT_FILES_BTN_BASE + b;
+                    bx += bw + 4;
+                }
+                int rows = (w->h - 41) / 9;
+                for (int r = 0; r < rows; r++)
+                    if (inside(x, y, w->x + 2, w->y + 34 + r * 9, w->w - 4, 9))
+                        return HIT_FILES_ROW_BASE + r;
+            }
+            if (id == WIN_SYS) {
+                int tw = (w->w >= 300) ? 76 : 72;
+                for (int t = 0; t < 3; t++)
+                    if (inside(x, y, w->x + 6 + t * (tw + 4), w->y + 18, tw, 13))
+                        return HIT_SYS_TAB_BASE + t;
+                if (sys_tab == 1) {
+                    for (int r = 0; r < 8; r++)
+                        if (inside(x, y, w->x + 2, w->y + 44 + r * 9, w->w - 4, 9))
+                            return HIT_SYS_ROW_BASE + r;
+                    if (inside(x, y, w->x + w->w - 90, w->y + w->h - 18, 84, 12))
+                        return HIT_SYS_KILL;
+                }
             }
         }
         if (!w->maximized) {
-            int edge = 2;
+            int edge = UI_HI ? 4 : 2;
             int n = (y >= w->y - edge && y <= w->y + edge);
             int s = (y >= w->y + w->h - edge && y <= w->y + w->h + edge);
             int l = (x >= w->x - edge && x <= w->x + edge);
@@ -3886,9 +4710,15 @@ static int hit_test(int x, int y) {
             return HIT_SCROLL_BASE + id;
         return HIT_BODY_BASE + id;
     }
-    for (int i = 0; i < 6; i++)
-        if (inside(x, y, 6, 32 + i * 34, 92, 30))
-            return HIT_ICON_BASE + i;
+    for (int i = 0; i < 6; i++) {
+        if (UI_HI) {
+            if (inside(x, y, 18, 20 + i * 86, 84, 76))
+                return HIT_ICON_BASE + i;
+        } else {
+            if (inside(x, y, 6, 32 + i * 34, 92, 30))
+                return HIT_ICON_BASE + i;
+        }
+    }
     return HIT_NONE;
 }
 
@@ -3899,8 +4729,8 @@ void gui_toggle_maximize(int id) {
         w->saved_y = w->y;
         w->saved_w = w->w;
         w->saved_h = w->h;
-        int top = 18;
-        int tby = scr_h - 14;
+        int top = UI_TOP_Y;
+        int tby = TASKBAR_Y;
         w->x = 0;
         w->y = top;
         w->w = scr_w;
@@ -3948,8 +4778,8 @@ static void drag_move(int x, int y) {
     int minx = -(w->w - 40);
     if (nx < minx) nx = minx;
     if (nx > scr_w - 40) nx = scr_w - 40;
-    if (ny < 18) ny = 18;
-    if (ny > TASKBAR_Y - 10) ny = TASKBAR_Y - 10;
+    if (ny < UI_TOP_Y) ny = UI_TOP_Y;
+    if (ny > TASKBAR_Y - 16) ny = TASKBAR_Y - 16;
     snap_mode = 0;
     w->x = nx;
     w->y = ny;
@@ -3978,11 +4808,11 @@ static void resize_move(int x, int y) {
     if (north) top = y;
     if (south) bottom = y;
     int rci = console_index_for_window(resize_win);
-    int minw = (rci >= 0) ? 208 : 160;
-    if (resize_win == WIN_SYS && minw < 232)
-        minw = 232;
-    int minh = (rci >= 0) ? 96 :
-               (canvas_slot_for_window(resize_win) >= 0 ? 110 : 90);
+    int minw = UI_HI ? ((rci >= 0) ? 320 : 280) : ((rci >= 0) ? 208 : 160);
+    if (resize_win == WIN_SYS && minw < (UI_HI ? 380 : 232))
+        minw = UI_HI ? 380 : 232;
+    int minh = UI_HI ? 180 : ((rci >= 0) ? 96 :
+               (canvas_slot_for_window(resize_win) >= 0 ? 110 : 90));
     if (right - left < minw) {
         if (west) left = right - minw;
         else right = left + minw;
@@ -3992,9 +4822,9 @@ static void resize_move(int x, int y) {
         else bottom = top + minh;
     }
     if (left < 0) left = 0;
-    if (top < 18) top = 18;
+    if (top < UI_TOP_Y) top = UI_TOP_Y;
     if (right > scr_w) right = scr_w;
-    if (bottom > scr_h - 14) bottom = scr_h - 14;
+    if (bottom > TASKBAR_Y) bottom = TASKBAR_Y;
     w->x = left;
     w->y = top;
     w->w = right - left;
@@ -4005,10 +4835,10 @@ static void resize_move(int x, int y) {
         c->y = w->y;
         c->w = w->w;
         c->h = w->h;
-        int cols = (w->w - 16) / 8;
-        int rows = (w->h - TITLE_H - 3) / 9;
+        int cols = (w->w - (UI_HI ? 28 : 16)) / 8;
+        int rows = (w->h - TITLE_H - (UI_HI ? 14 : 3)) / UI_ROW_H;
         if (cols < 24) cols = 24;
-        if (cols > 76) cols = 76;
+        if (cols > TERM_COLS - 2) cols = TERM_COLS - 2;
         if (rows < 6) rows = 6;
         if (rows > 46) rows = 46;
         c->cols = cols;
@@ -4041,10 +4871,10 @@ static void sync_console_layout(int id) {
     c->y = w->y;
     c->w = w->w;
     c->h = w->h;
-    int cols = (w->w - 16) / 8;
-    int rows = (w->h - TITLE_H - 3) / 9;
+    int cols = (w->w - (UI_HI ? 28 : 16)) / 8;
+    int rows = (w->h - TITLE_H - (UI_HI ? 14 : 3)) / UI_ROW_H;
     if (cols < 24) cols = 24;
-    if (cols > 76) cols = 76;
+    if (cols > TERM_COLS - 2) cols = TERM_COLS - 2;
     if (rows < 6) rows = 6;
     if (rows > 46) rows = 46;
     c->cols = cols;
@@ -4059,7 +4889,7 @@ static void __attribute__((unused)) snap_window(int id, int mode) {
         w->saved_w = w->w;
         w->saved_h = w->h;
     }
-    int top = 18;
+    int top = UI_TOP_Y;
     int bottom = TASKBAR_Y;
     if (mode == 1) {
         w->x = 0; w->y = top;
@@ -4080,17 +4910,17 @@ static void __attribute__((unused)) snap_window(int id, int mode) {
 static void draw_snap_preview(void) {
     if (!snap_mode)
         return;
-    int x = 0, y = 18, w = scr_w, h = TASKBAR_Y - 18;
+    int x = 0, y = UI_TOP_Y, w = scr_w, h = TASKBAR_Y - UI_TOP_Y;
     if (snap_mode == 1) {
         w = scr_w / 2;
     } else if (snap_mode == 2) {
         x = scr_w / 2;
         w = scr_w - scr_w / 2;
     }
-    fill_rect(x, y, w, 2, 11);
-    fill_rect(x, y + h - 2, w, 2, 11);
-    fill_rect(x, y, 2, h, 11);
-    fill_rect(x + w - 2, y, 2, h, 11);
+    fill_rect(x, y, w, 2, COL_ACCENT_HOV);
+    fill_rect(x, y + h - 2, w, 2, COL_ACCENT_HOV);
+    fill_rect(x, y, 2, h, COL_ACCENT_HOV);
+    fill_rect(x + w - 2, y, 2, h, COL_ACCENT_HOV);
 }
 
 static void taskbar_window(int id) {
@@ -4425,8 +5255,8 @@ void gui_mouse_event(int x, int y, int buttons) {
             if (ctx_ci >= 0) {
                 struct console *c = &consoles[ctx_ci];
                 int start = c->n > c->rows ? c->n - c->rows - c->scroll : 0;
-                int rr = (y - (c->y + TEXT_DY)) / 9;
-                int cc = (x - (c->x + 4)) / 8;
+                int rr = (y - (c->y + TEXT_DY)) / UI_ROW_H;
+                int cc = (x - (c->x + TERM_PAD_X)) / 8;
                 if (rr < 0) rr = 0;
                 if (rr >= c->rows) rr = c->rows - 1;
                 if (cc < 0) cc = 0;
@@ -4446,8 +5276,8 @@ void gui_mouse_event(int x, int y, int buttons) {
         if (c) {
             int old_r = sel_r1, old_c = sel_c1;
             int start = c->n > c->rows ? c->n - c->rows - c->scroll : 0;
-            int rr = (y - (c->y + TEXT_DY)) / 9;
-            int cc = (x - (c->x + 4)) / 8;
+            int rr = (y - (c->y + TEXT_DY)) / UI_ROW_H;
+            int cc = (x - (c->x + TERM_PAD_X)) / 8;
             if (rr < 0) rr = 0;
             if (rr >= c->rows) rr = c->rows - 1;
             if (cc < 0) cc = 0;
@@ -4702,6 +5532,15 @@ void gui_init(void) {
     caret_on = 0;
     pointer_x = mouse_x;
     pointer_y = mouse_y;
+    if (UI_HI) {
+        term_dark = 1;
+        term_default_attr = 0x0F;
+        if (term_attrs) {
+            u32 n = (u32)(term_attrs_cap * TERM_ROWS * TERM_COLS);
+            for (u32 i = 0; i < n; i++)
+                term_attrs[i] = term_default_attr;
+        }
+    }
     gui_mark_dirty();
     init_windows();
     for (int i = 0; i < NCONS; i++) {
