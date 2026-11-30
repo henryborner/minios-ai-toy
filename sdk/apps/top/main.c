@@ -4,7 +4,7 @@
  * Replaces c/pylib/top.py with an instant-launch native Ring-3 monitor:
  *   top       : one-shot snapshot (pipe-friendly!)
  *   top -w    : live refreshing console view (q / Ctrl-C to exit)
- *   top -g    : Win10 Minimalist Card Canvas GUI monitor (q / Esc / close)
+ *   top -g    : MiniOS Minimalist Card Canvas GUI monitor (q / Esc / close)
  */
 #include <stdint.h>
 #include <stdio.h>

@@ -2,7 +2,7 @@
 #include "gui_damage.h"
 #include "gui_font.h"
 
-/* Win10 High-Resolution Minimalist Card metrics (active at >= 800px wide). */
+/* MiniOS High-Resolution Minimalist Card metrics (active at >= 800px wide). */
 #define UI_HI        (scr_w >= 800)
 #define UI_FONT_H    (UI_HI ? 16 : 8)
 #define UI_ROW_H     (UI_HI ? 18 : 9)
@@ -12,7 +12,7 @@
 #define SHADOW_PX    (UI_HI ? 5 : 3)
 #define TERM_PAD_X   (UI_HI ? 10 : 4)
 
-/* Bespoke Win10 Fluent Card palette indices (232..255). */
+/* MiniOS Minimalist Card palette indices (232..255). */
 #define COL_WP_TOP      232
 #define COL_WP_MID1     233
 #define COL_WP_MID2     234
@@ -334,28 +334,28 @@ static inline void outb(u16 port, u8 value) {
 /* -----------------------------------------------------------------------------
  * Framebuffer primitives
  * ----------------------------------------------------------------------------- */
-/* Modern Windows-Terminal / Win10 Fluent ANSI 16 palette (6-bit VGA DAC 0..63). */
+/* MiniOS Modern ANSI 16 palette (6-bit VGA DAC 0..63). */
 static const u8 base_palette[48] = {
     4,  5,  6,      /*  0: deep charcoal black (#111318) */
-    0,  30, 52,     /*  1: Win10 Fluent Blue (#0078D4) */
-    4,  31, 4,      /*  2: Fluent Forest Green (#107C10) */
+    0,  30, 52,     /*  1: MiniOS Accent Blue (#0078D4) */
+    4,  31, 4,      /*  2: Forest Green (#107C10) */
     0,  35, 37,     /*  3: Modern Teal (#008B94) */
-    48, 11, 7,      /*  4: Fluent Red (#C42B1C) */
-    34, 6,  38,     /*  5: Fluent Purple (#881798) */
+    48, 11, 7,      /*  4: Crimson Red (#C42B1C) */
+    34, 6,  38,     /*  5: Royal Purple (#881798) */
     39, 23, 0,      /*  6: Warm Amber (#9D5D00) */
     56, 57, 59,     /*  7: Soft Light Gray (#E5E8EE) */
     27, 29, 32,     /*  8: Muted Slate Gray (#6E7681) */
     15, 39, 63,     /*  9: Bright Sky Blue (#3B9EFF) */
     9,  49, 23,     /* 10: Fresh Terminal Green (#22C55E) */
     14, 47, 61,     /* 11: Crisp Terminal Cyan (#38BDF8) */
-    58, 4,  9,      /* 12: Win10 Close Hover Red (#E81123) */
+    58, 4,  9,      /* 12: Close Hover Red (#E81123) */
     48, 33, 62,     /* 13: Soft Lavender Magenta (#C084FC) */
     62, 50, 5,      /* 14: Crisp Terminal Yellow (#FACC15) */
     63, 63, 63      /* 15: Pure White (#FFFFFF) */
 };
 
-/* Bespoke Win10 Minimalist Card UI colors for indices 232..255 (6-bit DAC). */
-static const u8 win10_ui_palette[72] = {
+/* MiniOS Minimalist Card UI colors for indices 232..255 (6-bit DAC). */
+static const u8 card_ui_palette[72] = {
     4,  8,  15,     /* 232 COL_WP_TOP      #0F1F3D */
     5,  11, 22,     /* 233 COL_WP_MID1     #152E58 */
     7,  16, 30,     /* 234 COL_WP_MID2     #1D4279 */
@@ -397,7 +397,7 @@ static void set_palette(void) {
         }
     }
     for (int i = 0; i < 72; i++)
-        pal[232 * 3 + i] = win10_ui_palette[i];
+        pal[232 * 3 + i] = card_ui_palette[i];
     for (int i = 0; i < 256; i++) {
         u32 r6 = pal[i * 3 + 0];
         u32 g6 = pal[i * 3 + 1];
@@ -700,7 +700,7 @@ static void draw_card(int x, int y, int w, int h, u8 fill, u8 border) {
 static void draw_shadow(int x, int y, int w, int h) {
     if (UI_HI) {
         if (vbe_bpp == 32 && fb32) {
-            /* Smooth 4-layer alpha-blended Win10 card elevation shadow */
+            /* Smooth 4-layer alpha-blended MiniOS card elevation shadow */
             static const u8 alphas[4] = { 64, 42, 24, 12 };
             for (int i = 0; i < 4; i++) {
                 blend_rect32(x + w + i, y + 3 + i, 1, h - 3, 0x00000000u, alphas[i]);
@@ -708,7 +708,7 @@ static void draw_shadow(int x, int y, int w, int h) {
             }
             return;
         }
-        /* Crisp, subtle 3px Win10 card elevation shadow (right + bottom). */
+        /* Crisp, subtle 3px MiniOS card elevation shadow (right + bottom). */
         fill_rect(x + w, y + 3, 2, h, COL_SHADOW_2);
         fill_rect(x + 3, y + h, w, 2, COL_SHADOW_2);
         fill_rect(x + w, y + 2, 1, h, COL_SHADOW_1);
@@ -718,12 +718,19 @@ static void draw_shadow(int x, int y, int w, int h) {
     }
 }
 
-static void draw_4pane_icon(int x, int y, int sz, u8 col) {
-    int g = (sz >= 6) ? 2 : 1;
-    fill_rect(x, y, sz, sz, col);
-    fill_rect(x + sz + g, y, sz, sz, col);
-    fill_rect(x, y + sz + g, sz, sz, col);
-    fill_rect(x + sz + g, y + sz + g, sz, sz, col);
+/* Original MiniOS geometric "M" monogram emblem. */
+static void draw_minios_logo(int x, int y, int w, int h, u8 col) {
+    int t = (w >= 20) ? 4 : (w >= 14 ? 3 : 2);
+    int mid = w / 2;
+    int vy = (h * 5) / 8;
+    if (vy < 2) vy = 2;
+    fill_rect(x, y, t, h, col);
+    fill_rect(x + w - t, y, t, h, col);
+    for (int dy = 0; dy < vy; dy++) {
+        int dx = (dy * (mid - t)) / (vy - 1);
+        fill_rect(x + t - 1 + dx, y + dy, t, 1, col);
+        fill_rect(x + w - t - dx, y + dy, t, 1, col);
+    }
 }
 
 static void draw_btn_flat(int x, int y, int w, int h, const char *label,
@@ -2341,7 +2348,7 @@ static void draw_icon_badge(int i, int bx, int by) {
         fill_rect(bx + 1, by + 1, 32, 6, COL_DARK_CARD);
         text(bx + 6, by + 11, ">_", 11);
     } else if (i == 1) {
-        /* Python card badge: Fluent blue + gold/white accent */
+        /* Python card badge: Accent blue + gold/white */
         draw_card(bx, by, 34, 34, COL_ACCENT, COL_ACCENT_HOV);
         fill_rect(bx + 7, by + 9, 14, 6, 15);
         fill_rect(bx + 13, by + 19, 14, 6, 14);
@@ -2360,12 +2367,13 @@ static void draw_icon_badge(int i, int bx, int by) {
         fill_rect(bx + 8, by + 18, 14, 2, COL_TEXT_SEC);
         fill_rect(bx + 8, by + 23, 17, 2, COL_BORDER);
     } else if (i == 4) {
-        /* Paint palette card */
+        /* Paint RGB spectrum bars card */
         draw_card(bx, by, 34, 34, 15, COL_BORDER);
-        fill_rect(bx + 6, by + 6, 9, 9, 12);
-        fill_rect(bx + 19, by + 6, 9, 9, COL_ACCENT);
-        fill_rect(bx + 6, by + 19, 9, 9, 10);
-        fill_rect(bx + 19, by + 19, 9, 9, 14);
+        fill_rect(bx + 5, by + 6, 24, 4, 12);
+        fill_rect(bx + 5, by + 12, 24, 4, 10);
+        fill_rect(bx + 5, by + 18, 24, 4, COL_ACCENT);
+        fill_rect(bx + 5, by + 24, 16, 4, 14);
+        fill_rect(bx + 23, by + 23, 6, 6, COL_DARK_WIN);
     } else {
         /* System monitor bar-chart card */
         draw_card(bx, by, 34, 34, COL_DARK_CARD, COL_ACCENT);
@@ -2444,7 +2452,7 @@ static void draw_desktop(void) {
                 r0 = 0xEE; g0 = 0xF3; b0 = 0xF9;
                 r1 = 0xD8; g1 = 0xE5; b1 = 0xF4;
             } else {
-                /* Silky 24-bit Win10 Fluent deep slate-blue gradient */
+                /* Silky 24-bit MiniOS deep slate-blue gradient */
                 r0 = 0x0B; g0 = 0x19; b0 = 0x34;
                 r1 = 0x20; g1 = 0x4E; b1 = 0x8C;
             }
@@ -2456,12 +2464,11 @@ static void draw_desktop(void) {
                 fill_rect32(0, yy, scr_w, 1, (r << 16) | (g << 8) | b);
             }
             if (desktop_theme == 0) {
-                /* Soft translucent Win10 geometric light panes on bottom-right */
-                int gx = scr_w - 308, gy = h - 208;
-                blend_rect32(gx, gy, 124, 82, 0x0074B9FFu, 34);
-                blend_rect32(gx + 136, gy, 124, 82, 0x008AC8FFu, 42);
-                blend_rect32(gx, gy + 94, 124, 82, 0x0074B9FFu, 30);
-                blend_rect32(gx + 136, gy + 94, 124, 82, 0x009AD2FFu, 46);
+                /* Soft translucent MiniOS stepped horizon ribbons on bottom-right */
+                int gx = scr_w - 320, gy = h - 156;
+                blend_rect32(gx + 80, gy, 210, 28, 0x0074B9FFu, 28);
+                blend_rect32(gx + 36, gy + 42, 254, 34, 0x008AC8FFu, 36);
+                blend_rect32(gx, gy + 90, 290, 42, 0x009AD2FFu, 42);
             } else if (desktop_theme == 2) {
                 blend_rect32(scr_w - 300, h - 180, 260, 140, 0x000078D4u, 24);
             }
@@ -2481,7 +2488,7 @@ static void draw_desktop(void) {
             fill_rect(0, b1, scr_w, h - b1, COL_CARD_HOV);
             fill_rect(scr_w - 300, h - 180, 260, 140, COL_ACCENT_SOFT);
         } else {
-            /* Win10 Clean Deep Slate-Blue Minimalist Wallpaper */
+            /* MiniOS Clean Deep Slate-Blue Minimalist Wallpaper */
             fill_rect(0, 0, scr_w, h, COL_WP_MID1);
             /* Subtle ambient top vignette & soft horizon glow */
             fill_rect(0, 0, scr_w, h / 5, COL_WP_TOP);
@@ -2508,12 +2515,11 @@ static void draw_desktop(void) {
                         fb[y2 * scr_w + sx + odd] = COL_WP_MID2;
                 }
             }
-            /* Subtle Win10 minimalist geometric light pane on bottom-right */
-            int gx = scr_w - 308, gy = h - 208;
-            fill_rect(gx, gy, 124, 82, COL_WP_BOT);
-            fill_rect(gx + 136, gy, 124, 82, COL_WP_BOT);
-            fill_rect(gx, gy + 94, 124, 82, COL_WP_BOT);
-            fill_rect(gx + 136, gy + 94, 124, 82, COL_WP_BOT);
+            /* Subtle MiniOS stepped horizon ribbons on bottom-right */
+            int gx = scr_w - 320, gy = h - 156;
+            fill_rect(gx + 80, gy, 210, 28, COL_WP_BOT);
+            fill_rect(gx + 36, gy + 42, 254, 34, COL_WP_BOT);
+            fill_rect(gx, gy + 90, 290, 42, COL_WP_BOT);
         }
         draw_icons();
         return;
@@ -2677,13 +2683,13 @@ static void draw_taskbar(void) {
         fill_rect(0, ty, scr_w, TASKBAR_H, COL_TB_BG);
         fill_rect(0, ty, scr_w, 1, COL_TB_LINE);
 
-        /* Win10 Start button with 4-pane grid emblem */
+        /* MiniOS launcher button with geometric M emblem */
         int s_hov = inside(pointer_x, pointer_y, 0, ty + 1, 48, TASKBAR_H - 1);
         if (menu_open || is_pressed(HIT_START))
             fill_rect(0, ty + 1, 48, TASKBAR_H - 1, COL_TB_ACT);
         else if (s_hov)
             fill_rect(0, ty + 1, 48, TASKBAR_H - 1, COL_TB_HOV);
-        draw_4pane_icon(16, ty + 11, 7, (menu_open || s_hov) ? COL_ACCENT_HOV : 15);
+        draw_minios_logo(16, ty + 12, 16, 14, (menu_open || s_hov) ? COL_ACCENT_HOV : 15);
         if (menu_open)
             fill_rect(10, ty + TASKBAR_H - 2, 28, 2, COL_ACCENT_HOV);
 
@@ -3044,7 +3050,7 @@ static void draw_system(void) {
         int cw = w->w - 28;
         int ch = w->h - (cy - y) - 14;
         if (sys_tab == 0) {
-            /* Two stacked clean Win10 Fluent cards */
+            /* Two stacked clean MiniOS cards */
             int h1 = 128;
             draw_card(cx, cy, cw, h1, COL_CARD_SURF, COL_BORDER);
             text(cx + 14, cy + 12, "Device & Display", COL_ACCENT);
@@ -3255,7 +3261,7 @@ static void draw_about(void) {
     if (UI_HI) {
         int cx = x + 16, cy = y + TITLE_H + 14, cw = w->w - 32;
         draw_card(cx, cy, cw, 128, COL_CARD_SURF, COL_BORDER);
-        draw_4pane_icon(cx + 18, cy + 20, 12, COL_ACCENT);
+        draw_minios_logo(cx + 18, cy + 18, 26, 24, COL_ACCENT);
         text(cx + 56, cy + 16, "MiniOS 2.0", COL_TEXT_PRI);
         text(cx + 56, cy + 36, "32-bit Protected-Mode OS", COL_TEXT_SEC);
         fill_rect(cx + 16, cy + 62, cw - 32, 1, COL_BORDER_IN);
@@ -3291,7 +3297,7 @@ static void draw_menu(void) {
         draw_card(MENU_X, MENU_Y, MENU_W, MENU_H, COL_CARD_SURF, COL_BORDER);
         fill_rect(MENU_X + 1, MENU_Y + 1, MENU_W - 2, MENU_HDR_H - 1, COL_CARD_BG);
         fill_rect(MENU_X + 1, MENU_Y + MENU_HDR_H, MENU_W - 2, 1, COL_BORDER_IN);
-        draw_4pane_icon(MENU_X + 14, MENU_Y + 11, 5, COL_ACCENT);
+        draw_minios_logo(MENU_X + 13, MENU_Y + 11, 12, 11, COL_ACCENT);
         text(MENU_X + 34, MENU_Y + 9, "MiniOS 2.0", COL_TEXT_PRI);
 
         for (int i = 0; i < MENU_ITEMS; i++) {

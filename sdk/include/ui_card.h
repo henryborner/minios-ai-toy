@@ -1,8 +1,8 @@
-/* MiniOS 2.0 Minimalist Win10 Card UI Header (sdk/include/ui_card.h)
+/* MiniOS 2.0 Minimalist Card UI Header (sdk/include/ui_card.h)
  * 100% original MIT code. Header-only, integer-only, MiniCC --slim -O1 safe.
  *
  * Reuses the exact 8bpp palette indices programmed by c/gui.c set_palette()
- * (indices 0..15 Fluent ANSI + indices 232..255 win10_ui_palette) and
+ * (indices 0..15 ANSI + indices 232..255 card_ui_palette) and
  * minios_canvas_* primitives (8x8 bitmap font).
  */
 #ifndef MINIOS_SDK_UI_CARD_H
@@ -12,7 +12,7 @@
 #include <string.h>
 #include <minios.h>
 
-/* ---- Truecolor 32bpp Win10 Minimalist Card palette (8bpp auto-quantized) ---- */
+/* ---- Truecolor 32bpp MiniOS Minimalist Card palette (8bpp auto-quantized) ---- */
 #define UI_COL_RGB(r, g, b) minios_rgb32((r), (g), (b))
 #define UI_COL_BG          (MINIOS_COLOR_RGB32 | 0xF3F5F8u) /* soft window background */
 #define UI_COL_SURF        (MINIOS_COLOR_RGB32 | 0xFFFFFFu) /* pure white card surface */
@@ -24,14 +24,14 @@
 #define UI_COL_DARK_WIN    (MINIOS_COLOR_RGB32 | 0x1C2028u) /* dark window surface */
 #define UI_COL_DARK_CARD   (MINIOS_COLOR_RGB32 | 0x252A34u) /* dark card surface */
 #define UI_COL_DARK_BDR    (MINIOS_COLOR_RGB32 | 0x373E4Cu) /* dark border */
-#define UI_COL_ACCENT      (MINIOS_COLOR_RGB32 | 0x0078D4u) /* Win10 Fluent Blue */
+#define UI_COL_ACCENT      (MINIOS_COLOR_RGB32 | 0x0078D4u) /* MiniOS Accent Blue */
 #define UI_COL_ACCENT_SOFT (MINIOS_COLOR_RGB32 | 0xDCEBFBu) /* soft selection tint */
 #define UI_COL_ACCENT_HOV  (MINIOS_COLOR_RGB32 | 0x1B8AE0u) /* accent hover */
 
 /* Semantic status tones */
-#define UI_COL_OK          (MINIOS_COLOR_RGB32 | 0x107C10u) /* Fluent Forest Green */
+#define UI_COL_OK          (MINIOS_COLOR_RGB32 | 0x107C10u) /* Forest Green */
 #define UI_COL_TEAL        (MINIOS_COLOR_RGB32 | 0x008B94u) /* Modern Teal */
-#define UI_COL_ERR         (MINIOS_COLOR_RGB32 | 0xC42B1Cu) /* Fluent Red */
+#define UI_COL_ERR         (MINIOS_COLOR_RGB32 | 0xC42B1Cu) /* Crimson Red */
 #define UI_COL_WARN        (MINIOS_COLOR_RGB32 | 0x9D5D00u) /* Warm Amber */
 #define UI_COL_WHITE       (MINIOS_COLOR_RGB32 | 0xFFFFFFu) /* Pure White */
 
