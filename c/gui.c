@@ -104,7 +104,7 @@
 #define HIT_MAX_BASE 70000
 #define HIT_RESIZE_BASE 200000
 #define CANVAS_MAX_W 1024
-#define CANVAS_MAX_H 720
+#define CANVAS_MAX_H 768
 
 struct console {
     int x, y, w, h;
@@ -161,9 +161,42 @@ static struct window *wins;
 static int *zorder;
 static int win_cap, win_live;
 
+static int list_show(int id) {
+    return id >= 0 && id < win_live && !(wins[id].flags & GUI_CANVAS_DESKTOP);
+}
+
+static int list_count(void) {
+    int n = 0;
+    for (int i = 0; i < win_live; i++)
+        if (list_show(i)) n++;
+    return n;
+}
+
+static int list_first(void) {
+    for (int i = 0; i < win_live; i++)
+        if (list_show(i)) return i;
+    return 0;
+}
+
+static int list_step(int cur, int delta) {
+    if (win_live <= 0) return 0;
+    if (!list_show(cur)) return list_first();
+    int dir = (delta >= 0) ? 1 : -1;
+    int steps = (delta >= 0) ? delta : -delta;
+    int id = cur;
+    while (steps-- > 0) {
+        int next = id;
+        for (int tries = 0; tries < win_live; tries++) {
+            next = (next + dir + win_live) % win_live;
+            if (list_show(next)) { id = next; break; }
+        }
+    }
+    return id;
+}
+
 static int list_height(void) {
     int pad = UI_HI ? 62 : 28;
-    int h = pad + win_live * LIST_ITEM_H;
+    int h = pad + list_count() * LIST_ITEM_H;
     int max = TASKBAR_Y - (UI_HI ? 48 : 16);
     if (h > max) h = max;
     if (h < (UI_HI ? 96 : 44)) h = (UI_HI ? 96 : 44);
@@ -852,7 +885,22 @@ static void make_uptime(void) {
 /* -----------------------------------------------------------------------------
  * Window management
  * ----------------------------------------------------------------------------- */
+static void send_to_back(int id) {
+    int pos = -1;
+    for (int i = 0; i < win_live; i++) {
+        if (zorder[i] == id) { pos = i; break; }
+    }
+    if (pos <= 0)
+        return;
+    for (int i = pos; i > 0; i--)
+        zorder[i] = zorder[i - 1];
+    zorder[0] = id;
+    mark_window(id);
+}
+
 static void bring_front(int id) {
+    if (id >= 0 && id < win_live && (wins[id].flags & GUI_CANVAS_DESKTOP))
+        return;
     int pos = 0;
     for (int i = 0; i < win_live; i++) {
         if (zorder[i] == id) {
@@ -971,7 +1019,7 @@ void gui_canvas_capture(int on) {
 static void focus_fallback(void) {
     for (int i = win_live - 1; i >= 0; i--) {
         int id = zorder[i];
-        if (wins[id].visible) {
+        if (wins[id].visible && !(wins[id].flags & GUI_CANVAS_DESKTOP)) {
             focus_window(id);
             return;
         }
@@ -1927,8 +1975,12 @@ int gui_console_new(void) {
 
 void gui_shell_boot(int safe_mode) {
     extern int kernel_spawn_shell(int cid, int is_login);
+    extern int kernel_spawn_desktop(void);
+    extern u32 kernel_free_frames(void);
     if (console_count <= 0)
         return;
+    if (UI_HI && !safe_mode && kernel_free_frames() >= 4096u)
+        (void)kernel_spawn_desktop();
     consoles[0].wants_shell = 1;
     if (kernel_spawn_shell(0, !safe_mode)) {
         consoles[0].shell_started = 1;
@@ -2342,7 +2394,7 @@ int gui_kdiag(int cid, const char *line) {
 #endif
     } else if (streq(line, "windows")) {
         list_open = 1;
-        list_sel = focus_win >= 0 ? focus_win : 0;
+        list_sel = list_show(focus_win) ? focus_win : list_first();
         menu_open = 0;
         gui_redraw();
     } else if (streq(line, "close")) {
@@ -2658,7 +2710,8 @@ static void draw_desktop(void) {
 }
 
 static int taskbar_show(int id) {
-
+    if (wins[id].flags & GUI_CANVAS_DESKTOP)
+        return 0;
     return wins[id].visible || wins[id].minimized;
 }
 
@@ -3058,17 +3111,31 @@ static void draw_console(int ci) {
     }
 }
 
+static int canvas_content_x(const struct window *w) {
+    return (w->flags & GUI_CANVAS_DESKTOP) ? w->x : (w->x + 2);
+}
+static int canvas_content_y(const struct window *w) {
+    return (w->flags & GUI_CANVAS_DESKTOP) ? w->y : (w->y + TITLE_H);
+}
+static int canvas_content_w(const struct window *w) {
+    return (w->flags & GUI_CANVAS_DESKTOP) ? w->w : (w->w - 4);
+}
+static int canvas_content_h(const struct window *w) {
+    return (w->flags & GUI_CANVAS_DESKTOP) ? w->h : (w->h - TITLE_H - 2);
+}
+
 static void draw_canvas(int id) {
     int slot = canvas_slot_for_window(id);
     if (slot < 0)
         return;
     const struct canvas_state *cs = &canvases[slot];
     struct window *w = &wins[id];
-    window_frame(id);
-    clip_set(w->x + 2, w->y + TITLE_H, min_i(cs->w, w->w - 4),
-             min_i(cs->h, w->h - TITLE_H - 2));
-    int cx = w->x + 2;
-    int cy = w->y + TITLE_H;
+    if (!(w->flags & GUI_CANVAS_DESKTOP))
+        window_frame(id);
+    int cx = canvas_content_x(w);
+    int cy = canvas_content_y(w);
+    clip_set(cx, cy, min_i(cs->w, canvas_content_w(w)),
+             min_i(cs->h, canvas_content_h(w)));
     if (!cs->buf) {
         fill_rect(cx, cy, cs->w, cs->h, 0);
         return;
@@ -3220,8 +3287,11 @@ static void draw_list(void) {
         text(LIST_X + 14, ly + 9, "Windows (F4)", COL_TEXT_PRI);
 
         int list_max = (lh - LIST_HDR_H - 28) / LIST_ITEM_H;
-        for (int i = 0; i < win_live && i < list_max; i++) {
-            int iy = ly + LIST_HDR_H + 6 + i * LIST_ITEM_H;
+        int row = 0;
+        for (int i = 0; i < win_live && row < list_max; i++) {
+            if (!list_show(i)) continue;
+            int iy = ly + LIST_HDR_H + 6 + row * LIST_ITEM_H;
+            row++;
             int hit = HIT_LIST_BASE + i;
             int selected = (list_sel == i);
             if (is_pressed(hit)) {
@@ -3253,8 +3323,11 @@ static void draw_list(void) {
     text(LIST_X + 4, ly + 2, "Windows (F4)", 15);
 
     int list_max = (lh - 28) / 16;
-    for (int i = 0; i < win_live && i < list_max; i++) {
-        int iy = ly + 14 + i * 16;
+    int row = 0;
+    for (int i = 0; i < win_live && row < list_max; i++) {
+        if (!list_show(i)) continue;
+        int iy = ly + 14 + row * 16;
+        row++;
         int hit = HIT_LIST_BASE + i;
         int selected = (list_sel == i);
         if (is_pressed(hit) || selected) {
@@ -3411,7 +3484,8 @@ static void activate_context(int idx) {
     } else if (idx == 1) {
         int any_open = 0;
         for (int id = 0; id < win_live; id++) {
-            if (wins[id].visible && !wins[id].minimized) {
+            if (wins[id].visible && !wins[id].minimized &&
+                !(wins[id].flags & GUI_CANVAS_DESKTOP)) {
                 minimize_window(id);
                 any_open = 1;
             }
@@ -3571,12 +3645,13 @@ static struct rect canvas_visible_bounds(struct canvas_state *cs) {
     if (!cs || cs->win_id < 0 || cs->win_id >= win_live || !wins[cs->win_id].visible)
         return (struct rect){0};
     struct window *w = &wins[cs->win_id];
-    int cw = min_i(cs->w, w->w - 4);
-    int ch = min_i(cs->h, w->h - TITLE_H - 2);
+    int cx = canvas_content_x(w);
+    int cy = canvas_content_y(w);
+    int cw = min_i(cs->w, canvas_content_w(w));
+    int ch = min_i(cs->h, canvas_content_h(w));
     if (cw <= 0 || ch <= 0)
         return (struct rect){0};
-    return (struct rect){w->x + 2, w->y + TITLE_H,
-                         w->x + 2 + cw, w->y + TITLE_H + ch};
+    return (struct rect){cx, cy, cx + cw, cy + ch};
 }
 
 static void canvas_mark_screen(struct canvas_state *cs, struct rect r) {
@@ -3826,6 +3901,33 @@ int gui_canvas_config(const struct gui_canvas_cfg *cfg) {
     w->flags = cfg->flags;
     w->min_w = (int)cfg->min_w;
     w->min_h = (int)cfg->min_h;
+    if (w->flags & GUI_CANVAS_DESKTOP) {
+        int dw = scr_w;
+        int dh = TASKBAR_Y - UI_TOP_Y;
+        if (dw > CANVAS_MAX_W) dw = CANVAS_MAX_W;
+        if (dh > CANVAS_MAX_H) dh = CANVAS_MAX_H;
+        if (dw < 160) dw = 160;
+        if (dh < 110) dh = 110;
+        if (!canvas_ensure_buf(canvas_active, dw, dh))
+            return -1;
+        canvas_w = dw;
+        canvas_h = dh;
+        w->x = 0;
+        w->y = UI_TOP_Y;
+        w->w = dw;
+        w->h = dh;
+        w->maximized = 0;
+        w->flags |= GUI_CANVAS_FIXED_SIZE;
+        send_to_back(id);
+        if (focus_win == id)
+            focus_fallback();
+        canvas_push_event(GUI_EV_RESIZE, 0, 0, 0, 0);
+        canvas_queue[(u8)((canvas_qhead + 31) & 31)].width = (u32)canvas_w;
+        canvas_queue[(u8)((canvas_qhead + 31) & 31)].height = (u32)canvas_h;
+        mark_window(id);
+        mark_taskbar();
+        return 0;
+    }
     int nw = (cfg->w > 0) ? (int)cfg->w : canvas_w;
     int nh = (cfg->h > 0) ? (int)cfg->h : canvas_h;
     if (nw < 160) nw = 160;
@@ -4562,7 +4664,16 @@ static void gui_compose_rect(struct rect r) {
                   r.x1 <= tw->x + tw->w - 1 &&
                   r.y1 <= tw->y + tw->h - 1;
     }
-    if (!covered)
+    int has_desktop_canvas = 0;
+    if (win_live > 0) {
+        int bot = zorder[0];
+        struct window *bw = &wins[bot];
+        if (bw->visible && (bw->flags & GUI_CANVAS_DESKTOP) &&
+            bw->x <= 0 && bw->y <= UI_TOP_Y &&
+            bw->x + bw->w >= scr_w && bw->y + bw->h >= TASKBAR_Y)
+            has_desktop_canvas = 1;
+    }
+    if (!covered && !has_desktop_canvas)
         draw_desktop();
     if (r.y1 > TASKBAR_Y)
         draw_taskbar();
@@ -4687,8 +4798,11 @@ static int hit_test(int x, int y) {
         int ly = list_y(), lh = list_height();
         int list_max = UI_HI ? ((lh - LIST_HDR_H - 28) / LIST_ITEM_H)
                              : ((lh - 28) / 16);
-        for (int i = 0; i < win_live && i < list_max; i++) {
-            int iy = ly + (UI_HI ? LIST_HDR_H + 6 + i * LIST_ITEM_H : 14 + i * 16);
+        int row = 0;
+        for (int i = 0; i < win_live && row < list_max; i++) {
+            if (!list_show(i)) continue;
+            int iy = ly + (UI_HI ? LIST_HDR_H + 6 + row * LIST_ITEM_H : 14 + row * 16);
+            row++;
             int ih = UI_HI ? LIST_ITEM_H - 2 : 14;
             int px = UI_HI ? 6 : 3;
             if (inside(x, y, LIST_X + px, iy, LIST_W - px * 2, ih))
@@ -4729,6 +4843,8 @@ static int hit_test(int x, int y) {
         struct window *w = &wins[id];
         if (!w->visible || !inside(x, y, w->x, w->y, w->w, w->h))
             continue;
+        if (w->flags & GUI_CANVAS_DESKTOP)
+            return HIT_BODY_BASE + id;
         if (UI_HI) {
             int cap_x0 = w->x + w->w - 1 - CAP_BTN_W * 3;
             if (inside(x, y, cap_x0, w->y + 1, CAP_BTN_W, CAP_BTN_H))
@@ -5033,7 +5149,7 @@ static void activate_hit(int hit) {
     if (hit == HIT_TB_CLOCK) { gui_shell_exec("clock"); return; }
     if (hit == HIT_TB_WIN) {
         list_open = !list_open;
-        list_sel = focus_win >= 0 ? focus_win : 0;
+        list_sel = list_show(focus_win) ? focus_win : list_first();
         menu_open = 0;
         return;
     }
@@ -5121,9 +5237,7 @@ static void activate_hit(int hit) {
 
 void gui_mouse_wheel(int dz) {
     if (list_open) {
-        list_sel -= dz;
-        if (list_sel < 0) list_sel = 0;
-        if (list_sel >= win_live) list_sel = win_live - 1;
+        list_sel = list_step(list_sel, -dz);
         return;
     }
     for (int i = win_live - 1; i >= 0; i--) {
@@ -5195,8 +5309,8 @@ void gui_mouse_event(int x, int y, int buttons) {
             if (cslot >= 0 && canvases[cslot].open) {
                 focus_window(wid);
                 canvas_active = &canvases[cslot];
-                int cx = x - (wins[wid].x + 2);
-                int cy = y - (wins[wid].y + TITLE_H);
+                int cx = x - canvas_content_x(&wins[wid]);
+                int cy = y - canvas_content_y(&wins[wid]);
                 canvas_push_event(GUI_EV_MOUSE_DOWN, cx, cy, (u32)buttons, 0);
                 last_buttons = buttons;
                 return;
@@ -5284,8 +5398,8 @@ void gui_mouse_event(int x, int y, int buttons) {
         if (target_slot >= 0) {
             int cid = canvases[target_slot].win_id;
             canvas_active = &canvases[target_slot];
-            int evx = x - (wins[cid].x + 2);
-            int evy = y - (wins[cid].y + TITLE_H);
+            int evx = x - canvas_content_x(&wins[cid]);
+            int evy = y - canvas_content_y(&wins[cid]);
             if (press) {
                 canvas_drag_slot = target_slot;
                 canvas_push_event(GUI_EV_MOUSE_DOWN, evx, evy, (u32)buttons, 0);
@@ -5485,7 +5599,7 @@ void gui_key(char ch) {
         if (ch == 27) {
             list_open = 0;
         } else if (ch == '\t') {
-            list_sel = (list_sel + 1) % win_live;
+            list_sel = list_step(list_sel, 1);
         } else if (ch == '\n') {
             int id = list_sel;
             list_open = 0;
@@ -5560,7 +5674,7 @@ void gui_special(int key) {
         list_open = 0;
     } else if (key == 4) {
         list_open = !list_open;
-        list_sel = focus_win >= 0 ? focus_win : 0;
+        list_sel = list_show(focus_win) ? focus_win : list_first();
         menu_open = 0;
     } else if (key == 5) {
         focus_window(WIN_C1);

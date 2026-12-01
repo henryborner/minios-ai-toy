@@ -22,6 +22,7 @@
 
 #define MINIOS_CANVAS_FIXED_SIZE    1u
 #define MINIOS_CANVAS_CLOSE_CONFIRM 2u
+#define MINIOS_CANVAS_DESKTOP       4u
 
 /* ---- Special key codes (match gui.c special-key encoding) ---- */
 #define MINIOS_KEY_ESC    27

@@ -2177,8 +2177,10 @@ int kernel_task_console(void) {
 }
 
 static int current_console_id(void) {
-    if (scheduler_active && current_task >= 0 && current_task < task_cap)
-        return tasks[current_task].console_id;
+    if (scheduler_active && current_task >= 0 && current_task < task_cap) {
+        u8 cid = tasks[current_task].console_id;
+        return (cid < kbd_console_count) ? (int)cid : 0;
+    }
     return gui_focused_console();
 }
 
@@ -4785,6 +4787,39 @@ int kernel_spawn_shell(int cid, int is_login) {
     if (is_login)
         argv[argc++] = "--login";
     if (!build_args_on_stack(slot, (u32)argc, argv, sb, st)) {
+        tasks[slot].state = TASK_FREE;
+        task_free_frames(slot);
+        irq_restore_flags(flags);
+        return 0;
+    }
+    int pid = (int)tasks[slot].pid;
+    irq_restore_flags(flags);
+    return pid;
+}
+
+int kernel_spawn_desktop(void) {
+    if (!scheduler_active)
+        return 0;
+    u32 flags = irq_save_flags();
+    __asm__ __volatile__("cli");
+    u32 size = 0;
+    if (!stage_module_for_spawn("FILES.MEX", &size) || size == 0) {
+        irq_restore_flags(flags);
+        return 0;
+    }
+    int big;
+    u32 sb, st;
+    int slot = task_create_staged("FILES.MEX", size, &big, &sb, &st);
+    if (slot < 0) {
+        irq_restore_flags(flags);
+        return 0;
+    }
+    tasks[slot].parent_pid = 0;
+    tasks[slot].console_id = 0xFFu;
+    tasks[slot].is_shell = 0;
+    tasks[slot].bg = 1;
+    const char *argv[2] = { "files", "--desktop" };
+    if (!build_args_on_stack(slot, 2u, argv, sb, st)) {
         tasks[slot].state = TASK_FREE;
         task_free_frames(slot);
         irq_restore_flags(flags);
@@ -7736,7 +7771,9 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
                         req.console_id < kbd_console_count)
                         tasks[child].console_id = (u8)req.console_id;
                     else
-                        tasks[child].console_id = tasks[cur].console_id;
+                        tasks[child].console_id =
+                            (tasks[cur].console_id < kbd_console_count)
+                                ? tasks[cur].console_id : 0u;
                     if (req.pipe_in >= 0 && req.pipe_in < NPIPES &&
                         pipes[req.pipe_in].used) {
                         tasks[child].pipe_r_id = (u8)(req.pipe_in + 1);

@@ -1839,6 +1839,7 @@ static const char hdr_minios[] =
 "\n"
 "#define MINIOS_CANVAS_FIXED_SIZE    1u\n"
 "#define MINIOS_CANVAS_CLOSE_CONFIRM 2u\n"
+"#define MINIOS_CANVAS_DESKTOP       4u\n"
 "\n"
 "/* ---- Special key codes (match gui.c special-key encoding) ---- */\n"
 "#define MINIOS_KEY_ESC    27\n"

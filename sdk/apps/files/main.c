@@ -521,7 +521,519 @@ static void trigger_delete(UiCtx *u) {
     u->dirty = 1;
 }
 
-int main(void) {
+/* ============================================================================
+ * Ring-3 Desktop Shell Mode (`FILES.MEX --desktop`)
+ * Shares file operations & launcher dispatch with the File Explorer.
+ * ============================================================================ */
+#define DESK_SYS_COUNT 7
+#define DESK_MAX_ITEMS 32
+#define DESK_TILE_W    84
+#define DESK_TILE_H    76
+#define DESK_STEP_X    96
+#define DESK_STEP_Y    86
+
+struct desk_item {
+    char name[16];
+    uint32_t size;
+    uint32_t kind; /* 3 = FAT32 file, 4 = FAT32 dir */
+};
+
+static struct desk_item g_desk[DESK_MAX_ITEMS];
+static int g_desk_n = 0;
+static uint32_t g_desk_sig = 0;
+
+static const char *const k_sys_names[DESK_SYS_COUNT] = {
+    "Terminal", "Python", "Files", "Editor", "Paint", "Clock", "System"
+};
+static const char *const k_desk_ctx_blank[9] = {
+    "Refresh Desktop",
+    "---",
+    "New File (D:/DESKTOP)...",
+    "New Folder (D:/DESKTOP)...",
+    "---",
+    "Open Files",
+    "Open Terminal",
+    "Display Settings",
+    "Theme: Next"
+};
+static const char *const k_desk_ctx_item[5] = {
+    "Open",
+    "Edit in Notepad",
+    "---",
+    "Rename...",
+    "Delete..."
+};
+
+static uint32_t desk_scan_dir(void) {
+    struct minios_diskinfo di;
+    if (minios_disk_info(&di) != 0 || !di.mounted) {
+        g_desk_n = 0;
+        return 0;
+    }
+    int n = 0;
+    uint32_t sig = 2166136261u;
+    struct minios_dirent de;
+    for (uint32_t i = 0; i < DESK_MAX_ITEMS; i++) {
+        if (minios_readdir_path("D:/DESKTOP", i, &de) <= 0)
+            break;
+        memcpy(g_desk[n].name, de.name, 16);
+        g_desk[n].name[15] = '\0';
+        g_desk[n].size = de.size;
+        g_desk[n].kind = de.kind;
+        for (int k = 0; g_desk[n].name[k]; k++)
+            sig = (sig ^ (uint32_t)(unsigned char)g_desk[n].name[k]) * 16777619u;
+        sig ^= de.size ^ (de.kind << 24);
+        n++;
+    }
+    /* Sort folders before files */
+    for (int i = 0; i < n; i++) {
+        for (int j = i + 1; j < n; j++) {
+            if (g_desk[j].kind == 4u && g_desk[i].kind != 4u) {
+                struct desk_item tmp = g_desk[i];
+                g_desk[i] = g_desk[j];
+                g_desk[j] = tmp;
+            }
+        }
+    }
+    g_desk_n = n;
+    return sig;
+}
+
+static void desk_tile_rect(int idx, int h, int *ox, int *oy) {
+    int rows = (h - 24) / DESK_STEP_Y;
+    if (rows < 1) rows = 1;
+    if (idx < DESK_SYS_COUNT) {
+        int col = idx / rows;
+        int row = idx % rows;
+        *ox = 18 + col * DESK_STEP_X;
+        *oy = 18 + row * DESK_STEP_Y;
+        return;
+    }
+    int sys_cols = (DESK_SYS_COUNT + rows - 1) / rows;
+    int didx = idx - DESK_SYS_COUNT;
+    int col = sys_cols + (didx / rows);
+    int row = didx % rows;
+    *ox = 18 + col * DESK_STEP_X;
+    *oy = 18 + row * DESK_STEP_Y;
+}
+
+static int desk_hit_tile(int mx, int my, int h) {
+    int total = DESK_SYS_COUNT + g_desk_n;
+    for (int i = 0; i < total; i++) {
+        int tx, ty;
+        desk_tile_rect(i, h, &tx, &ty);
+        if (ui_hit(mx, my, tx, ty, DESK_TILE_W, DESK_TILE_H))
+            return i;
+    }
+    return -1;
+}
+
+static void desk_draw_wallpaper(int w, int h, int theme) {
+    uint32_t bg = 0x011A4170u;
+    uint32_t band1 = 0x011F4B80u;
+    uint32_t band2 = 0x01255692u;
+    if (theme == 1) {
+        bg = 0x010D1626u; band1 = 0x01122038u; band2 = 0x01182A48u;
+    } else if (theme == 2) {
+        bg = 0x01D8E4F0u; band1 = 0x01CCDCECu; band2 = 0x01C0D4E8u;
+    } else if (theme == 3) {
+        bg = 0x01008080u; band1 = 0x01008080u; band2 = 0x01008080u;
+    }
+    minios_canvas_rect(0, 0, w, h, bg);
+    if (theme != 3) {
+        /* Subtle geometric accent ribbons in bottom-right */
+        minios_canvas_rect(w - 320, h - 72, 280, 34, band2);
+        minios_canvas_rect(w - 280, h - 116, 240, 30, band1);
+        minios_canvas_rect(w - 230, h - 154, 190, 26, band1);
+    }
+}
+
+static void desk_draw_glyph(int ix, int iy, int idx) {
+    if (idx == 0) {
+        /* Terminal */
+        minios_canvas_rect(ix, iy + 2, 36, 30, 0x011C2430u);
+        minios_canvas_rect(ix + 2, iy + 4, 32, 26, 0x01101822u);
+        minios_canvas_text(ix + 6, iy + 11, ">_", 0x0138E078u);
+    } else if (idx == 1) {
+        /* Python */
+        minios_canvas_rect(ix + 2, iy + 2, 32, 30, 0x012B6CB0u);
+        minios_canvas_rect(ix + 8, iy + 8, 20, 9, 0x01F6C945u);
+        minios_canvas_rect(ix + 10, iy + 19, 16, 6, 0x01E2E8F0u);
+    } else if (idx == 2) {
+        /* Files */
+        minios_canvas_rect(ix + 2, iy + 5, 14, 5, 0x01D69E2Eu);
+        minios_canvas_rect(ix + 2, iy + 9, 32, 22, 0x01ECC94Bu);
+        minios_canvas_rect(ix + 4, iy + 12, 28, 3, 0x01F6E05Eu);
+    } else if (idx == 3) {
+        /* Editor */
+        minios_canvas_rect(ix + 5, iy + 2, 26, 30, 0x01F8FAFCu);
+        minios_canvas_rect(ix + 9, iy + 8, 18, 2, 0x013B82F6u);
+        minios_canvas_rect(ix + 9, iy + 14, 16, 2, 0x0164748Bu);
+        minios_canvas_rect(ix + 9, iy + 20, 14, 2, 0x0164748Bu);
+    } else if (idx == 4) {
+        /* Paint */
+        minios_canvas_rect(ix + 2, iy + 3, 32, 28, 0x01F8FAFCu);
+        minios_canvas_rect(ix + 5, iy + 7, 26, 5, 0x01EF4444u);
+        minios_canvas_rect(ix + 5, iy + 14, 26, 5, 0x0122C55Eu);
+        minios_canvas_rect(ix + 5, iy + 21, 26, 5, 0x013B82F6u);
+    } else if (idx == 5) {
+        /* Clock */
+        minios_canvas_rect(ix + 4, iy + 3, 28, 28, 0x011E293Bu);
+        minios_canvas_rect(ix + 6, iy + 5, 24, 24, 0x01F8FAFCu);
+        minios_canvas_rect(ix + 17, iy + 9, 2, 9, 0x011E293Bu);
+        minios_canvas_rect(ix + 17, iy + 16, 8, 2, 0x01EF4444u);
+    } else if (idx == 6) {
+        /* System */
+        minios_canvas_rect(ix + 2, iy + 3, 32, 28, 0x011E3A5Fu);
+        minios_canvas_rect(ix + 7, iy + 18, 5, 9, 0x0138BDF8u);
+        minios_canvas_rect(ix + 15, iy + 12, 5, 15, 0x014ADE80u);
+        minios_canvas_rect(ix + 23, iy + 8, 5, 19, 0x01FACC15u);
+    } else {
+        const struct desk_item *it = &g_desk[idx - DESK_SYS_COUNT];
+        if (it->kind == 4u) {
+            minios_canvas_rect(ix + 2, iy + 5, 14, 5, 0x01D69E2Eu);
+            minios_canvas_rect(ix + 2, iy + 9, 32, 22, 0x01ECC94Bu);
+            minios_canvas_rect(ix + 4, iy + 12, 28, 3, 0x01F6E05Eu);
+        } else if (ends_ci(it->name, ".MEX") || ends_ci(it->name, ".BIN")) {
+            minios_canvas_rect(ix + 3, iy + 4, 30, 26, 0x01334155u);
+            minios_canvas_rect(ix + 3, iy + 4, 30, 6, 0x013B82F6u);
+            minios_canvas_text(ix + 7, iy + 14, "APP", 0x01E2E8F0u);
+        } else if (ends_ci(it->name, ".PPM")) {
+            minios_canvas_rect(ix + 3, iy + 4, 30, 26, 0x01F8FAFCu);
+            minios_canvas_rect(ix + 6, iy + 8, 24, 6, 0x01F97316u);
+            minios_canvas_rect(ix + 6, iy + 16, 24, 6, 0x010EA5E9u);
+        } else {
+            minios_canvas_rect(ix + 5, iy + 2, 26, 30, 0x01F8FAFCu);
+            minios_canvas_rect(ix + 9, iy + 8, 18, 2, 0x012563EBu);
+            minios_canvas_rect(ix + 9, iy + 14, 16, 2, 0x0164748Bu);
+            minios_canvas_rect(ix + 9, iy + 20, 14, 2, 0x0164748Bu);
+        }
+    }
+}
+
+static void desk_launch_tile(int idx, int edit_mode) {
+    if (idx < 0) return;
+    if (idx < DESK_SYS_COUNT) {
+        if (idx == 0) minios_new_console();
+        else if (idx == 1) spawn_bg("MPY.BIN", NULL);
+        else if (idx == 2) spawn_bg("FILES.MEX", NULL);
+        else if (idx == 3) spawn_bg("NOTEPAD.MEX", NULL);
+        else if (idx == 4) spawn_bg("PAINT.MEX", NULL);
+        else if (idx == 5) spawn_bg("CLOCK.MEX", NULL);
+        else if (idx == 6) spawn_bg("SETTINGS.MEX", NULL);
+        return;
+    }
+    int di = idx - DESK_SYS_COUNT;
+    if (di < 0 || di >= g_desk_n) return;
+    const struct desk_item *it = &g_desk[di];
+    char full[64];
+    strcpy(full, "D:/DESKTOP/");
+    strcat(full, it->name);
+    if (it->kind == 4u) {
+        spawn_bg("FILES.MEX", full);
+    } else if (edit_mode || is_text_file(it->name)) {
+        spawn_bg("NOTEPAD.MEX", full);
+    } else if (ends_ci(it->name, ".PPM")) {
+        spawn_bg("PAINT.MEX", full);
+    } else if (ends_ci(it->name, ".MEX")) {
+        spawn_bg(full, NULL);
+    } else {
+        spawn_bg("XXD.MEX", full);
+    }
+}
+
+static int run_desktop(void) {
+    if (minios_canvas_open("Desktop") < 0)
+        return 1;
+    minios_canvas_config(0, 0, 0, 0, MINIOS_CANVAS_DESKTOP);
+    minios_canvas_batch(1);
+    minios_canvas_capture(0);
+
+    UiCtx ui;
+    ui_ctx_init(&ui);
+    g_desk_sig = desk_scan_dir();
+
+    int d_sel = -1;
+    int d_hov = -1;
+    int d_modal = MODAL_NONE;
+    int d_ctx_idx = -1;
+    int d_ctx_x = 0, d_ctx_y = 0;
+    uint32_t last_click_ms = 0;
+    int last_click_idx = -1;
+    int last_theme = minios_get_theme();
+    uint32_t last_poll_ms = minios_ticks_ms();
+    int cap_on = 0;
+
+    while (!ui.closed) {
+        int had_ev = 0;
+        int need_draw = 0;
+        struct minios_canvas_event ev;
+        while (minios_canvas_event(&ev) > 0) {
+            had_ev = 1;
+            int prev_dirty = ui.dirty;
+            ui_ctx_event(&ui, &ev);
+            if (ev.type == MINIOS_EV_MOUSE_MOVE &&
+                d_modal == MODAL_NONE && ui.open_popup_id == 0) {
+                int nh = desk_hit_tile(ui.mx, ui.my, ui.h);
+                if (nh != d_hov) {
+                    d_hov = nh;
+                    need_draw = 1;
+                } else {
+                    ui.dirty = prev_dirty;
+                }
+            } else {
+                need_draw = 1;
+            }
+        }
+
+        int tnow = minios_get_theme();
+        if (tnow != last_theme) {
+            last_theme = tnow;
+            need_draw = 1;
+        }
+
+        uint32_t now_ms = minios_ticks_ms();
+        if ((uint32_t)(now_ms - last_poll_ms) >= 2000u) {
+            last_poll_ms = now_ms;
+            uint32_t nsig = desk_scan_dir();
+            if (nsig != g_desk_sig) {
+                g_desk_sig = nsig;
+                if (d_sel >= DESK_SYS_COUNT + g_desk_n) d_sel = -1;
+                need_draw = 1;
+            }
+        }
+
+        int want_cap = (d_modal != MODAL_NONE);
+        if (want_cap != cap_on) {
+            cap_on = want_cap;
+            minios_canvas_capture(cap_on);
+        }
+
+        if (!ui.dirty && !need_draw) {
+            minios_sleep_ms(had_ev ? 16 : 32);
+            continue;
+        }
+        ui.dirty = 1;
+
+        ui_ctx_begin_frame(&ui);
+        int w = ui.w;
+        int h = ui.h;
+        int cur_theme = ui_theme_sync();
+        desk_draw_wallpaper(w, h, cur_theme);
+
+        /* Handle clicks when no modal/popup is open */
+        if (d_modal == MODAL_NONE && ui.open_popup_id == 0) {
+            if (ui.mouse_pressed) {
+                int hit = desk_hit_tile(ui.mx, ui.my, h);
+                uint32_t tms = minios_ticks_ms();
+                if (hit >= 0 && hit == last_click_idx &&
+                    (uint32_t)(tms - last_click_ms) < 400u) {
+                    last_click_idx = -1;
+                    desk_launch_tile(hit, 0);
+                } else {
+                    d_sel = hit;
+                    last_click_idx = hit;
+                    last_click_ms = tms;
+                }
+            }
+            if (ui.mouse_rpressed) {
+                int hit = desk_hit_tile(ui.mx, ui.my, h);
+                d_sel = hit;
+                d_ctx_idx = hit;
+                d_ctx_x = ui.mx;
+                d_ctx_y = ui.my;
+                if (d_ctx_x + 210 > w) d_ctx_x = w - 210;
+                if (d_ctx_y + 210 > h) d_ctx_y = h - 210;
+                if (d_ctx_x < 4) d_ctx_x = 4;
+                if (d_ctx_y < 4) d_ctx_y = 4;
+                ui.open_popup_id = (hit >= DESK_SYS_COUNT) ? 611 : 610;
+                ui.dirty = 1;
+            }
+        }
+
+        /* Draw all desktop icons (system + D:/DESKTOP/) */
+        int total = DESK_SYS_COUNT + g_desk_n;
+        uint32_t label_fg = (cur_theme == 2) ? 0x011E293Bu : 0x01F8FAFCu;
+        uint32_t sel_bg   = (cur_theme == 2) ? 0x0193C5FDu : 0x012B6CB0u;
+        uint32_t hov_bg   = (cur_theme == 2) ? 0x01BFDBFEu : 0x01234E7Au;
+        for (int i = 0; i < total; i++) {
+            int tx, ty;
+            desk_tile_rect(i, h, &tx, &ty);
+            if (tx + DESK_TILE_W > w) break;
+            if (i == d_sel) {
+                minios_canvas_rect(tx, ty, DESK_TILE_W, DESK_TILE_H, sel_bg);
+            } else if (i == d_hov && d_modal == MODAL_NONE && ui.open_popup_id == 0) {
+                minios_canvas_rect(tx, ty, DESK_TILE_W, DESK_TILE_H, hov_bg);
+            }
+            desk_draw_glyph(tx + 24, ty + 8, i);
+            const char *lbl = (i < DESK_SYS_COUNT)
+                                  ? k_sys_names[i]
+                                  : g_desk[i - DESK_SYS_COUNT].name;
+            char short_lbl[12];
+            int ll = (int)strlen(lbl);
+            if (ll > 10) {
+                memcpy(short_lbl, lbl, 9);
+                short_lbl[9] = '~';
+                short_lbl[10] = '\0';
+                lbl = short_lbl;
+                ll = 10;
+            }
+            int lx = tx + (DESK_TILE_W - ll * UI_CHAR_W) / 2;
+            minios_canvas_text(lx, ty + 52, lbl, label_fg);
+        }
+
+        /* Context menus */
+        if (ui.open_popup_id == 610) {
+            int ci = ui_menu_popup(&ui, 610, d_ctx_x, d_ctx_y, 224, k_desk_ctx_blank, 9);
+            if (ci == 0) {
+                g_desk_sig = desk_scan_dir();
+            } else if (ci == 2) {
+                (void)minios_mkdir("D:/DESKTOP");
+                strcpy(g_prompt_buf, "NOTE.TXT");
+                d_modal = MODAL_NEW;
+            } else if (ci == 3) {
+                (void)minios_mkdir("D:/DESKTOP");
+                strcpy(g_prompt_buf, "FOLDER");
+                d_modal = MODAL_MKDIR;
+            } else if (ci == 5) {
+                spawn_bg("FILES.MEX", NULL);
+            } else if (ci == 6) {
+                minios_new_console();
+            } else if (ci == 7) {
+                spawn_bg("SETTINGS.MEX", NULL);
+            } else if (ci == 8) {
+                int nt = (cur_theme + 1) & 3;
+                if (nt == 0) minios_kdiag("theme classic");
+                else if (nt == 1) minios_kdiag("theme midnight");
+                else if (nt == 2) minios_kdiag("theme amber");
+                else minios_kdiag("theme retro");
+            }
+            if (ci >= 0) ui.dirty = 1;
+        } else if (ui.open_popup_id == 611) {
+            int ci = ui_menu_popup(&ui, 611, d_ctx_x, d_ctx_y, 172, k_desk_ctx_item, 5);
+            int di = d_ctx_idx - DESK_SYS_COUNT;
+            if (di >= 0 && di < g_desk_n) {
+                if (ci == 0) desk_launch_tile(d_ctx_idx, 0);
+                else if (ci == 1) desk_launch_tile(d_ctx_idx, 1);
+                else if (ci == 3) {
+                    strcpy(g_prompt_buf, g_desk[di].name);
+                    d_modal = MODAL_RENAME;
+                } else if (ci == 4) {
+                    d_modal = MODAL_DELETE;
+                }
+            }
+            if (ci >= 0) ui.dirty = 1;
+        }
+
+        /* Modals for D:/DESKTOP file/folder actions */
+        ui.modal_active = 0;
+        if (d_modal == MODAL_NEW) {
+            int mres = ui_modal_prompt(&ui, 620, "New Desktop File",
+                                       "Filename in D:/DESKTOP (8.3 ASCII):",
+                                       g_prompt_buf, sizeof(g_prompt_buf),
+                                       "Create", "Cancel");
+            if (mres == 1) {
+                char clean[16], full[64];
+                normalize_name(clean, sizeof(clean), g_prompt_buf);
+                if (clean[0]) {
+                    strcpy(full, "D:/DESKTOP/");
+                    strcat(full, clean);
+                    FILE *fp = fopen(full, "wb");
+                    if (fp) fclose(fp);
+                    g_desk_sig = desk_scan_dir();
+                }
+                d_modal = MODAL_NONE;
+                ui.focus_id = 0;
+                ui.dirty = 1;
+            } else if (mres == -1) {
+                d_modal = MODAL_NONE;
+                ui.focus_id = 0;
+                ui.dirty = 1;
+            }
+        } else if (d_modal == MODAL_MKDIR) {
+            int mres = ui_modal_prompt(&ui, 621, "New Desktop Folder",
+                                       "Folder name in D:/DESKTOP (8.3):",
+                                       g_prompt_buf, sizeof(g_prompt_buf),
+                                       "Create", "Cancel");
+            if (mres == 1) {
+                char clean[16], full[64];
+                normalize_name(clean, sizeof(clean), g_prompt_buf);
+                if (clean[0]) {
+                    strcpy(full, "D:/DESKTOP/");
+                    strcat(full, clean);
+                    (void)minios_mkdir(full);
+                    g_desk_sig = desk_scan_dir();
+                }
+                d_modal = MODAL_NONE;
+                ui.focus_id = 0;
+                ui.dirty = 1;
+            } else if (mres == -1) {
+                d_modal = MODAL_NONE;
+                ui.focus_id = 0;
+                ui.dirty = 1;
+            }
+        } else if (d_modal == MODAL_RENAME) {
+            int di = d_ctx_idx - DESK_SYS_COUNT;
+            int mres = ui_modal_prompt(&ui, 622, "Rename Desktop Item",
+                                       "New name in D:/DESKTOP:",
+                                       g_prompt_buf, sizeof(g_prompt_buf),
+                                       "Rename", "Cancel");
+            if (mres == 1 && di >= 0 && di < g_desk_n) {
+                char clean[16], src[64], dst[64];
+                normalize_name(clean, sizeof(clean), g_prompt_buf);
+                if (clean[0] && strcmp(clean, g_desk[di].name) != 0) {
+                    strcpy(src, "D:/DESKTOP/"); strcat(src, g_desk[di].name);
+                    strcpy(dst, "D:/DESKTOP/"); strcat(dst, clean);
+                    (void)rename(src, dst);
+                    g_desk_sig = desk_scan_dir();
+                }
+                d_modal = MODAL_NONE;
+                ui.focus_id = 0;
+                ui.dirty = 1;
+            } else if (mres == -1 || mres == 1) {
+                d_modal = MODAL_NONE;
+                ui.focus_id = 0;
+                ui.dirty = 1;
+            }
+        } else if (d_modal == MODAL_DELETE) {
+            int di = d_ctx_idx - DESK_SYS_COUNT;
+            char l1[64];
+            strcpy(l1, "Delete ");
+            strcat(l1, (di >= 0 && di < g_desk_n) ? g_desk[di].name : "item");
+            strcat(l1, " from D:/DESKTOP?");
+            int mres = ui_modal_confirm(&ui, 623, "Confirm Delete",
+                                        l1, "This action cannot be undone.",
+                                        "Delete", "Cancel");
+            if (mres == 1 && di >= 0 && di < g_desk_n) {
+                char full[64];
+                strcpy(full, "D:/DESKTOP/"); strcat(full, g_desk[di].name);
+                if (g_desk[di].kind == 4u) (void)minios_rmdir(full);
+                else (void)remove(full);
+                g_desk_sig = desk_scan_dir();
+                d_sel = -1;
+                d_modal = MODAL_NONE;
+                ui.focus_id = 0;
+                ui.dirty = 1;
+            } else if (mres == -1 || mres == 1) {
+                d_modal = MODAL_NONE;
+                ui.focus_id = 0;
+                ui.dirty = 1;
+            }
+        }
+
+        ui_ctx_end_frame(&ui);
+    }
+
+    minios_canvas_capture(0);
+    minios_canvas_batch(0);
+    minios_canvas_close();
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    if (argc >= 2 && strcmp(argv[1], "--desktop") == 0)
+        return run_desktop();
+
     if (minios_canvas_open("Files") < 0)
         return 1;
     minios_canvas_config(580, 380, 360, 220, 0);
@@ -530,6 +1042,22 @@ int main(void) {
 
     UiCtx ui;
     ui_ctx_init(&ui);
+    if (argc >= 2 && (argv[1][0] == 'D' || argv[1][0] == 'd') && argv[1][1] == ':') {
+        struct minios_diskinfo di;
+        if (minios_disk_info(&di) == 0 && di.mounted) {
+            g_drive = 1;
+            int pi = 0;
+            const char *sp = argv[1];
+            while (*sp && pi < (int)sizeof(g_cwd) - 1) {
+                char c = *sp++;
+                if (c == '\\') c = '/';
+                if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+                g_cwd[pi++] = c;
+            }
+            g_cwd[pi] = '\0';
+            if (strcmp(g_cwd, "D:") == 0) strcpy(g_cwd, "D:/");
+        }
+    }
     reload_files(NULL);
     int last_theme = minios_get_theme();
 

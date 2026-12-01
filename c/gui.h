@@ -57,6 +57,7 @@ struct gui_canvas_cmd {
 
 #define GUI_CANVAS_FIXED_SIZE    1u
 #define GUI_CANVAS_CLOSE_CONFIRM 2u
+#define GUI_CANVAS_DESKTOP       4u
 
 struct gui_canvas_cfg {
     u32 w, h, min_w, min_h, flags;
