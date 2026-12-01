@@ -457,10 +457,11 @@ def main() -> int:
 
             # 5. MicroPython on D:
             off = log_size(log1)
-            h.type('py -c "import os; f=open(\'D:/PYOUT.TXT\',\'w\'); f.write(\'mpy-fat32-ok\'); f.close(); os.mkdir(\'D:/PYDIR\'); print(\'PYLIST\', sorted(os.listdir(\'D:/\')))" > C:O5.TXT ; download O5.TXT\n')
+            h.type('py -c "import os; print(\'M1\'); f=open(\'D:/PYOUT.TXT\',\'w\'); print(\'M2\'); f.write(\'mpy-fat32-ok\'); print(\'M3\'); f.close(); print(\'M4\'); os.mkdir(\'D:/PYDIR\'); print(\'M5\'); print(\'PYLIST\', sorted(os.listdir(\'D:/\'))); print(\'M6\')" > C:O5.TXT ; download O5.TXT\n')
             d5 = wait_for(log1, b"<<<END>>>", off, 15.0)
-            assert b"PYLIST" in d5 and b"PYOUT.TXT" in d5 and b"PYDIR" in d5, (
-                f"MicroPython D: failed: {d5!r}"
+            markers = [m for m in (b"M1", b"M2", b"M3", b"M4", b"M5", b"M6") if m in d5]
+            assert b"M6" in d5 and b"PYLIST" in d5 and b"PYOUT.TXT" in d5 and b"PYDIR" in d5, (
+                f"MicroPython D: failed after {markers}: {d5!r}"
             )
             print("[PASS] 5. MicroPython open()/os.mkdir()/os.listdir() on D:")
 
