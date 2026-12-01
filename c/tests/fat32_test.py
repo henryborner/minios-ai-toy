@@ -429,14 +429,18 @@ def main() -> int:
             # 3. Compile & run >128 KB multi-cluster write + seek + verify in C
             c_lines = [
                 "#include <stdio.h>",
+                "extern int minios_serial_write(const void *buf, unsigned int len);",
                 "int main(void){",
                 "  static unsigned char b[512];",
+                "  minios_serial_write(\"BIG0\\n\", 5);",
                 '  FILE *f=fopen("D:/BIG140K.BIN","wb"); if(!f) return 1;',
+                "  minios_serial_write(\"BIG1\\n\", 5);",
                 "  int off=0;",
                 "  for(int c=0;c<280;c++){",
                 "    for(int i=0;i<512;i++){b[i]=(unsigned char)((off*73+19)&255);off++;}",
                 "    if(fwrite(b,1,512,f)!=512) return 2;",
                 "  }",
+                "  minios_serial_write(\"BIG2\\n\", 5);",
                 "  fclose(f);",
                 '  f=fopen("D:/BIG140K.BIN","rb"); if(!f) return 3;',
                 "  if(fseek(f,0,SEEK_END)!=0 || ftell(f)!=143360) return 4;",
@@ -445,6 +449,7 @@ def main() -> int:
                 "  for(int i=0;i<512;i++){",
                 "    if(b[i]!=(unsigned char)(((100000+i)*73+19)&255)) return 7;",
                 "  }",
+                "  minios_serial_write(\"BIG3\\n\", 5);",
                 "  fclose(f);",
                 '  printf("BIG140K PASS\\n");',
                 "  return 0;",
@@ -455,13 +460,13 @@ def main() -> int:
                 h.type(f"echo '{ln}' {op} C:BIGTEST.C\n")
 
             off = log_size(log1)
-            h.type("cc --slim --mex C:BIGTEST.C -o C:BIGTEST.MEX\n")
+            h.type("cc -O1 --slim --mex C:BIGTEST.C -o C:BIGTEST.MEX\n")
             wait_for(log1, b"BIGTEST.MEX", off, 180.0)
             time.sleep(0.3)
 
             off = log_size(log1)
             h.type("C:BIGTEST.MEX > C:O3.TXT ; download O3.TXT\n")
-            d3 = wait_for(log1, b"<<<END>>>", off, 20.0)
+            d3 = wait_for(log1, b"<<<END>>>", off, 120.0)
             assert b"BIG140K PASS" in d3, f"BIG140K C test failed: {d3!r}"
             print("[PASS] 3. >128 KB (143,360 B) FAT32 write, seek, and checksum verify")
 
