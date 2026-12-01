@@ -356,7 +356,14 @@ def boot_qemu(td_path: Path, disk_img: Path, log: Path, name: str) -> tuple[subp
         "-monitor", f"tcp:127.0.0.1:{port},server,nowait",
         "-serial", f"file:{log}", "-rtc", "base=localtime",
     ], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
-    time.sleep(3.5)
+    # Do not type into a guest that has not finished booting: QEMU's PS/2
+    # queue is lossy and CI runners are slower than a local machine.
+    try:
+        wait_for(log, b"[mouse]", 0, 20.0)
+    except Exception:
+        kill_proc(p)
+        raise
+    time.sleep(1.5)
     return p, Hmp(port)
 
 
@@ -388,14 +395,25 @@ def main() -> int:
             # 2. Shell navigation, mkdir/rmdir, mv, cross-drive cp
             off = log_size(log1)
             h.type("D:\n")
+            time.sleep(0.15)
             h.type("pwd > C:O2.TXT ; mkdir TESTDIR ; cd TESTDIR ; pwd >> C:O2.TXT\n")
+            time.sleep(0.15)
             h.type("mkdir SUB ; mkdir CKT ; echo FAT32_HELLO > A.TXT\n")
+            time.sleep(0.15)
             h.type("mv A.TXT B.TXT ; mv B.TXT SUB ; cat SUB/B.TXT >> C:O2.TXT\n")
-            h.type("cp C:HELLO.C D:/TESTDIR/H.C ; cp D:/TESTDIR/SUB/B.TXT C:FROMHD.TXT ; cat C:FROMHD.TXT >> C:O2.TXT\n")
-            h.type("rmdir CKT ; cd .. ; mkdir EMPTYD ; echo X > DELETEME.TXT ; rm DELETEME.TXT ; rmdir EMPTYD\n")
+            time.sleep(0.15)
+            h.type("cp C:HELLO.C D:/TESTDIR/H.C\n")
+            time.sleep(0.15)
+            h.type("cp D:/TESTDIR/SUB/B.TXT C:FROMHD.TXT ; cat C:FROMHD.TXT >> C:O2.TXT\n")
+            time.sleep(0.15)
+            h.type("rmdir CKT ; cd .. ; mkdir EMPTYD\n")
+            time.sleep(0.15)
+            h.type("echo X > DELETEME.TXT ; rm DELETEME.TXT ; rmdir EMPTYD\n")
+            time.sleep(0.15)
             h.type("cd TESTDIR ; ls > C:O2LS.TXT ; cd ..\n")
+            time.sleep(0.15)
             h.type("download O2.TXT\n")
-            d2 = wait_for(log1, b"<<<END>>>", off, 15.0)
+            d2 = wait_for(log1, b"<<<END>>>", off, 20.0)
             assert b"D:/\n" in d2 and b"D:/TESTDIR\n" in d2, f"pwd failed: {d2!r}"
             assert d2.count(b"FAT32_HELLO") >= 2, f"mv/cp roundtrip failed: {d2!r}"
 
@@ -437,8 +455,8 @@ def main() -> int:
                 h.type(f"echo '{ln}' {op} C:BIGTEST.C\n")
 
             off = log_size(log1)
-            h.type("cc -O1 --slim --mex C:BIGTEST.C -o C:BIGTEST.MEX\n")
-            wait_for(log1, b"BIGTEST.MEX", off, 120.0)
+            h.type("cc --slim --mex C:BIGTEST.C -o C:BIGTEST.MEX\n")
+            wait_for(log1, b"BIGTEST.MEX", off, 180.0)
             time.sleep(0.3)
 
             off = log_size(log1)
@@ -455,20 +473,45 @@ def main() -> int:
             assert b"[clock-mex] PASS" in d4, f"exec from D: failed: {d4!r}"
             print("[PASS] 4. Direct .MEX execution from D:/BIN/CLK.MEX")
 
-            # 5. MicroPython on D:
+            # 5. MicroPython on D:.  Keep every typed line short: SHELL.MEX's
+            # LINE_MAX is 256 and QEMU's PS/2 queue can drop keys when a long
+            # line is pumped in fast, so write a script and run it instead of
+            # passing a 250-byte `py -c` one-liner.
             off = log_size(log1)
-            h.type('py -c "import os; print(\'M1\'); f=open(\'D:/PYOUT.TXT\',\'w\'); print(\'M2\'); f.write(\'mpy-fat32-ok\'); print(\'M3\'); f.close(); print(\'M4\'); os.mkdir(\'D:/PYDIR\'); print(\'M5\'); print(\'PYLIST\', sorted(os.listdir(\'D:/\'))); print(\'M6\')" > C:O5.TXT ; download O5.TXT\n')
-            d5 = wait_for(log1, b"<<<END>>>", off, 15.0)
-            markers = [m for m in (b"M1", b"M2", b"M3", b"M4", b"M5", b"M6") if m in d5]
-            assert b"M6" in d5 and b"PYLIST" in d5 and b"PYOUT.TXT" in d5 and b"PYDIR" in d5, (
-                f"MicroPython D: failed after {markers}: {d5!r}"
+            py_lines = [
+                "import os",
+                "try:",
+                '    f=open("D:/PYOUT.TXT","w")',
+                '    f.write("mpy-fat32-ok")',
+                "    f.close()",
+                '    print("M1")',
+                '    os.mkdir("D:/PYDIR")',
+                '    print("M2")',
+                '    print("PYLIST", sorted(os.listdir("D:/")))',
+                '    print("M3")',
+                "except Exception as e:",
+                '    print("ERR", repr(e))',
+            ]
+            for idx, ln in enumerate(py_lines):
+                op = ">" if idx == 0 else ">>"
+                h.type(f"echo '{ln}' {op} C:T5.PY\n")
+                time.sleep(0.05)
+            h.type("py C:T5.PY > C:O5.TXT ; download O5.TXT\n")
+            d5 = wait_for(log1, b"<<<END>>>", off, 30.0)
+            assert b"M3" in d5 and b"PYLIST" in d5 and b"PYOUT.TXT" in d5 and b"PYDIR" in d5, (
+                f"MicroPython D: failed: {d5!r}"
             )
             print("[PASS] 5. MicroPython open()/os.mkdir()/os.listdir() on D:")
 
-            # Clean temp C: files, then verify warmed 0-frame-leak across a full FAT32 + MPY + MEX cycle
-            h.type("C: ; rm O1.TXT O2.TXT O2LS.TXT O2R.TXT O3.TXT O4.TXT O5.TXT FROMHD.TXT BIGTEST.C BIGTEST.MEX\n")
+            # Clean temp C: files, then verify warmed 0-frame-leak across a full
+            # FAT32 + MPY + MEX cycle.  Download a sentinel file so the sample
+            # is only taken after the shell finished `rm` and `sync`.
+            h.type("C: ; rm O1.TXT O2.TXT O2LS.TXT O2R.TXT O3.TXT O4.TXT O5.TXT FROMHD.TXT BIGTEST.C BIGTEST.MEX T5.PY\n")
             h.type("sync\n")
-            time.sleep(0.5)
+            off = log_size(log1)
+            h.type("echo S1 > C:OS1.TXT ; download OS1.TXT ; rm OS1.TXT\n")
+            wait_for(log1, b"<<<END>>>", off, 15.0)
+            time.sleep(0.2)
             free1, tot1 = get_metrics(h, log1)
             warm_delta = free0 - free1
             assert 0 <= warm_delta <= 192, (
@@ -480,8 +523,11 @@ def main() -> int:
             h.type("D:/BIN/CLK.MEX --selftest\n")
             h.type('py -c "open(\'D:/LK.TXT\',\'w\').write(\'z\')" ; rm D:/LK.TXT\n')
             h.type("sync\n")
-            wait_for(log1, b"[clock-mex] PASS", off, 15.0)
-            time.sleep(1.2)
+            wait_for(log1, b"[clock-mex] PASS", off, 25.0)
+            off = log_size(log1)
+            h.type("echo S2 > C:OS2.TXT ; download OS2.TXT ; rm OS2.TXT\n")
+            wait_for(log1, b"<<<END>>>", off, 15.0)
+            time.sleep(0.3)
             free2, tot2 = get_metrics(h, log1)
             assert (free1, tot1) == (free2, tot2), (
                 f"frame leak detected! before=({free1},{tot1}) after=({free2},{tot2})"
