@@ -18,7 +18,7 @@ Pipeline
    ``MiniOS-C.img``.  The boot sector, program pack, stage 2 and MiniFS stay
    byte-for-byte intact.
 5. Boot that private floppy in QEMU and verify:
-     * 640x480 VBE desktop, non-blank screendump,
+     * VBE desktop, non-blank screendump,
      * ``selftest`` -> ``[selftest] PASS``,
      * MicroPython Ring-3 marker over COM1,
      * Ring-3 ``CC.BIN`` compiles and runs ``HELLO.C`` inside the OS,
@@ -86,12 +86,13 @@ STUB_DST_MAX = 0x000F0000
 STUB_SCRATCH = 0x00200000
 STUB_SCRATCH_MAX = 0x00100000
 ALIGNED_SYMBOLS = (
-    "page_directory",
-    "page_table0",
+    "boot_pd0",
+    "boot_pt0",
     "page_table1",
     "direct_pt",
+    "kmap_pt",
     "task_kernel_pt",
-    "sched_safe_pd",
+    "sched_safe_pd0",
     "sched_safe_pt",
 )
 
@@ -180,11 +181,24 @@ def read_ppm(path: Path) -> tuple[int, int, bytes]:
     data = path.read_bytes()
     if not data.startswith(b"P6"):
         raise AssertionError(f"{path.name}: not a binary PPM (P6)")
-    parts = data.split(maxsplit=4)
-    if len(parts) < 5:
-        raise AssertionError(f"{path.name}: truncated PPM header")
-    width, height = int(parts[1]), int(parts[2])
-    pixels = parts[4]
+    # Parse the header by hand: bytes.split(None, 4) would eat a leading
+    # whitespace byte of the raster (the first pixel byte can be 0x09/0x0B
+    # and friends), leaving every 1024x768 dump one byte short.
+    white = b" \t\r\n\v\f"
+    pos = 2
+    fields: list[int] = []
+    while len(fields) < 3:
+        while pos < len(data) and data[pos] in white:
+            pos += 1
+        start = pos
+        while pos < len(data) and data[pos] not in white:
+            pos += 1
+        if start == pos:
+            raise AssertionError(f"{path.name}: truncated PPM header")
+        fields.append(int(data[start:pos]))
+    pos += 1  # exactly one whitespace byte separates maxval from the raster
+    width, height, _maxval = fields
+    pixels = data[pos:]
     need = width * height * 3
     if len(pixels) < need:
         raise AssertionError(
@@ -310,19 +324,115 @@ def stage_nasm_objects(td: Path) -> list[Path]:
     return objects
 
 
+# MiniCC lowers 64-bit variable shifts to the same `__ashldi3` /
+# `__lshrdi3` / `__ashrdi3` helpers clang does, and the real kernel links
+# those from its own runtime.  This boot harness links the kernel with
+# bare `ld.lld`, so it supplies equivalent i386 cdecl helpers: the caller
+# pushes the low/high value pair followed by the shift count, and the
+# result comes back in EDX:EAX.
+SHIFT_HELPERS_ASM = r"""; M17c test-only 64-bit shift helpers (i386 cdecl).
+        BITS 32
+        section .text
+
+; [esp] = ret, [esp+4] = value.lo, [esp+8] = value.hi, [esp+12] = count
+%macro LOAD64 0
+        mov     ecx, [esp+12]
+        mov     eax, [esp+4]
+        mov     edx, [esp+8]
+%endmacro
+
+        global __ashldi3
+__ashldi3:
+        LOAD64
+        test    ecx, ecx
+        jle     .done
+        cmp     ecx, 64
+        jge     .zero
+        cmp     ecx, 32
+        jb      .small
+        mov     edx, eax
+        xor     eax, eax
+        sub     ecx, 32
+        shl     edx, cl
+.done:
+        ret
+.zero:
+        xor     eax, eax
+        xor     edx, edx
+        ret
+.small:
+        shld    edx, eax, cl
+        shl     eax, cl
+        ret
+
+        global __lshrdi3
+__lshrdi3:
+        LOAD64
+        test    ecx, ecx
+        jle     .done
+        cmp     ecx, 64
+        jge     .zero
+        cmp     ecx, 32
+        jb      .small
+        mov     eax, edx
+        xor     edx, edx
+        sub     ecx, 32
+        shr     eax, cl
+.done:
+        ret
+.zero:
+        xor     eax, eax
+        xor     edx, edx
+        ret
+.small:
+        shrd    eax, edx, cl
+        shr     edx, cl
+        ret
+
+        global __ashrdi3
+__ashrdi3:
+        LOAD64
+        test    ecx, ecx
+        jle     .done
+        cmp     ecx, 64
+        jge     .sat
+        cmp     ecx, 32
+        jb      .small
+        mov     eax, edx
+        sar     edx, 31
+        sub     ecx, 32
+        sar     eax, cl
+.done:
+        ret
+.sat:
+        sar     edx, 31
+        mov     eax, edx
+        ret
+.small:
+        shrd    eax, edx, cl
+        sar     edx, cl
+        ret
+"""
+
+
 def link_minicc_kernel(td: Path, objects: dict[str, Path],
                        nasm_objects: list[Path]) -> tuple[Path, Path]:
     ld = find_tool(["ld.lld", "ld.lld.exe"],
                    [Path(r"C:\msys64\ucrt64\bin\ld.lld.exe")])
     objcopy = find_tool(["objcopy"],
                         [Path(r"C:\msys64\ucrt64\bin\objcopy.exe")])
+    nasm = find_tool(["nasm"], [ROOT / "tools" / "nasm-2.16.03" / "nasm.exe"])
+    helpers = td / "i64_helpers.o"
+    asm = td / "i64_helpers.asm"
+    asm.write_text(SHIFT_HELPERS_ASM, encoding="ascii")
+    run([nasm, "-f", "elf32", "-o", str(helpers), str(asm)])
     elf = td / "kernel_minicc.elf"
     bin_path = td / "kernel_minicc.bin"
     run([ld, "-m", "elf_i386", "-T", str(LINKER_LD), "--gc-sections",
          "-o", str(elf), *map(str, nasm_objects),
          str(objects["kernel"]), str(objects["umpz"]),
          str(objects["gui"]), str(objects["fdc"]),
-         str(objects["ata"]), str(objects["fat32"])])
+         str(objects["ata"]), str(objects["fat32"]), str(helpers)])
     run([objcopy, "-O", "binary", str(elf), str(bin_path)])
     return elf, bin_path
 
@@ -849,8 +959,27 @@ def qemu_alive(session: GuestSession, exc: BaseException) -> None:
 
 
 def guest_screendump(session: GuestSession, path: Path) -> None:
+    path.unlink(missing_ok=True)
     session.hmp.cmd("screendump " + path.as_posix())
-    time.sleep(0.5)
+    # HMP returns before QEMU has finished writing a multi-megabyte PPM;
+    # wait for the file size to settle so read_ppm never sees a torn image.
+    deadline = time.time() + 10.0
+    last_size = -1
+    stable = 0
+    while time.time() < deadline:
+        time.sleep(0.15)
+        try:
+            size = path.stat().st_size
+        except OSError:
+            size = -1
+        if size > 0 and size == last_size:
+            stable += 1
+            if stable >= 2:
+                return
+        else:
+            stable = 0
+        last_size = size
+    raise AssertionError(f"timed out waiting for screendump {path.name}")
 
 
 VBE_HANDOFF_MAGIC = 0x31454256   # "VBE1"
@@ -968,7 +1097,7 @@ def boot_vbe_and_verify(image: Path, td: Path) -> None:
         video = guest_video_handoff(session)
         if (video["magic"] != VBE_HANDOFF_MAGIC
                 or video["width"] < 640 or video["height"] < 480
-                or video["bpp"] != 8 or video["vbe_active"] != 1):
+                or video["bpp"] not in (8, 32) or video["vbe_active"] != 1):
             raise AssertionError(f"unexpected VBE handoff: {video}")
         print(f"[kernel-minicc] stage2 handoff: VBE1 {video['width']}x"
               f"{video['height']}x{video['bpp']} LFB=0x{video['lfb']:08x}")
@@ -1098,7 +1227,7 @@ def main() -> int:
 
         print("\nMINICC M17c PASS: the unmodified MiniOS kernel compiled by "
               "MiniCC booted in QEMU")
-        print("  640x480 VBE desktop + non-blank screen + selftest PASS")
+        print("  VBE desktop + non-blank screen + selftest PASS")
         print("  Ring-3 MicroPython (MPY.BIN) and self-hosted MiniCC "
               "(CC.BIN) both PASS")
         print("  warmed compile/exec cycle: 0 kernel frame leak")
