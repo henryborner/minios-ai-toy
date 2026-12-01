@@ -120,6 +120,25 @@ def wait_for(p: Path, token: bytes, offset: int, timeout: float = 25.0) -> bytes
     raise AssertionError(f"timed out waiting for {token!r}; got: {tail!r}")
 
 
+def wait_regex(p: Path, pattern: bytes, offset: int,
+               timeout: float = 25.0) -> bytes:
+    """Wait until the accumulating log matches a whole line.
+
+    QEMU appends serial bytes one at a time, so a token that only covers a
+    line prefix can be observed before the rest of the line has landed.
+    """
+    rx = re.compile(pattern)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        data = log_bytes(p)[offset:]
+        if rx.search(data):
+            return data
+        time.sleep(0.1)
+    tail = log_bytes(p)[offset:][-1000:]
+    raise AssertionError(
+        f"timed out waiting for /{pattern.decode('latin1')}/; got: {tail!r}")
+
+
 def get_metrics(h: Hmp, log: Path) -> tuple[int, int]:
     off = log_size(log)
     h.type("metrics\n")
@@ -256,7 +275,9 @@ def main() -> int:
 
             off = log_size(log)
             h.type("T.MEX\n")
-            out_rtc = wait_for(log, b"[rtc-clip]", off, 15.0).decode("latin1", errors="replace")
+            out_rtc = wait_regex(
+                log, rb"\[rtc-clip\] ok=\d+ yr=\d+ cg=\d+", off,
+                20.0).decode("latin1", errors="replace")
             assert "[rtc-clip] ok=1" in out_rtc, f"RTC/4KB clipboard check failed: {out_rtc!r}"
             print(f"[clock-term] 3/5 in-guest time() + 4 KB clipboard PASS: {out_rtc.strip()}")
 
@@ -308,7 +329,8 @@ def main() -> int:
 
             off = log_size(log)
             h.type("T.MEX d\n")
-            out_drag = wait_for(log, b"[dragclip]", off, 15.0).decode("latin1", errors="replace")
+            out_drag = wait_regex(log, rb"\[dragclip\] n=\d+", off,
+                                  20.0).decode("latin1", errors="replace")
             m_drag = re.search(r"\[dragclip\] n=(\d+)", out_drag)
             assert m_drag and int(m_drag.group(1)) > 260, f"drag-select >255B failed: {out_drag!r}"
             print(f"[clock-term] 4/5 scrollback + drag-select ({m_drag.group(1)} B) + Ctrl+Shift+V (350 B) PASS")
