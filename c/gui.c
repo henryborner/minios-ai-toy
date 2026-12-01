@@ -66,7 +66,7 @@
 #define MENU_W (UI_HI ? 232 : 120)
 #define MENU_ITEM_H (UI_HI ? 28 : 12)
 #define MENU_HDR_H (UI_HI ? 34 : 0)
-#define MENU_ITEMS 11
+#define MENU_ITEMS 12
 #define MENU_H (MENU_HDR_H + MENU_ITEMS * MENU_ITEM_H + (UI_HI ? 12 : 4))
 #define MENU_Y (TASKBAR_Y - MENU_H - (UI_HI ? 8 : 4))
 
@@ -102,8 +102,8 @@
 #define HIT_MIN_BASE 60000
 #define HIT_MAX_BASE 70000
 #define HIT_RESIZE_BASE 200000
-#define CANVAS_MAX_W 600
-#define CANVAS_MAX_H 420
+#define CANVAS_MAX_W 1024
+#define CANVAS_MAX_H 720
 
 struct console {
     int x, y, w, h;
@@ -2964,12 +2964,12 @@ static void draw_menu(void) {
         return;
     const char *items[MENU_ITEMS] = {
         "Terminal", "Files", "Editor", "Paint", "Python",
-        "Task Monitor", "Games", "Settings", "About MiniOS",
+        "Task Monitor", "Calculator", "Games", "Settings", "About MiniOS",
         "Reboot", "Shut Down"
     };
     static const u8 mcols[MENU_ITEMS] = {
         COL_DARK_WIN, 14, COL_ACCENT, 12, COL_ACCENT_HOV,
-        3, 2, COL_TEXT_SEC, COL_ACCENT, 6, 4
+        3, 9, 2, COL_TEXT_SEC, COL_ACCENT, 6, 4
     };
     if (UI_HI && desktop_theme == 3) {
         classic_bevel(MENU_X, MENU_Y, MENU_W, MENU_H, 0);
@@ -2981,7 +2981,7 @@ static void draw_menu(void) {
         text(MENU_X + 32, MENU_Y + 9, "MiniOS 2.0", 15);
         for (int i = 0; i < MENU_ITEMS; i++) {
             int iy = MENU_Y + MENU_HDR_H + 6 + i * MENU_ITEM_H;
-            if ((i == 7 || i == 9) && vbe_bpp == 32 && fb32) {
+            if ((i == 8 || i == 10) && vbe_bpp == 32 && fb32) {
                 fill_rect32(MENU_X + 8, iy - 2, MENU_W - 16, 1, 0x00808080u);
                 fill_rect32(MENU_X + 8, iy - 1, MENU_W - 16, 1, 0x00FFFFFFu);
             }
@@ -4563,14 +4563,26 @@ void gui_toggle_maximize(int id) {
         if (canvas_h > CANVAS_MAX_H) canvas_h = CANVAS_MAX_H;
         w->w = canvas_w + 4;
         w->h = canvas_h + TITLE_H + 2;
+        canvas_push_event(GUI_EV_RESIZE, 0, 0, 0, 0);
+        canvas_queue[(u8)((canvas_qhead + 31) & 31)].width = (u32)canvas_w;
+        canvas_queue[(u8)((canvas_qhead + 31) & 31)].height = (u32)canvas_h;
     }
     focus_window(id);
 }
 
 static void start_drag(int id, int x, int y) {
     snap_mode = 0;
-    if (wins[id].maximized)
+    if (wins[id].maximized) {
+        int old_w = wins[id].w;
         gui_toggle_maximize(id);
+        if (old_w > 0) {
+            wins[id].x = x - (x * wins[id].w) / old_w;
+            if (wins[id].x < 0) wins[id].x = 0;
+            if (wins[id].x + wins[id].w > scr_w)
+                wins[id].x = scr_w - wins[id].w;
+            wins[id].y = UI_TOP_Y;
+        }
+    }
     drag_win = id;
     drag_dx = x - wins[id].x;
     drag_dy = y - wins[id].y;
@@ -4814,10 +4826,11 @@ static void activate_hit(int hit) {
         else if (idx == 3) gui_shell_exec("paint");
         else if (idx == 4) gui_shell_exec("py");
         else if (idx == 5) gui_shell_exec("top -g");
-        else if (idx == 6) gui_shell_exec("snake");
-        else if (idx == 7) gui_shell_exec("settings");
-        else if (idx == 8) gui_shell_exec("settings about");
-        else if (idx == 9) {
+        else if (idx == 6) gui_shell_exec("calc");
+        else if (idx == 7) gui_shell_exec("snake");
+        else if (idx == 8) gui_shell_exec("settings");
+        else if (idx == 9) gui_shell_exec("settings about");
+        else if (idx == 10) {
             extern void machine_reboot(void);
             machine_reboot();
         } else {

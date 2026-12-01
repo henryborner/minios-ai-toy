@@ -1299,7 +1299,7 @@ static int resolve_external(struct stage *st, struct resolved_exec *rx) {
     /* MicroPython frozen tool shortcuts (migrated tools auto-resolve to .MEX) */
     const char *mod = NULL;
     const char *sub = NULL;
-    if (ci_eq(cmd, "calc")) { mod = "calc"; }
+    if (ci_eq(cmd, "calc") && argc > 1) { mod = "calc"; }
     else if (ci_eq(cmd, "demos") || ci_eq(cmd, "plot")) { mod = "demos"; }
     else if (ci_eq(cmd, "futil")) { mod = "futil"; }
     else if (ci_eq(cmd, "df")) { mod = "futil"; sub = "df"; }
