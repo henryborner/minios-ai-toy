@@ -14,7 +14,7 @@
 
 #include "rt_syscall.h"
 
-static void rt_norm_path(const char *in, char out[16]);
+static void rt_norm_path(const char *in, char *out, size_t cap);
 
 #define RT_FD_BASE 3
 
@@ -419,9 +419,9 @@ FILE *fopen(const char *path, const char *mode) {
     if (mode[0] == 'w') {
         for (const char *p = mode + 1; *p; p++) {
             if (*p == 'x') {
-                char name[16];
+                char name[128];
                 struct minios_stat st;
-                rt_norm_path(path, name);
+                rt_norm_path(path, name, sizeof(name));
                 if (name[0] && sys_stat_file(name, &st) == 0) {
                     errno = EEXIST;
                     return NULL;
@@ -543,16 +543,16 @@ int remove(const char *path) {
 }
 
 int rename(const char *oldpath, const char *newpath) {
-    char on[16];
-    char nn[16];
+    char on[128];
+    char nn[128];
     struct minios_stat st;
     char buf[128];
     int in;
     int out;
     long left;
 
-    rt_norm_path(oldpath, on);
-    rt_norm_path(newpath, nn);
+    rt_norm_path(oldpath, on, sizeof(on));
+    rt_norm_path(newpath, nn, sizeof(nn));
     if (!on[0] || !nn[0])
         return -1;
     if (strcmp(on, nn) == 0) {
@@ -626,15 +626,49 @@ void rt_fini(void) {
 }
 
 /* ------------------------------------------------------------------------- */
-/* Flat MiniOS path normalization: strip leading '/' and "./", take the last */
-/* path component, uppercase, max 15 characters.                             */
+/* MiniOS path normalization: keep uppercase D:/... paths intact (up to      */
+/* cap-1 bytes) while normalizing C:/ and bare paths to 15-char flat names.  */
 /* ------------------------------------------------------------------------- */
 
-static void rt_norm_path(const char *in, char out[16]) {
-    int n = 0;
-    if (!in) {
-        out[0] = 0;
+static void rt_norm_path(const char *in, char *out, size_t cap) {
+    size_t n = 0;
+    if (!in || cap == 0) {
+        if (cap)
+            out[0] = 0;
         return;
+    }
+
+    if ((in[0] == 'D' || in[0] == 'd') && in[1] == ':') {
+        const char *p = in + 2;
+        while (*p == '/' || *p == '\\')
+            p++;
+        if (cap < 4) {
+            out[0] = 0;
+            return;
+        }
+        out[n++] = 'D';
+        out[n++] = ':';
+        out[n++] = '/';
+        while (*p && n + 1 < cap) {
+            char c = *p++;
+            if (c == '\\')
+                c = '/';
+            if (c == '/' && n > 3 && out[n - 1] == '/')
+                continue;
+            if (c >= 'a' && c <= 'z')
+                c = (char)(c - 'a' + 'A');
+            out[n++] = c;
+        }
+        while (n > 3 && out[n - 1] == '/')
+            n--;
+        out[n] = 0;
+        return;
+    }
+
+    if ((in[0] == 'C' || in[0] == 'c') && in[1] == ':') {
+        in += 2;
+        while (*in == '/' || *in == '\\')
+            in++;
     }
 
     while (*in == '/' || (in[0] == '.' && in[1] == '/')) {
@@ -652,7 +686,7 @@ static void rt_norm_path(const char *in, char out[16]) {
     while (base[0] == '.' && base[1] == '/')
         base += 2;
 
-    while (*base && n < 15) {
+    while (*base && n < 15 && n + 1 < cap) {
         char c = *base++;
         if (c >= 'a' && c <= 'z')
             c = (char)(c - 'a' + 'A');
@@ -666,8 +700,8 @@ static void rt_norm_path(const char *in, char out[16]) {
 /* ------------------------------------------------------------------------- */
 
 int open(const char *path, int flags, ...) {
-    char name[16];
-    rt_norm_path(path, name);
+    char name[128];
+    rt_norm_path(path, name, sizeof(name));
     if (!name[0])
         return -1;
     int fd = sys_open_ex(name, (uint32_t)flags);
@@ -722,8 +756,8 @@ off_t lseek(int fd, off_t offset, int whence) {
 }
 
 int unlink(const char *path) {
-    char name[16];
-    rt_norm_path(path, name);
+    char name[128];
+    rt_norm_path(path, name, sizeof(name));
     if (!name[0])
         return -1;
     return sys_unlink(name) < 0 ? -1 : 0;

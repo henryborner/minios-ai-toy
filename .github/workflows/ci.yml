@@ -10,7 +10,7 @@ on:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 30
 
     steps:
       - name: Checkout repository
@@ -64,6 +64,12 @@ jobs:
 
       - name: Run Phase 4 native .MEX regression suite
         run: python3 c/tests/tools_mex_test.py
+
+      - name: Run RTC clock, scrollback, and clipboard suite
+        run: python3 c/tests/clock_term_test.py
+
+      - name: Run ATA/FAT32 disk suite
+        run: python3 c/tests/fat32_test.py
 
       - name: Convert QEMU screenshots to PNG
         if: always()

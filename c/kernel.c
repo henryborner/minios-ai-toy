@@ -13,6 +13,8 @@
 #define SYS_ARG3(f) (((u32 *)(f))[5]) /* EDX */
 #define SYS_RET(f)  (((u32 *)(f))[7]) /* EAX */
 #include "fdc.h"
+#include "ata.h"
+#include "fat32.h"
 #include "umpz.h"
 
 typedef unsigned char  u8;
@@ -61,6 +63,39 @@ static void irq_restore_flags(u32 flags);
 void serial_u32(u32 v);
 int kernel_fdc_lock(void);
 void kernel_fdc_unlock(void);
+int kernel_ata_lock(void);
+void kernel_ata_unlock(void);
+static int is_hd_path(const char *s) {
+    return s && (s[0] == 'D' || s[0] == 'd') && s[1] == ':';
+}
+static const char *strip_c_drive(const char *s) {
+    if (s && (s[0] == 'C' || s[0] == 'c') && s[1] == ':') {
+        s += 2;
+        while (*s == '/' || *s == '\\')
+            s++;
+    }
+    return s;
+}
+static const char *path_basename(const char *s) {
+    if (!s)
+        return "";
+    const char *base = s;
+    for (const char *p = s; *p; p++) {
+        if (*p == '/' || *p == '\\' || *p == ':')
+            base = p + 1;
+    }
+    return base;
+}
+static void copy_cstr(const char *src, char *dst, u32 cap) {
+    u32 i = 0;
+    if (src) {
+        while (i + 1 < cap && src[i]) {
+            dst[i] = src[i];
+            i++;
+        }
+    }
+    dst[i] = 0;
+}
 #define SIGINT       1u
 #define SIGTERM      2u
 #define SIGSTOP      4u
@@ -85,20 +120,20 @@ static u8 heap[64 * 1024];
 
 void *kernel_alloc_pages_zero(u32 pages);
 void kernel_free_pages_ptr(void *p, u32 pages);
-#define KBD_BUF_SIZE 128u
-#define KBD_BUF_MASK 127u
+#define KBD_BUF_SIZE 4096u
+#define KBD_BUF_MASK 4095u
 static volatile u8 (*kbd_buf)[KBD_BUF_SIZE];
-static volatile u8 *kbd_head, *kbd_tail;
+static volatile u16 *kbd_head, *kbd_tail;
 static int kbd_console_count;
 
 int kernel_kbd_resize(int n) {
     if (n <= kbd_console_count)
         return 1;
     u32 buf_pages = ((u32)n * KBD_BUF_SIZE + 4095u) / 4096u;
-    u32 vec_pages = ((u32)n + 4095u) / 4096u;
+    u32 vec_pages = ((u32)n * (u32)sizeof(u16) + 4095u) / 4096u;
     volatile u8 (*nb)[KBD_BUF_SIZE] = (volatile u8 (*)[KBD_BUF_SIZE])kernel_alloc_pages_zero(buf_pages);
-    volatile u8 *nh = (volatile u8 *)kernel_alloc_pages_zero(vec_pages);
-    volatile u8 *nt = (volatile u8 *)kernel_alloc_pages_zero(vec_pages);
+    volatile u16 *nh = (volatile u16 *)kernel_alloc_pages_zero(vec_pages);
+    volatile u16 *nt = (volatile u16 *)kernel_alloc_pages_zero(vec_pages);
     if (!nb || !nh || !nt) {
         if (nb) kernel_free_pages_ptr((void *)nb, buf_pages);
         if (nh) kernel_free_pages_ptr((void *)nh, vec_pages);
@@ -109,8 +144,8 @@ int kernel_kbd_resize(int n) {
     __asm__ __volatile__("pushf; pop %0; cli" : "=r"(flags));
     int old = kbd_console_count;
     volatile u8 (*ob)[KBD_BUF_SIZE] = kbd_buf;
-    volatile u8 *oh = kbd_head;
-    volatile u8 *ot = kbd_tail;
+    volatile u16 *oh = kbd_head;
+    volatile u16 *ot = kbd_tail;
     for (int i = 0; i < n; i++) {
         nh[i] = nt[i] = 0;
         for (u32 j = 0; j < KBD_BUF_SIZE; j++)
@@ -129,9 +164,10 @@ int kernel_kbd_resize(int n) {
     kbd_tail = nt;
     kbd_console_count = n;
     if (ob) {
+        u32 old_vec_pages = ((u32)old * (u32)sizeof(u16) + 4095u) / 4096u;
         kernel_free_pages_ptr((void *)ob, ((u32)old * KBD_BUF_SIZE + 4095u) / 4096u);
-        kernel_free_pages_ptr((void *)oh, ((u32)old + 4095u) / 4096u);
-        kernel_free_pages_ptr((void *)ot, ((u32)old + 4095u) / 4096u);
+        kernel_free_pages_ptr((void *)oh, old_vec_pages);
+        kernel_free_pages_ptr((void *)ot, old_vec_pages);
     }
     irq_restore_flags(flags);
     return 1;
@@ -277,6 +313,91 @@ void machine_shutdown(void) {
     outw(0xB004, 0x2000);
     outw(0x4004, 0x3400);
     machine_halt();
+}
+
+static u8 rtc_cmos_read(u8 reg) {
+    outb(0x70, (u8)(0x80u | reg));
+    return inb(0x71);
+}
+
+static u8 rtc_bcd_to_bin(u8 v) {
+    return (u8)(((v >> 4) * 10u) + (v & 0x0Fu));
+}
+
+void kernel_rtc_read(struct kernel_rtc *out) {
+    if (!out)
+        return;
+    u8 sec = 0, min = 0, hour = 0, day = 1, mon = 1, yr = 0, cent = 20, regb = 0;
+    for (int retry = 0; retry < 8; retry++) {
+        for (int wait = 0; wait < 10000; wait++) {
+            if (!(rtc_cmos_read(0x0Au) & 0x80u))
+                break;
+        }
+        u8 s1 = rtc_cmos_read(0x00u);
+        u8 m1 = rtc_cmos_read(0x02u);
+        u8 h1 = rtc_cmos_read(0x04u);
+        u8 d1 = rtc_cmos_read(0x07u);
+        u8 mo1 = rtc_cmos_read(0x08u);
+        u8 y1 = rtc_cmos_read(0x09u);
+        u8 c1 = rtc_cmos_read(0x32u);
+        u8 b1 = rtc_cmos_read(0x0Bu);
+
+        for (int wait = 0; wait < 10000; wait++) {
+            if (!(rtc_cmos_read(0x0Au) & 0x80u))
+                break;
+        }
+        sec = rtc_cmos_read(0x00u);
+        min = rtc_cmos_read(0x02u);
+        hour = rtc_cmos_read(0x04u);
+        day = rtc_cmos_read(0x07u);
+        mon = rtc_cmos_read(0x08u);
+        yr = rtc_cmos_read(0x09u);
+        cent = rtc_cmos_read(0x32u);
+        regb = rtc_cmos_read(0x0Bu);
+        if (sec == s1 && min == m1 && hour == h1 && day == d1 &&
+            mon == mo1 && yr == y1 && cent == c1 && regb == b1)
+            break;
+    }
+    u8 pm = (u8)(hour & 0x80u);
+    hour &= 0x7Fu;
+    if (!(regb & 0x04u)) {
+        sec = rtc_bcd_to_bin(sec);
+        min = rtc_bcd_to_bin(min);
+        hour = rtc_bcd_to_bin(hour);
+        day = rtc_bcd_to_bin(day);
+        mon = rtc_bcd_to_bin(mon);
+        yr = rtc_bcd_to_bin(yr);
+        cent = rtc_bcd_to_bin(cent);
+    }
+    if (!(regb & 0x02u)) {
+        if (pm && hour < 12u)
+            hour = (u8)(hour + 12u);
+        else if (!pm && hour == 12u)
+            hour = 0u;
+    }
+    if (cent < 19u || cent > 99u)
+        cent = 20u;
+    if (yr > 99u)
+        yr = (u8)(yr % 100u);
+    if (mon < 1u) mon = 1u;
+    if (mon > 12u) mon = 12u;
+    if (day < 1u) day = 1u;
+    if (day > 31u) day = 31u;
+    if (hour > 23u) hour = 23u;
+    if (min > 59u) min = 59u;
+    if (sec > 59u) sec = 59u;
+
+    u16 full_year = (u16)((u16)cent * 100u + (u16)yr);
+    static const u8 t[12] = {0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4};
+    int y = (int)full_year - (mon < 3u ? 1 : 0);
+    out->year = full_year;
+    out->month = mon;
+    out->day = day;
+    out->hour = hour;
+    out->minute = min;
+    out->second = sec;
+    out->wday = (u8)((y + y / 4 - y / 100 + y / 400 + t[mon - 1] + day) % 7);
+    out->_pad = 0;
 }
 
 void *kmalloc(u32 size) {
@@ -550,7 +671,7 @@ void kernel_kbd_inject(int cid, const char *s) {
         return;
     u32 flags = irq_save_flags();
     while (*s) {
-        u8 next = (u8)((kbd_head[cid] + 1u) & KBD_BUF_MASK);
+        u16 next = (u16)((kbd_head[cid] + 1u) & KBD_BUF_MASK);
         if (next == kbd_tail[cid])
             break;
         kbd_buf[cid][kbd_head[cid]] = (u8)*s++;
@@ -570,12 +691,13 @@ static void kbd_push(u8 ch) {
         return;
     if (ch == 3)
         task_signal_console(c, SIGINT);
-    u8 next = (u8)((kbd_head[c] + 1u) & KBD_BUF_MASK);
+    u16 next = (u16)((kbd_head[c] + 1u) & KBD_BUF_MASK);
     if (next != kbd_tail[c]) {
         kbd_buf[c][kbd_head[c]] = ch;
         kbd_head[c] = next;
     }
     wake_kbd_tasks(c);
+    gui_console_on_input(c);
 }
 
 #define KEY_UP      0xF7
@@ -672,9 +794,13 @@ static void keyboard_scancode(u8 sc) {
         else if (sc == 0x47) kbd_push(KEY_HOME);
         else if (sc == 0x4F) kbd_push(KEY_END);
         else if (sc == 0x53) kbd_push(KEY_DEL);
-        else if (sc == 0x49) kbd_push(KEY_PGUP);
-        else if (sc == 0x51) kbd_push(KEY_PGDN);
-        else if (sc == 0x52) kbd_push(KEY_INSERT);
+        else if (sc == 0x49) {
+            if (!gui_canvas_keyboard() && shift_down) { gui_special_pending = 15; return; }
+            kbd_push(KEY_PGUP);
+        } else if (sc == 0x51) {
+            if (!gui_canvas_keyboard() && shift_down) { gui_special_pending = 16; return; }
+            kbd_push(KEY_PGDN);
+        } else if (sc == 0x52) kbd_push(KEY_INSERT);
         return;
     }
     if (sc & 0x80) {
@@ -757,14 +883,20 @@ static void keyboard_scancode(u8 sc) {
         } else {
             if (sc == 0x47) kbd_push(KEY_HOME);
             else if (sc == 0x48) kbd_push(KEY_UP);
-            else if (sc == 0x49) kbd_push(KEY_PGUP);
+            else if (sc == 0x49) {
+                if (!gui_canvas_keyboard() && shift_down) { gui_special_pending = 15; return; }
+                kbd_push(KEY_PGUP);
+            }
             else if (sc == 0x4A) kbd_push('-');
             else if (sc == 0x4B) kbd_push(KEY_LEFT);
             else if (sc == 0x4D) kbd_push(KEY_RIGHT);
             else if (sc == 0x4E) kbd_push('+');
             else if (sc == 0x4F) kbd_push(KEY_END);
             else if (sc == 0x50) kbd_push(KEY_DOWN);
-            else if (sc == 0x51) kbd_push(KEY_PGDN);
+            else if (sc == 0x51) {
+                if (!gui_canvas_keyboard() && shift_down) { gui_special_pending = 16; return; }
+                kbd_push(KEY_PGDN);
+            }
             else if (sc == 0x52) kbd_push(KEY_INSERT);
             else if (sc == 0x53) kbd_push(KEY_DEL);
         }
@@ -794,6 +926,14 @@ static void keyboard_scancode(u8 sc) {
         return;
     char ch = base;
     if (ctrl_down) {
+        if (!gui_canvas_keyboard() && shift_down && base == 'c') {
+            gui_special_pending = 17;
+            return;
+        }
+        if (!gui_canvas_keyboard() && shift_down && base == 'v') {
+            gui_special_pending = 18;
+            return;
+        }
         if (base >= 'a' && base <= 'z') {
             kbd_push((u8)(base - 'a' + 1));
             return;
@@ -973,7 +1113,7 @@ static void gui_poll_runtime(void) {
         (gui_runtime_keyboard_wanted() || !console_has_live_task(cid))) {
         while (kbd_tail[cid] != kbd_head[cid]) {
             u8 ch = kbd_buf[cid][kbd_tail[cid]];
-            kbd_tail[cid] = (u8)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
+            kbd_tail[cid] = (u16)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
             gui_key((char)ch);
             changed = 1;
         }
@@ -1527,6 +1667,14 @@ static int fs_load_file_to_locked(const char *name, u8 *dst, u32 max, u32 *out_s
 }
 
 static int fs_load_file_to_raw(const char *name, u8 *dst, u32 max, u32 *out_size) {
+    if (is_hd_path(name)) {
+        if (!kernel_ata_lock())
+            return 0;
+        int r = fat32_load_file_to(name, dst, max, out_size);
+        kernel_ata_unlock();
+        return r;
+    }
+    name = strip_c_drive(name);
     if (!kernel_fdc_lock())
         return 0;
     int r = fs_load_file_to_locked(name, dst, max, out_size);
@@ -1691,6 +1839,7 @@ struct task {
     u8 wait_kbd;
     u8 wait_fdc;
     u8 wait_fdc_lock;
+    u8 wait_ata_lock;
     u8 wait_pipe_write;
     u8 pipe_w_id;
     u8 pipe_r_id;
@@ -1742,7 +1891,7 @@ static int module_getchar(void) {
             cid = 0;
         while (kbd_tail[cid] != kbd_head[cid]) {
             u8 ch = kbd_buf[cid][kbd_tail[cid]];
-            kbd_tail[cid] = (u8)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
+            kbd_tail[cid] = (u16)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
             if (ch >= 0xF1 && ch <= 0xF6)
                 continue;
             if (ch == KEY_PGUP || ch == KEY_PGDN)
@@ -1905,6 +2054,70 @@ void kernel_fdc_release_owner(int slot) {
     irq_restore_flags(flags);
 }
 
+static int ata_lock_owner = -1;
+static int ata_lock_depth;
+
+static void wake_ata_lock_waiter(void) {
+    for (int t = 0; t < task_cap; t++) {
+        if (tasks[t].state == TASK_BLOCKED && tasks[t].wait_ata_lock) {
+            tasks[t].wait_ata_lock = 0;
+            tasks[t].state = TASK_READY;
+            break;
+        }
+    }
+}
+
+int kernel_ata_lock(void) {
+    if (current_task < 0 || current_task >= task_cap)
+        return 0;
+    for (;;) {
+        u32 flags = irq_save_flags();
+        if (ata_lock_owner < 0 || ata_lock_owner == current_task) {
+            ata_lock_owner = current_task;
+            ata_lock_depth++;
+            irq_restore_flags(flags);
+            return 1;
+        }
+        tasks[current_task].wait_ata_lock = 1;
+        tasks[current_task].state = TASK_BLOCKED;
+        if (!sched_block_current()) {
+            tasks[current_task].wait_ata_lock = 0;
+            tasks[current_task].state = TASK_READY;
+            irq_restore_flags(flags);
+            if (current_task == 0) {
+                __asm__ __volatile__("sti");
+                __asm__ __volatile__("pause");
+                continue;
+            }
+            return 0;
+        }
+        irq_restore_flags(flags);
+    }
+}
+
+void kernel_ata_unlock(void) {
+    u32 flags = irq_save_flags();
+    if (ata_lock_owner == current_task) {
+        if (ata_lock_depth > 0)
+            ata_lock_depth--;
+        if (ata_lock_depth == 0) {
+            ata_lock_owner = -1;
+            wake_ata_lock_waiter();
+        }
+    }
+    irq_restore_flags(flags);
+}
+
+static void kernel_ata_release_owner(int slot) {
+    u32 flags = irq_save_flags();
+    if (ata_lock_owner == slot) {
+        ata_lock_owner = -1;
+        ata_lock_depth = 0;
+        wake_ata_lock_waiter();
+    }
+    irq_restore_flags(flags);
+}
+
 int kernel_fdc_wait(int ms) {
     if (!scheduler_active || current_task < 0 || current_task >= task_cap)
         return 0;
@@ -1995,7 +2208,7 @@ static int console_has_live_task(int cid) {
 #define MAX_FDS 32
 struct fd_entry {
     u8 used;
-    u8 kind;            /* 0 = MiniFS read-only, 1 = RAMFS */
+    u8 kind;            /* 0 = MiniFS read-only, 1 = RAMFS, 2 = FAT32 */
     u8 writable;
     u8 append;
     u8 ram_index;
@@ -2003,7 +2216,10 @@ struct fd_entry {
     u32 size;
     u32 offset;
     char name[16];
+    struct fat32_file fat;
 };
+_Static_assert(sizeof(struct fd_entry) * MAX_FDS <= 4096,
+               "FD table must fit in one 4 KB page");
 
 
 #define RAMFILE_INIT_CAP 32
@@ -2518,6 +2734,7 @@ static void __attribute__((unused)) task_clear_all(void) {
         tasks[t].wait_kbd = 0;
         tasks[t].wait_fdc = 0;
         tasks[t].wait_fdc_lock = 0;
+        tasks[t].wait_ata_lock = 0;
         tasks[t].kesp = 0;
         tasks[t].tf = 0;
         tasks[t].shared_ro = 0;
@@ -2895,6 +3112,7 @@ static int task_create(const char *name, const u8 *src, const u8 *end) {
     tasks[slot].wait_kbd = 0;
     tasks[slot].wait_fdc = 0;
     tasks[slot].wait_fdc_lock = 0;
+    tasks[slot].wait_ata_lock = 0;
     fpu_task_default(tasks[slot].fpu);
     task_set_name(slot, name);
     last_created_slot = slot;
@@ -3096,6 +3314,7 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
     tasks[slot].wait_kbd = 0;
     tasks[slot].wait_fdc = 0;
     tasks[slot].wait_fdc_lock = 0;
+    tasks[slot].wait_ata_lock = 0;
     fpu_task_default(tasks[slot].fpu);
     for (int f = 0; f < MAX_FDS; f++)
         tasks[slot].fds[f].used = 0;
@@ -3274,6 +3493,14 @@ static void task_free_frames(int slot) {
         fs_snapshot_busy = 0;
     }
     kernel_fdc_release_owner(slot);
+    kernel_ata_release_owner(slot);
+    if (ata_lock_owner < 0 && fat32_mounted() && tasks[slot].fds) {
+        for (int f = 0; f < MAX_FDS; f++) {
+            if (tasks[slot].fds[f].used && tasks[slot].fds[f].kind == 2 &&
+                tasks[slot].fds[f].fat.dirty)
+                (void)fat32_close(&tasks[slot].fds[f].fat);
+        }
+    }
     pipe_release_task(slot);
     if (tasks[slot].shared_ro >= 1 &&
         tasks[slot].shared_ro <= SHARED_RO_SLOTS) {
@@ -4093,6 +4320,7 @@ static int task_create_staged(const char *name, u32 size, int *out_big,
     u32 st = BIG_USER_STACK + BIG_STACK_SIZE;
     int slot = -1;
 
+    const char *base_name = path_basename(name);
     if (image_is_mex1(base, size)) {
         struct mex1_header *mx = (struct mex1_header *)base;
         if (!mex1_header_ok(mx, size)) {
@@ -4101,7 +4329,7 @@ static int task_create_staged(const char *name, u32 size, int *out_big,
             else
                 gui_sys_print("[mex] bad header.\n");
         } else {
-            slot = task_create_big_ex(staged_task_name(mx, name),
+            slot = task_create_big_ex(staged_task_name(mx, base_name),
                                       base + mx->header_size,
                                       mx->image_size, mx->bss_size,
                                       mx->entry_offset, mx->ro_size);
@@ -4111,12 +4339,12 @@ static int task_create_staged(const char *name, u32 size, int *out_big,
         if (!ump1_header_ok(h, size)) {
             gui_sys_print("[user-mod] bad UMP1 header.\n");
         } else {
-            slot = task_create_big(name, h->image_size, h->bss_size,
+            slot = task_create_big(base_name, h->image_size, h->bss_size,
                                    h->entry_offset);
         }
     } else if (size <= FS_MAX_FILE) {
         big = 0;
-        slot = task_create(name, base, base + size);
+        slot = task_create(base_name, base, base + size);
         if (slot >= 0) {
             sb = tasks[slot].stack_va;
             st = tasks[slot].stack_va + tasks[slot].stack_pages * 0x1000u;
@@ -4144,8 +4372,10 @@ static int name_is_py(const char *name) {
 static int task_spawn_user(const char *name) {
     if (!scheduler_active || current_task < 0 || current_task >= task_cap)
         return 0;
-    if (name_is_py(name)) {
-        const char *argv[2] = { "py", name };
+    char kpath[128];
+    copy_cstr(name, kpath, sizeof(kpath));
+    if (name_is_py(kpath)) {
+        const char *argv[2] = { "py", kpath };
         int ok = run_user_module_ex("MPY.BIN", 2, argv);
         __asm__ __volatile__("cli");
         if (!ok)
@@ -4161,13 +4391,13 @@ static int task_spawn_user(const char *name) {
     int child = -1;
     u8 *base = (u8 *)BIG_CODE_PHYS;
     __asm__ __volatile__("sti");
-    int ok = vfs_load_file_to(name, base, BIG_CODE_MAX, &size, 0);
+    int ok = vfs_load_file_to(kpath, base, BIG_CODE_MAX, &size, 0);
     __asm__ __volatile__("cli");
     if (!ok || size == 0)
         return 0;
     int big;
     u32 sb, st;
-    child = task_create_staged(name, size, &big, &sb, &st);
+    child = task_create_staged(kpath, size, &big, &sb, &st);
     if (child < 0)
         return 0;
     tasks[child].parent_pid = tasks[current_task].pid;
@@ -4490,26 +4720,38 @@ static int warm_cache_eligible(const char *name) {
 static int stage_module_for_spawn(const char *name, u32 *out_size) {
     u32 size = 0;
     int from_ramfs = 0;
-    if (ramfile_find(name) >= 0) {
+    char kpath[128];
+    copy_cstr(name, kpath, sizeof(kpath));
+    if (is_hd_path(kpath)) {
         __asm__ __volatile__("sti");
-        int ok = ramfs_load_file_to(name, (u8 *)BIG_CODE_PHYS, BIG_CODE_MAX, &size);
+        int ok = fs_load_file_to(kpath, (u8 *)BIG_CODE_PHYS, BIG_CODE_MAX, &size);
+        __asm__ __volatile__("cli");
+        if (!ok || size == 0)
+            return 0;
+        *out_size = size;
+        return 1;
+    }
+    const char *cname = strip_c_drive(kpath);
+    if (ramfile_find(cname) >= 0) {
+        __asm__ __volatile__("sti");
+        int ok = ramfs_load_file_to(cname, (u8 *)BIG_CODE_PHYS, BIG_CODE_MAX, &size);
         __asm__ __volatile__("cli");
         if (!ok || size == 0)
             return 0;
         from_ramfs = 1;
     } else {
-        int cache = warm_find(name);
+        int cache = warm_find(cname);
         if (cache >= 0) {
             size = warm_modules[cache].size;
             warm_copy(cache, size);
         } else {
             __asm__ __volatile__("sti");
-            int ok = fs_load_file_to(name, (u8 *)BIG_CODE_PHYS, BIG_CODE_MAX, &size);
+            int ok = fs_load_file_to(cname, (u8 *)BIG_CODE_PHYS, BIG_CODE_MAX, &size);
             __asm__ __volatile__("cli");
             if (!ok || size == 0)
                 return 0;
-            if (!from_ramfs && warm_cache_eligible(name))
-                warm_store(name, size);
+            if (!from_ramfs && warm_cache_eligible(cname))
+                warm_store(cname, size);
         }
     }
     *out_size = size;
@@ -5188,6 +5430,9 @@ static int vfs_load_file_to(const char *name, u8 *dst, u32 max, u32 *out_size,
                             int *out_from_ramfs) {
     if (out_from_ramfs)
         *out_from_ramfs = 0;
+    if (is_hd_path(name))
+        return fs_load_file_to(name, dst, max, out_size);
+    name = strip_c_drive(name);
     if (ramfile_find(name) >= 0) {
         if (!ramfs_load_file_to(name, dst, max, out_size))
             return 0;
@@ -5202,6 +5447,15 @@ static int vfs_load_file_to(const char *name, u8 *dst, u32 max, u32 *out_size,
 int vfs_file_exists(const char *name) {
     if (!name || !name[0])
         return 0;
+    if (is_hd_path(name)) {
+        if (!kernel_ata_lock())
+            return 0;
+        unsigned int sz = 0, kind = 0;
+        int ok = (fat32_stat(name, &sz, &kind) == 0 && kind == FAT32_KIND_FILE);
+        kernel_ata_unlock();
+        return ok;
+    }
+    name = strip_c_drive(name);
     if (ramfile_find(name) >= 0)
         return 1;
     if (!kernel_fdc_lock())
@@ -6165,9 +6419,40 @@ void list_ram_files(void) {
         gui_sys_print("\x1b[90m[ramfs] empty.\x1b[0m\n");
 }
 
+static int fd_alloc_slot(void);
+
 static int fd_open(const char *name) {
     if (current_task < 0 || current_task >= task_cap || !tasks[current_task].fds)
         return -1;
+    char kpath[128];
+    copy_cstr(name, kpath, sizeof(kpath));
+    if (is_hd_path(kpath)) {
+        struct fat32_file tmp;
+        __asm__ __volatile__("sti");
+        int locked = kernel_ata_lock();
+        int rc = locked ? fat32_open(kpath, 0u, &tmp) : -1;
+        if (locked)
+            kernel_ata_unlock();
+        __asm__ __volatile__("cli");
+        if (rc != 0)
+            return -1;
+        int f = fd_alloc_slot();
+        if (f < 0)
+            return -1;
+        struct fd_entry *e = &tasks[current_task].fds[f];
+        e->used = 1;
+        e->kind = 2;
+        e->writable = 0;
+        e->append = 0;
+        e->ram_index = 0;
+        e->start_lba = 0;
+        e->size = tmp.size;
+        e->offset = 0;
+        e->fat = tmp;
+        copy_cstr(path_basename(kpath), e->name, sizeof(e->name));
+        return f + 1;
+    }
+    name = strip_c_drive(kpath);
     __asm__ __volatile__("sti");
     if (!kernel_fdc_lock()) {
         __asm__ __volatile__("cli");
@@ -6232,6 +6517,19 @@ static int fd_read(int fd, u8 *buf, u32 len) {
         f->size = r->size;
         return (int)n;
     }
+    if (f->kind == 2) {
+        __asm__ __volatile__("sti");
+        if (!kernel_ata_lock()) {
+            __asm__ __volatile__("cli");
+            return -1;
+        }
+        int r = fat32_read(&f->fat, buf, len);
+        f->offset = f->fat.offset;
+        f->size = f->fat.size;
+        kernel_ata_unlock();
+        __asm__ __volatile__("cli");
+        return r;
+    }
     u32 done = 0;
     __asm__ __volatile__("sti");
     if (!kernel_fdc_lock()) {
@@ -6279,6 +6577,35 @@ static int fd_alloc_slot(void) {
 static int fd_open_ex(const char *name, u32 flags) {
     if (current_task < 0 || current_task >= task_cap || !tasks[current_task].fds)
         return -1;
+    char kpath[128];
+    copy_cstr(name, kpath, sizeof(kpath));
+    if (is_hd_path(kpath)) {
+        struct fat32_file tmp;
+        __asm__ __volatile__("sti");
+        int locked = kernel_ata_lock();
+        int rc = locked ? fat32_open(kpath, flags, &tmp) : -1;
+        if (locked)
+            kernel_ata_unlock();
+        __asm__ __volatile__("cli");
+        if (rc != 0)
+            return -1;
+        int f = fd_alloc_slot();
+        if (f < 0)
+            return -1;
+        struct fd_entry *e = &tasks[current_task].fds[f];
+        e->used = 1;
+        e->kind = 2;
+        e->writable = tmp.writable;
+        e->append = (flags & O_APPEND) ? 1 : 0;
+        e->ram_index = 0;
+        e->start_lba = 0;
+        e->size = tmp.size;
+        e->offset = 0;
+        e->fat = tmp;
+        copy_cstr(path_basename(kpath), e->name, sizeof(e->name));
+        return f + 1;
+    }
+    name = strip_c_drive(kpath);
 
     if (fs_snapshot_busy && (flags & (O_CREAT | O_TRUNC)))
         return -1;
@@ -6339,7 +6666,22 @@ static int fd_write(int fd, const u8 *buf, u32 len) {
         !tasks[current_task].fds)
         return -1;
     struct fd_entry *f = &tasks[current_task].fds[fd - 1];
-    if (!f->used || f->kind != 1 || !f->writable)
+    if (!f->used || !f->writable)
+        return -1;
+    if (f->kind == 2) {
+        __asm__ __volatile__("sti");
+        if (!kernel_ata_lock()) {
+            __asm__ __volatile__("cli");
+            return -1;
+        }
+        int r = fat32_write(&f->fat, buf, len);
+        f->offset = f->fat.offset;
+        f->size = f->fat.size;
+        kernel_ata_unlock();
+        __asm__ __volatile__("cli");
+        return r;
+    }
+    if (f->kind != 1)
         return -1;
     if (f->ram_index >= ramfile_cap || !ramfiles[f->ram_index].used)
         return -1;
@@ -6399,7 +6741,36 @@ struct user_taskinfo {
     char name[16];
 };
 
+struct user_diskinfo {
+    u32 present;
+    u32 mounted;
+    u32 total_sectors;
+    u32 total_kb;
+    u32 free_kb;
+    u32 cluster_bytes;
+    char model[44];
+    char label[16];
+};
+
 static int sys_stat(const char *name, struct user_stat *out) {
+    char kpath[128];
+    copy_cstr(name, kpath, sizeof(kpath));
+    if (is_hd_path(kpath)) {
+        __asm__ __volatile__("sti");
+        unsigned int sz = 0, kind = 0;
+        int r = -1;
+        if (kernel_ata_lock()) {
+            r = fat32_stat(kpath, &sz, &kind);
+            kernel_ata_unlock();
+        }
+        __asm__ __volatile__("cli");
+        if (r == 0) {
+            out->size = sz;
+            out->kind = kind;
+        }
+        return r;
+    }
+    name = strip_c_drive(kpath);
     int ri = ramfile_find(name);
     if (ri >= 0) {
         out->size = ramfiles[ri].size;
@@ -6558,6 +6929,19 @@ static u32 task_brk(u32 addr) {
 }
 
 static int fd_unlink(const char *name) {
+    char kpath[128];
+    copy_cstr(name, kpath, sizeof(kpath));
+    if (is_hd_path(kpath)) {
+        __asm__ __volatile__("sti");
+        int r = -1;
+        if (kernel_ata_lock()) {
+            r = fat32_unlink(kpath);
+            kernel_ata_unlock();
+        }
+        __asm__ __volatile__("cli");
+        return r;
+    }
+    name = strip_c_drive(kpath);
     if (fs_snapshot_busy)
         return -1;
     int ri = ramfile_find(name);
@@ -6568,7 +6952,28 @@ static int fd_unlink(const char *name) {
 }
 
 static int fd_rename(const char *old_name, const char *new_name) {
-    if (fs_snapshot_busy || !old_name || !old_name[0] || !new_name || !new_name[0])
+    if (!old_name || !old_name[0] || !new_name || !new_name[0])
+        return -1;
+    char kold[128], knew[128];
+    copy_cstr(old_name, kold, sizeof(kold));
+    copy_cstr(new_name, knew, sizeof(knew));
+    int ohd = is_hd_path(kold);
+    int nhd = is_hd_path(knew);
+    if (ohd || nhd) {
+        if (!ohd || !nhd)
+            return -1;
+        __asm__ __volatile__("sti");
+        int r = -1;
+        if (kernel_ata_lock()) {
+            r = fat32_rename(kold, knew);
+            kernel_ata_unlock();
+        }
+        __asm__ __volatile__("cli");
+        return r;
+    }
+    old_name = strip_c_drive(kold);
+    new_name = strip_c_drive(knew);
+    if (fs_snapshot_busy || !old_name[0] || !new_name[0])
         return -1;
     int src = ramfile_find(old_name);
     if (src < 0)
@@ -6592,6 +6997,14 @@ static int fd_seek(int fd, int offset, int whence) {
     struct fd_entry *f = &tasks[current_task].fds[fd - 1];
     if (!f->used)
         return -1;
+    if (f->kind == 2) {
+        int next = fat32_seek(&f->fat, offset, whence);
+        if (next >= 0) {
+            f->offset = f->fat.offset;
+            f->size = f->fat.size;
+        }
+        return next;
+    }
     int base = 0;
     if (whence == 0) base = 0;
     else if (whence == 1) base = (int)f->offset;
@@ -6615,7 +7028,16 @@ static int fd_close(int fd) {
     if (fd < 1 || fd > MAX_FDS || current_task < 0 || current_task >= task_cap ||
         !tasks[current_task].fds)
         return -1;
-    tasks[current_task].fds[fd - 1].used = 0;
+    struct fd_entry *f = &tasks[current_task].fds[fd - 1];
+    if (f->used && f->kind == 2 && f->fat.dirty) {
+        __asm__ __volatile__("sti");
+        if (kernel_ata_lock()) {
+            (void)fat32_close(&f->fat);
+            kernel_ata_unlock();
+        }
+        __asm__ __volatile__("cli");
+    }
+    f->used = 0;
     return 0;
 }
 
@@ -6762,8 +7184,10 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
         u32 size = 0;
         if (user_str_ok(name, 256) && max <= BIG_HEAP_SIZE &&
             user_ptr_writable(dst, max)) {
+            char kpath[128];
+            copy_cstr((const char *)name, kpath, sizeof(kpath));
             __asm__ __volatile__("sti");
-            int ok = fs_load_file_to_raw((const char *)name, (u8 *)dst, max, &size);
+            int ok = fs_load_file_to_raw(kpath, (u8 *)dst, max, &size);
             __asm__ __volatile__("cli");
             SYS_RET(frame) = ok ? size : 0;
         } else {
@@ -6855,6 +7279,11 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
     } else if (number == 23) {
         __asm__ __volatile__("sti");
         int r = savefs_sync();
+        if (fat32_mounted() && kernel_ata_lock()) {
+            if (!fat32_flush())
+                r = 0;
+            kernel_ata_unlock();
+        }
         __asm__ __volatile__("cli");
         SYS_RET(frame) = r ? 0 : 0xFFFFFFFFu;
     } else if (number == 24) {
@@ -7029,14 +7458,14 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
         int cid = current_console_id();
         if (cid < 0 || cid >= kbd_console_count)
             cid = 0;
-        u8 t = kbd_tail[cid];
+        u16 t = kbd_tail[cid];
         while (t != kbd_head[cid]) {
             if (kbd_buf[cid][t] == 3) {
-                kbd_tail[cid] = (u8)((t + 1u) & KBD_BUF_MASK);
+                kbd_tail[cid] = (u16)((t + 1u) & KBD_BUF_MASK);
                 found = 1;
                 break;
             }
-            t = (u8)((t + 1u) & KBD_BUF_MASK);
+            t = (u16)((t + 1u) & KBD_BUF_MASK);
         }
         SYS_RET(frame) = (u32)found;
     } else if (number == 30) {
@@ -7064,7 +7493,7 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
                 SYS_RET(frame) = 0xFFFFFFFFu;
             } else {
                 u8 ch = kbd_buf[cid][kbd_tail[cid]];
-                kbd_tail[cid] = (u8)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
+                kbd_tail[cid] = (u16)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
                 SYS_RET(frame) = ch;
             }
         }
@@ -7206,6 +7635,19 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
         } else if (op == 9) {
             extern int gui_get_desktop_theme(void);
             r = gui_get_desktop_theme();
+        } else if (op == 10) {
+            if (user_ptr_writable(a1, sizeof(struct kernel_rtc))) {
+                struct kernel_rtc rtc;
+                memset(&rtc, 0, sizeof(rtc));
+                kernel_rtc_read(&rtc);
+                u8 *dst = (u8 *)a1;
+                const u8 *src = (const u8 *)&rtc;
+                for (u32 i = 0; i < sizeof(rtc); i++)
+                    dst[i] = src[i];
+                r = 0;
+            } else {
+                r = -1;
+            }
         } else if (op == 3) {
             gui_theme((int)a1);
             r = 0;
@@ -7310,13 +7752,99 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
         }
         SYS_RET(frame) = (u32)pid;
     } else if (number == 40) {
-        /* SYS_RENAME: EBX = old_name, ECX = new_name (atomic in-place RAMFS rename). */
+        /* SYS_RENAME: EBX = old_name, ECX = new_name (atomic in-place rename). */
         u32 oldp = SYS_ARG1(frame);
         u32 newp = SYS_ARG2(frame);
         int r = -1;
         if (user_str_ok(oldp, 256) && user_str_ok(newp, 256))
             r = fd_rename((const char *)oldp, (const char *)newp);
         SYS_RET(frame) = (u32)r;
+    } else if (number == 41 || number == 42) {
+        /* SYS_MKDIR (41) / SYS_RMDIR (42): EBX = path (D:/...). */
+        u32 p = SYS_ARG1(frame);
+        int r = -1;
+        if (user_str_ok(p, 256)) {
+            char kpath[128];
+            copy_cstr((const char *)p, kpath, sizeof(kpath));
+            if (is_hd_path(kpath)) {
+                __asm__ __volatile__("sti");
+                if (kernel_ata_lock()) {
+                    r = (number == 41) ? fat32_mkdir(kpath) : fat32_rmdir(kpath);
+                    kernel_ata_unlock();
+                }
+                __asm__ __volatile__("cli");
+            }
+        }
+        SYS_RET(frame) = (u32)r;
+    } else if (number == 43) {
+        /* SYS_READDIR_PATH: EBX = path (NULL/""/"C:" or "D:/..."), ECX = idx, EDX = dirent. */
+        u32 p = SYS_ARG1(frame);
+        u32 index = SYS_ARG2(frame);
+        u32 out = SYS_ARG3(frame);
+        int r = 0;
+        if ((p == 0 || user_str_ok(p, 256)) &&
+            user_ptr_writable(out, sizeof(struct user_dirent))) {
+            char kpath[128];
+            if (p == 0)
+                kpath[0] = 0;
+            else
+                copy_cstr((const char *)p, kpath, sizeof(kpath));
+            struct user_dirent de;
+            for (u32 i = 0; i < sizeof(de); i++)
+                ((u8 *)&de)[i] = 0;
+            if (is_hd_path(kpath)) {
+                __asm__ __volatile__("sti");
+                if (kernel_ata_lock()) {
+                    unsigned int sz = 0, kind = 0;
+                    if (fat32_readdir(kpath, index, de.name, &sz, &kind)) {
+                        de.size = sz;
+                        de.kind = kind;
+                        r = 1;
+                    }
+                    kernel_ata_unlock();
+                }
+                __asm__ __volatile__("cli");
+            } else {
+                const char *cp = strip_c_drive(kpath);
+                if (cp[0] == 0)
+                    r = sys_readdir(index, &de);
+            }
+            if (r > 0)
+                *(struct user_dirent *)out = de;
+        }
+        SYS_RET(frame) = (u32)r;
+    } else if (number == 44) {
+        /* SYS_DISK_INFO: EBX = struct user_diskinfo *. */
+        u32 out = SYS_ARG1(frame);
+        if (user_ptr_writable(out, sizeof(struct user_diskinfo))) {
+            struct user_diskinfo di;
+            for (u32 i = 0; i < sizeof(di); i++)
+                ((u8 *)&di)[i] = 0;
+            struct ata_info ai;
+            ata_get_info(&ai);
+            di.present = ai.present;
+            di.total_sectors = ai.sectors;
+            copy_cstr(ai.model, di.model, sizeof(di.model));
+            if (fat32_mounted()) {
+                di.mounted = 1u;
+                struct fat32_statfs fs;
+                __asm__ __volatile__("sti");
+                int locked = kernel_ata_lock();
+                if (locked && fat32_statfs(&fs) == 0) {
+                    di.total_kb = fs.total_kb;
+                    di.free_kb = fs.free_kb;
+                    di.cluster_bytes = fs.cluster_bytes;
+                    copy_cstr(fs.label, di.label, sizeof(di.label));
+                }
+                if (locked)
+                    kernel_ata_unlock();
+                __asm__ __volatile__("cli");
+            }
+            *(struct user_diskinfo *)out = di;
+            SYS_RET(frame) = 0;
+        } else {
+            SYS_RET(frame) = 0xFFFFFFFFu;
+        }
     } else {
         gui_sys_print("[ring3] unknown syscall.\n");
     }
@@ -7416,6 +7944,8 @@ void kmain(void) {
     sched_init_task0();
     kernel_protections_on();
     savefs_restore();
+    if (ata_init())
+        (void)fat32_mount();
     gui_shell_boot(ctrl_seen || ctrl_down);
     int autoexec_pending = ramfile_find("AUTOEXEC.PY") >= 0;
     u32 autoexec_at = ticks + 300;
@@ -7450,7 +7980,7 @@ void kmain(void) {
         if (gui_runtime_keyboard_wanted() || !console_has_live_task(cid)) {
             while (kbd_tail[cid] != kbd_head[cid]) {
                 u8 ch = kbd_buf[cid][kbd_tail[cid]];
-                kbd_tail[cid] = (u8)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
+                kbd_tail[cid] = (u16)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
                 gui_key((char)ch);
                 event = 1;
             }

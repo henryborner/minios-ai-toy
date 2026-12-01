@@ -42,6 +42,11 @@
 #define SYS_PROC_CTL     37
 #define SYS_SYS_CTL      38
 #define SYS_SPAWN_EX     39
+#define SYS_RENAME       40
+#define SYS_MKDIR        41
+#define SYS_RMDIR        42
+#define SYS_READDIR_PATH 43
+#define SYS_DISK_INFO    44
 
 struct minios_taskinfo {
     uint32_t pid;
@@ -255,6 +260,24 @@ static inline int sys_task_info(struct minios_taskinfo *out, uint32_t max) {
 static inline int sys_pipe(int op, int id, void *buf, uint32_t len) {
     return (int)(int32_t)minios_syscall3(SYS_PIPE,
         (uint32_t)((id << 8) | (op & 0xFF)), (uint32_t)buf, len);
+}
+
+static inline int sys_rename(const char *old_name, const char *new_name) {
+    return (int)(int32_t)minios_syscall2(SYS_RENAME, (uint32_t)old_name,
+                                         (uint32_t)new_name);
+}
+
+static inline int sys_mkdir(const char *path) {
+    return (int)(int32_t)minios_syscall1(SYS_MKDIR, (uint32_t)path);
+}
+
+static inline int sys_rmdir(const char *path) {
+    return (int)(int32_t)minios_syscall1(SYS_RMDIR, (uint32_t)path);
+}
+
+static inline int sys_readdir_path(const char *path, uint32_t index, struct minios_dirent *de) {
+    return (int)(int32_t)minios_syscall3(SYS_READDIR_PATH, (uint32_t)path,
+                                         index, (uint32_t)de);
 }
 
 #endif

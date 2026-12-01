@@ -86,6 +86,7 @@ static struct bg_job g_jobs[JOBS_MAX];
 static int g_last_status;
 static int g_should_exit;
 static int g_exit_code;
+static char g_cwd[128] = "C:/";
 
 static char g_mem_pipe_a[MEM_PIPE_CAP];
 static char g_mem_pipe_b[MEM_PIPE_CAP];
@@ -135,6 +136,179 @@ static void upper_name(const char *in, char out[16]) {
         n++;
     }
     out[n] = 0;
+}
+
+static const char *shell_path_base(const char *s) {
+    if (!s)
+        return "";
+    const char *base = s;
+    for (const char *p = s; *p; p++) {
+        if (*p == '/' || *p == '\\' || *p == ':')
+            base = p + 1;
+    }
+    return base;
+}
+
+static void shell_format_prompt(char *out, int cap) {
+    if (strcmp(g_cwd, "C:/") == 0) {
+        snprintf(out, (size_t)cap, "C:\\> ");
+        return;
+    }
+    int o = 0;
+    for (int i = 0; g_cwd[i] && o < cap - 3; i++)
+        out[o++] = (g_cwd[i] == '/') ? '\\' : g_cwd[i];
+    out[o++] = '>';
+    out[o++] = ' ';
+    out[o] = 0;
+}
+
+static void shell_resolve_path(const char *arg, char out[128]) {
+    if (!arg || !arg[0]) {
+        strncpy(out, g_cwd, 127);
+        out[127] = 0;
+        return;
+    }
+
+    int is_c = ((arg[0] == 'C' || arg[0] == 'c') && arg[1] == ':');
+    int is_d = ((arg[0] == 'D' || arg[0] == 'd') && arg[1] == ':');
+
+    if (is_c) {
+        const char *p = arg + 2;
+        while (*p == '/' || *p == '\\')
+            p++;
+        if (!*p || strcmp(p, ".") == 0 || strcmp(p, "..") == 0) {
+            strcpy(out, "C:/");
+            return;
+        }
+        const char *b = p;
+        for (const char *q = p; *q; q++) {
+            if (*q == '/' || *q == '\\')
+                b = q + 1;
+        }
+        upper_name(b, out);
+        return;
+    }
+
+    if (!is_d && g_cwd[0] == 'C') {
+        if (strcmp(arg, "/") == 0 || strcmp(arg, "\\") == 0 ||
+            strcmp(arg, ".") == 0 || strcmp(arg, "..") == 0) {
+            strcpy(out, "C:/");
+            return;
+        }
+        while (arg[0] == '.' && (arg[1] == '/' || arg[1] == '\\'))
+            arg += 2;
+        const char *b = arg;
+        for (const char *q = arg; *q; q++) {
+            if (*q == '/' || *q == '\\')
+                b = q + 1;
+        }
+        upper_name(b, out);
+        return;
+    }
+
+    char segs[16][16];
+    int nseg = 0;
+    const char *p = arg;
+
+    if (!is_d && arg[0] != '/' && arg[0] != '\\') {
+        const char *cur = g_cwd + 3;
+        while (*cur && nseg < 16) {
+            while (*cur == '/')
+                cur++;
+            if (!*cur)
+                break;
+            int k = 0;
+            while (*cur && *cur != '/') {
+                if (k < 15)
+                    segs[nseg][k++] = *cur;
+                cur++;
+            }
+            segs[nseg][k] = 0;
+            if (k > 0)
+                nseg++;
+        }
+    } else if (is_d) {
+        p = arg + 2;
+    }
+
+    while (*p) {
+        while (*p == '/' || *p == '\\')
+            p++;
+        if (!*p)
+            break;
+        char tok[32];
+        int k = 0;
+        while (*p && *p != '/' && *p != '\\') {
+            if (k < 31)
+                tok[k++] = *p;
+            p++;
+        }
+        tok[k] = 0;
+        if (strcmp(tok, ".") == 0)
+            continue;
+        if (strcmp(tok, "..") == 0) {
+            if (nseg > 0)
+                nseg--;
+            continue;
+        }
+        if (nseg < 16) {
+            upper_name(tok, segs[nseg]);
+            nseg++;
+        }
+    }
+
+    int o = 0;
+    out[o++] = 'D';
+    out[o++] = ':';
+    out[o++] = '/';
+    for (int i = 0; i < nseg; i++) {
+        int sl = (int)strlen(segs[i]);
+        if (o + (i > 0 ? 1 : 0) + sl >= 127)
+            break;
+        if (i > 0)
+            out[o++] = '/';
+        memcpy(out + o, segs[i], (size_t)sl);
+        o += sl;
+    }
+    out[o] = 0;
+}
+
+static FILE *shell_fopen(const char *path, const char *mode) {
+    char rpath[128];
+    shell_resolve_path(path, rpath);
+    return fopen(rpath, mode);
+}
+
+static int shell_is_dir_path(const char *resolved) {
+    if (!resolved || !resolved[0])
+        return 0;
+    if (strcmp(resolved, "C:/") == 0)
+        return 1;
+    if (strcmp(resolved, "D:/") == 0) {
+        struct minios_diskinfo di;
+        return minios_disk_info(&di) == 0 && di.mounted != 0u;
+    }
+    if (strncmp(resolved, "D:/", 3) == 0) {
+        struct minios_stat st;
+        return minios_stat(resolved, &st) == 0 && st.kind == MINIOS_FS_FAT32_DIR;
+    }
+    return 0;
+}
+
+static int shell_join_dir_base(const char *dir, const char *base, char out[128]) {
+    if (strcmp(dir, "C:/") == 0) {
+        upper_name(base, out);
+        return out[0] != 0;
+    }
+    char ubase[16];
+    upper_name(base, ubase);
+    if (!ubase[0])
+        return 0;
+    if (strcmp(dir, "D:/") == 0)
+        snprintf(out, 128, "D:/%s", ubase);
+    else
+        snprintf(out, 128, "%s/%s", dir, ubase);
+    return 1;
 }
 
 static char *trim_inplace(char *s) {
@@ -295,11 +469,12 @@ static int jobs_remove_pid(int pid) {
 /* ------------------------------------------------------------------------- */
 
 static const char *const k_builtin_names[] = {
-    "help", "ver", "clear", "cls", "echo", "ls", "dir", "cat", "grep",
+    "help", "ver", "clear", "cls", "echo", "ls", "dir", "cd", "pwd", "mkdir",
+    "rmdir", "mv", "hdinfo", "cat", "grep",
     "head", "wc", "cp", "rm", "touch", "ps", "jobs", "kill", "stop", "bg",
     "fg", "mem", "uptime", "sync", "files", "sysinfo", "about", "newcon",
     "theme", "reboot", "halt", "shutdown", "poweroff", "sh", "exec", "exit", "cc", "py", "python",
-    "calc", "top", "snake", "life", "games", "paint", "bench", "demos",
+    "calc", "clock", "top", "snake", "life", "games", "paint", "bench", "demos",
     "plot", "futil", "df", "xxd", "edit", "selftest", "metrics", "regress",
     "upload", "uploadb", "download", "keymap", "cpu", "time", "date", NULL
 };
@@ -335,20 +510,23 @@ static int get_console_cols(void) {
 
 static void redraw_prompt_line(const char *buf, int len, int pos,
                                int prev_len, int prev_pos) {
+    char prompt[136];
+    shell_format_prompt(prompt, (int)sizeof(prompt));
+    int plen = (int)strlen(prompt);
     int cols = get_console_cols();
-    int old_row = (5 + prev_pos) / cols;
-    int end_row = (5 + len) / cols;
-    int new_row = (5 + pos) / cols;
-    int new_col = (5 + pos) % cols;
+    int old_row = (plen + prev_pos) / cols;
+    int end_row = (plen + len) / cols;
+    int new_row = (plen + pos) / cols;
+    int new_col = (plen + pos) % cols;
 
     if (old_row > 0)
         printf("\x1b[%dA", old_row);
-    printf("\rC:\\> ");
+    printf("\r%s", prompt);
     if (len > 0)
         (void)fwrite(buf, 1, (size_t)len, stdout);
     printf("\x1b[K");
     /* Clear extra wrapped lines left over from a longer previous line. */
-    int prev_end_row = (5 + prev_len) / cols;
+    int prev_end_row = (plen + prev_len) / cols;
     if (prev_end_row > end_row) {
         int extra = prev_end_row - end_row;
         for (int i = 0; i < extra; i++)
@@ -397,7 +575,7 @@ static void tab_complete(char *buf, int *len_p, int *pos_p) {
     }
 
     struct minios_dirent de;
-    for (uint32_t idx = 0; minios_readdir(idx, &de) && nmatch < 24; idx++) {
+    for (uint32_t idx = 0; minios_readdir_path(g_cwd, idx, &de) && nmatch < 24; idx++) {
         if (ci_prefix(de.name, prefix)) {
             int dup = 0;
             for (int j = 0; j < nmatch; j++) {
@@ -447,16 +625,19 @@ static void tab_complete(char *buf, int *len_p, int *pos_p) {
     }
 
     /* Show candidate list on next line, then restore prompt. */
+    char prompt[136];
+    shell_format_prompt(prompt, (int)sizeof(prompt));
+    int plen = (int)strlen(prompt);
     printf("\n");
     for (int i = 0; i < nmatch; i++)
         printf("%s%s", i ? "  " : "", matches[i]);
-    printf("\nC:\\> ");
+    printf("\n%s", prompt);
     if (len > 0)
         (void)fwrite(buf, 1, (size_t)len, stdout);
     int cols = get_console_cols();
-    int end_row = (5 + len) / cols;
-    int new_row = (5 + pos) / cols;
-    int new_col = (5 + pos) % cols;
+    int end_row = (plen + len) / cols;
+    int new_row = (plen + pos) / cols;
+    int new_col = (plen + pos) % cols;
     if (end_row > new_row)
         printf("\x1b[%dA", end_row - new_row);
     printf("\x1b[%dG", new_col + 1);
@@ -465,12 +646,15 @@ static void tab_complete(char *buf, int *len_p, int *pos_p) {
 
 static int read_interactive_line(char *out, int cap) {
     char saved[LINE_MAX];
+    char prompt[136];
     int len = 0, pos = 0;
     int hpos = -1;
     out[0] = 0;
     saved[0] = 0;
 
-    printf("C:\\> ");
+    shell_format_prompt(prompt, (int)sizeof(prompt));
+    int plen = (int)strlen(prompt);
+    printf("%s", prompt);
     fflush(stdout);
 
     for (;;) {
@@ -479,8 +663,8 @@ static int read_interactive_line(char *out, int cap) {
             return -1;
         if (c == '\r' || c == '\n') {
             int cols = get_console_cols();
-            int cur_row = (5 + pos) / cols;
-            int end_row = (5 + len) / cols;
+            int cur_row = (plen + pos) / cols;
+            int end_row = (plen + len) / cols;
             if (end_row > cur_row)
                 printf("\x1b[%dB", end_row - cur_row);
             printf("\n");
@@ -616,7 +800,7 @@ static int read_interactive_line(char *out, int cap) {
         }
         if (c >= 32 && c <= 126 && len < cap - 1) {
             int old_len = len, old_pos = pos;
-            if (pos == len && 5 + len + 1 < get_console_cols()) {
+            if (pos == len && plen + len + 1 < get_console_cols()) {
                 out[len++] = (char)c;
                 out[len] = 0;
                 pos = len;
@@ -637,8 +821,12 @@ static int read_interactive_line(char *out, int cap) {
 /* ------------------------------------------------------------------------- */
 
 static int is_builtin_cmd(const char *cmd) {
+    if ((cmd[0] == 'C' || cmd[0] == 'c' || cmd[0] == 'D' || cmd[0] == 'd') &&
+        cmd[1] == ':' && cmd[2] == 0)
+        return 1;
     static const char *const list[] = {
-        "help", "ver", "clear", "cls", "echo", "ls", "dir", "cat", "grep",
+        "help", "ver", "clear", "cls", "echo", "ls", "dir", "cd", "pwd",
+        "mkdir", "rmdir", "mv", "hdinfo", "cat", "grep",
         "head", "wc", "cp", "rm", "touch", "ps", "jobs", "kill", "stop", "bg",
         "fg", "mem", "uptime", "sync", "files", "sysinfo", "about", "newcon",
         "theme", "reboot", "halt", "shutdown", "poweroff", "sh", "exit", NULL
@@ -739,13 +927,127 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
 
     if (ci_eq(cmd, "help")) {
         sink_puts(out, "MiniOS 2.0 Ring-3 Shell (SHELL.MEX)\n");
-        sink_puts(out, "Files:  ls cat grep head wc cp rm touch sh edit xxd df\n");
-        sink_puts(out, "Apps:   py [= EXPR] calc cc exec NAME.MEX demo top paint snake life\n");
+        sink_puts(out, "Files:  ls cd pwd mkdir rmdir cp mv rm touch cat grep head wc sh edit xxd df hdinfo\n");
+        sink_puts(out, "Drives: C: (MiniFS/RAMFS)  D: (ATA/FAT32)\n");
+        sink_puts(out, "Apps:   py [= EXPR] calc clock cc exec NAME.MEX demo top paint snake life\n");
         sink_puts(out, "Proc:   ps jobs kill stop bg fg newcon mem uptime sync\n");
         sink_puts(out, "System: files sysinfo about theme [dark|light|classic|midnight|amber] clear ver\n");
         sink_puts(out, "Serial: upload NAME | uploadb NAME SIZE | download NAME\n");
         sink_puts(out, "Syntax: cmd1 | cmd2 | cmd > FILE | cmd >> FILE | cmd < FILE | cmd & | a ; b | $?\n");
         sink_puts(out, "Keys:   Tab=complete  Up/Down=history  Ctrl-C=break  Ctrl-\\=force kill  Ctrl-L=clear\n");
+        return 0;
+    }
+    if ((cmd[0] == 'C' || cmd[0] == 'c' || cmd[0] == 'D' || cmd[0] == 'd') &&
+        cmd[1] == ':' && cmd[2] == 0) {
+        if (cmd[0] == 'C' || cmd[0] == 'c') {
+            strcpy(g_cwd, "C:/");
+            return 0;
+        }
+        struct minios_diskinfo di;
+        if (minios_disk_info(&di) == 0 && di.mounted) {
+            strcpy(g_cwd, "D:/");
+            return 0;
+        }
+        sink_puts(out, "D: drive not ready.\n");
+        return 1;
+    }
+    if (ci_eq(cmd, "pwd")) {
+        sink_printf(out, "%s\n", g_cwd);
+        return 0;
+    }
+    if (ci_eq(cmd, "cd")) {
+        if (argc < 2) {
+            sink_printf(out, "%s\n", g_cwd);
+            return 0;
+        }
+        char target[128];
+        shell_resolve_path(argv[1], target);
+        if (!shell_is_dir_path(target)) {
+            sink_printf(out, "cd: %s: no such directory\n", argv[1]);
+            return 1;
+        }
+        strcpy(g_cwd, target);
+        return 0;
+    }
+    if (ci_eq(cmd, "mkdir")) {
+        if (argc < 2) {
+            sink_puts(out, "usage: mkdir DIR...\n");
+            return 1;
+        }
+        int rc = 0;
+        for (int i = 1; i < argc; i++) {
+            char target[128];
+            shell_resolve_path(argv[i], target);
+            if (strncmp(target, "D:/", 3) != 0 || strcmp(target, "D:/") == 0 ||
+                minios_mkdir(target) != 0) {
+                sink_printf(out, "mkdir: failed to create %s\n", argv[i]);
+                rc = 1;
+            }
+        }
+        return rc;
+    }
+    if (ci_eq(cmd, "rmdir")) {
+        if (argc < 2) {
+            sink_puts(out, "usage: rmdir DIR...\n");
+            return 1;
+        }
+        int rc = 0;
+        for (int i = 1; i < argc; i++) {
+            char target[128];
+            shell_resolve_path(argv[i], target);
+            if (strncmp(target, "D:/", 3) != 0 || strcmp(target, "D:/") == 0 ||
+                minios_rmdir(target) != 0) {
+                sink_printf(out, "rmdir: failed to remove %s\n", argv[i]);
+                rc = 1;
+            }
+        }
+        return rc;
+    }
+    if (ci_eq(cmd, "mv")) {
+        if (argc < 3) {
+            sink_puts(out, "usage: mv SRC DST\n");
+            return 1;
+        }
+        char src[128], dst[128];
+        shell_resolve_path(argv[1], src);
+        shell_resolve_path(argv[2], dst);
+        if (strcmp(src, "C:/") == 0 || strcmp(src, "D:/") == 0) {
+            sink_puts(out, "mv: invalid source\n");
+            return 1;
+        }
+        if (shell_is_dir_path(dst)) {
+            char joined[128];
+            if (!shell_join_dir_base(dst, shell_path_base(src), joined)) {
+                sink_puts(out, "mv: invalid destination\n");
+                return 1;
+            }
+            strcpy(dst, joined);
+        }
+        if (rename(src, dst) != 0) {
+            sink_printf(out, "mv: cannot move %s to %s\n", argv[1], argv[2]);
+            return 1;
+        }
+        return 0;
+    }
+    if (ci_eq(cmd, "hdinfo")) {
+        struct minios_diskinfo di;
+        if (minios_disk_info(&di) != 0 || !di.present) {
+            sink_puts(out, "ATA disk: none\n");
+            return 0;
+        }
+        sink_printf(out, "ATA disk: %s (%u sectors, %u MB)\n",
+                    di.model[0] ? di.model : "(unknown)",
+                    (unsigned)di.total_sectors,
+                    (unsigned)(di.total_sectors / 2048u));
+        if (!di.mounted) {
+            sink_puts(out, "FAT32 D: not mounted\n");
+            return 0;
+        }
+        sink_printf(out, "FAT32 D: mounted, label='%s', cluster=%u B, %u / %u KiB free\n",
+                    di.label[0] ? di.label : "(none)",
+                    (unsigned)di.cluster_bytes,
+                    (unsigned)di.free_kb,
+                    (unsigned)di.total_kb);
         return 0;
     }
     if (ci_eq(cmd, "ver")) {
@@ -767,30 +1069,67 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         return 0;
     }
     if (ci_eq(cmd, "ls") || ci_eq(cmd, "dir")) {
+        char target[128];
+        if (argc >= 2)
+            shell_resolve_path(argv[1], target);
+        else
+            strcpy(target, g_cwd);
+
         struct minios_dirent de;
+        if (!shell_is_dir_path(target)) {
+            struct minios_stat st_f;
+            if (strncmp(target, "D:/", 3) == 0 && minios_stat(target, &st_f) == 0) {
+                if (!out->is_tty) {
+                    sink_printf(out, "%s\n", shell_path_base(target));
+                } else {
+                    sink_printf(out, "  [\x1b[33mFAT\x1b[0m] \x1b[97m%-15s\x1b[0m %8u B\n",
+                                shell_path_base(target), (unsigned)st_f.size);
+                }
+                return 0;
+            }
+            sink_printf(out, "ls: cannot access %s\n", argc >= 2 ? argv[1] : target);
+            return 1;
+        }
         uint32_t count = 0;
         if (!out->is_tty) {
-            for (uint32_t i = 0; minios_readdir(i, &de); i++) {
+            for (uint32_t i = 0; minios_readdir_path(target, i, &de); i++) {
                 sink_puts(out, de.name);
                 sink_puts(out, "\n");
             }
             return 0;
         }
-        uint32_t ram_n = 0, rom_n = 0;
-        for (uint32_t i = 0; minios_readdir(i, &de); i++) {
-            if (de.kind == 2)
+        uint32_t ram_n = 0, rom_n = 0, fat_n = 0, dir_n = 0;
+        for (uint32_t i = 0; minios_readdir_path(target, i, &de); i++) {
+            const char *tag = "\x1b[32mROM\x1b[0m";
+            const char *col = ci_has_ext(de.name, ".MEX") ? "\x1b[93m" : "\x1b[37m";
+            if (de.kind == MINIOS_FS_RAMFS) {
                 ram_n++;
-            else
+                tag = "\x1b[36mRAM\x1b[0m";
+                col = "\x1b[96m";
+            } else if (de.kind == MINIOS_FS_FAT32_FILE) {
+                fat_n++;
+                tag = "\x1b[33mFAT\x1b[0m";
+                col = ci_has_ext(de.name, ".MEX") ? "\x1b[93m" : "\x1b[37m";
+            } else if (de.kind == MINIOS_FS_FAT32_DIR) {
+                dir_n++;
+                tag = "\x1b[34mDIR\x1b[0m";
+                col = "\x1b[94m";
+            } else {
                 rom_n++;
-            const char *tag = (de.kind == 2) ? "\x1b[36mRAM\x1b[0m" : "\x1b[32mROM\x1b[0m";
-            const char *col = (de.kind == 2) ? "\x1b[96m" :
-                              (ci_has_ext(de.name, ".MEX") ? "\x1b[93m" : "\x1b[37m");
-            sink_printf(out, "  [%s] %s%-15s\x1b[0m %8u B\n",
-                        tag, col, de.name, (unsigned)de.size);
+            }
+            if (de.kind == MINIOS_FS_FAT32_DIR)
+                sink_printf(out, "  [%s] %s%-15s\x1b[0m    <DIR>\n", tag, col, de.name);
+            else
+                sink_printf(out, "  [%s] %s%-15s\x1b[0m %8u B\n",
+                            tag, col, de.name, (unsigned)de.size);
             count++;
         }
-        sink_printf(out, "\x1b[90mTotal: %u files (%u RAMFS, %u MiniFS)\x1b[0m\n",
-                    (unsigned)count, (unsigned)ram_n, (unsigned)rom_n);
+        if (target[0] == 'D')
+            sink_printf(out, "\x1b[90mTotal: %u entries (%u dirs, %u files)\x1b[0m\n",
+                        (unsigned)count, (unsigned)dir_n, (unsigned)fat_n);
+        else
+            sink_printf(out, "\x1b[90mTotal: %u files (%u RAMFS, %u MiniFS)\x1b[0m\n",
+                        (unsigned)count, (unsigned)ram_n, (unsigned)rom_n);
         return 0;
     }
     if (ci_eq(cmd, "cat")) {
@@ -802,7 +1141,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         }
         int rc = 0;
         for (int i = 1; i < argc; i++) {
-            FILE *fp = fopen(argv[i], "rb");
+            FILE *fp = shell_fopen(argv[i], "rb");
             if (!fp) {
                 sink_printf(out, "cat: cannot open %s\n", argv[i]);
                 rc = 1;
@@ -838,7 +1177,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         int any_hit = 0;
         int multi = (argc - idx > 1);
         for (; idx < argc; idx++) {
-            FILE *fp = fopen(argv[idx], "rb");
+            FILE *fp = shell_fopen(argv[idx], "rb");
             if (!fp) {
                 sink_printf(out, "grep: cannot open %s\n", argv[idx]);
                 continue;
@@ -868,7 +1207,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
             sink_puts(out, "usage: head [-n N] [FILE]\n");
             return 1;
         }
-        FILE *fp = fopen(argv[idx], "rb");
+        FILE *fp = shell_fopen(argv[idx], "rb");
         if (!fp) {
             sink_printf(out, "head: cannot open %s\n", argv[idx]);
             return 1;
@@ -888,7 +1227,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
             sink_puts(out, "usage: wc [FILE]\n");
             return 1;
         }
-        FILE *fp = fopen(argv[1], "rb");
+        FILE *fp = shell_fopen(argv[1], "rb");
         if (!fp) {
             sink_printf(out, "wc: cannot open %s\n", argv[1]);
             return 1;
@@ -906,12 +1245,23 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
             sink_puts(out, "usage: cp SRC DST\n");
             return 1;
         }
-        FILE *src = fopen(argv[1], "rb");
+        char spath[128], dpath[128];
+        shell_resolve_path(argv[1], spath);
+        shell_resolve_path(argv[2], dpath);
+        if (shell_is_dir_path(dpath)) {
+            char joined[128];
+            if (!shell_join_dir_base(dpath, shell_path_base(spath), joined)) {
+                sink_puts(out, "cp: invalid destination\n");
+                return 1;
+            }
+            strcpy(dpath, joined);
+        }
+        FILE *src = fopen(spath, "rb");
         if (!src) {
             sink_printf(out, "cp: cannot open %s\n", argv[1]);
             return 1;
         }
-        FILE *dst = fopen(argv[2], "wb");
+        FILE *dst = fopen(dpath, "wb");
         if (!dst) {
             fclose(src);
             sink_printf(out, "cp: cannot write %s\n", argv[2]);
@@ -931,7 +1281,9 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         }
         int rc = 0;
         for (int i = 1; i < argc; i++) {
-            if (remove(argv[i]) != 0) {
+            char rpath[128];
+            shell_resolve_path(argv[i], rpath);
+            if (remove(rpath) != 0) {
                 sink_printf(out, "rm: failed to remove %s\n", argv[i]);
                 rc = 1;
             }
@@ -944,10 +1296,12 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
             return 1;
         }
         for (int i = 1; i < argc; i++) {
+            char rpath[128];
+            shell_resolve_path(argv[i], rpath);
             struct minios_stat st_f;
-            if (minios_stat(argv[i], &st_f) == 0)
+            if (minios_stat(rpath, &st_f) == 0)
                 continue;
-            FILE *fp = fopen(argv[i], "wb");
+            FILE *fp = fopen(rpath, "wb");
             if (fp)
                 fclose(fp);
             else
@@ -1204,7 +1558,9 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
             sink_puts(out, "usage: sh SCRIPT.SH\n");
             return 1;
         }
-        return run_script(argv[1], depth + 1, out);
+        char spath[128];
+        shell_resolve_path(argv[1], spath);
+        return run_script(spath, depth + 1, out);
     }
     if (ci_eq(cmd, "exit")) {
         g_should_exit = 1;
@@ -1220,7 +1576,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
 
 struct resolved_exec {
     int is_script;
-    char bin_name[20];
+    char bin_name[128];
     const char *argv[ARGV_MAX];
     int argc;
     char expr_buf[LINE_MAX];
@@ -1322,12 +1678,21 @@ static int resolve_external(struct stage *st, struct resolved_exec *rx) {
             printf("usage: exec NAME [args...]\n");
             return 0;
         }
-        upper_name(argv[1], rx->bin_name);
+        shell_resolve_path(argv[1], rx->bin_name);
+        if (g_cwd[0] == 'D' && !strchr(argv[1], ':') && !strchr(argv[1], '/') &&
+            !strchr(argv[1], '\\')) {
+            struct minios_stat est;
+            if (minios_stat(rx->bin_name, &est) != 0)
+                upper_name(argv[1], rx->bin_name);
+        }
         if (ci_has_ext(rx->bin_name, ".PY")) {
+            strncpy(rx->expr_buf, rx->bin_name, sizeof(rx->expr_buf) - 1);
+            rx->expr_buf[sizeof(rx->expr_buf) - 1] = 0;
             strcpy(rx->bin_name, "MPY.BIN");
             rx->argv[0] = "py";
-            rx->argc = 1;
-            for (int i = 1; i < argc && rx->argc < ARGV_MAX; i++)
+            rx->argv[1] = rx->expr_buf;
+            rx->argc = 2;
+            for (int i = 2; i < argc && rx->argc < ARGV_MAX; i++)
                 rx->argv[rx->argc++] = argv[i];
             return 1;
         }
@@ -1337,40 +1702,52 @@ static int resolve_external(struct stage *st, struct resolved_exec *rx) {
         return 1;
     }
 
-    /* Bare command probe: exact name -> .MEX -> .BIN -> .PY -> .SH */
-    char base[16];
-    upper_name(cmd, base);
-    struct minios_stat fst;
+    /* Command probe: explicit D:/path or g_cwd first, then C: flat fallback. */
     static const char *const exts[] = { "", ".MEX", ".BIN", ".PY", ".SH", NULL };
-    for (int e = 0; exts[e]; e++) {
-        char cand[24];
-        snprintf(cand, sizeof(cand), "%s%s", base, exts[e]);
-        if (strlen(cand) > 15)
-            continue;
-        if (minios_stat(cand, &fst) == 0) {
-            if (ci_has_ext(cand, ".SH")) {
-                rx->is_script = 1;
+    struct minios_stat fst;
+    int explicit_path = (strchr(cmd, ':') || strchr(cmd, '/') || strchr(cmd, '\\'));
+    char bases[2][128];
+    int nbases = 0;
+    if (explicit_path) {
+        shell_resolve_path(cmd, bases[nbases++]);
+    } else if (g_cwd[0] == 'D') {
+        shell_resolve_path(cmd, bases[nbases++]);
+        upper_name(cmd, bases[nbases++]);
+    } else {
+        upper_name(cmd, bases[nbases++]);
+    }
+    for (int bi = 0; bi < nbases; bi++) {
+        for (int e = 0; exts[e]; e++) {
+            char cand[140];
+            snprintf(cand, sizeof(cand), "%s%s", bases[bi], exts[e]);
+            if (strncmp(cand, "D:/", 3) != 0 && strlen(cand) > 15)
+                continue;
+            if (strlen(cand) >= 127)
+                continue;
+            if (minios_stat(cand, &fst) == 0 && fst.kind != MINIOS_FS_FAT32_DIR) {
+                if (ci_has_ext(cand, ".SH")) {
+                    rx->is_script = 1;
+                    strcpy(rx->bin_name, cand);
+                    return 1;
+                }
+                if (ci_has_ext(cand, ".PY")) {
+                    strcpy(rx->bin_name, "MPY.BIN");
+                    rx->argv[0] = "py";
+                    strncpy(rx->expr_buf, cand, sizeof(rx->expr_buf) - 1);
+                    rx->expr_buf[sizeof(rx->expr_buf) - 1] = 0;
+                    rx->argv[1] = rx->expr_buf;
+                    rx->argc = 2;
+                    for (int i = 1; i < argc && rx->argc < ARGV_MAX; i++)
+                        rx->argv[rx->argc++] = argv[i];
+                    return 1;
+                }
                 strcpy(rx->bin_name, cand);
-                return 1;
-            }
-            if (ci_has_ext(cand, ".PY")) {
-                strcpy(rx->bin_name, "MPY.BIN");
-                rx->argv[0] = "py";
-                rx->argv[1] = cand;
-                /* Need persistent storage for cand in bin_name? Keep a copy. */
-                strncpy(rx->expr_buf, cand, sizeof(rx->expr_buf) - 1);
-                rx->argv[1] = rx->expr_buf;
-                rx->argc = 2;
+                rx->argv[0] = rx->bin_name;
+                rx->argc = 1;
                 for (int i = 1; i < argc && rx->argc < ARGV_MAX; i++)
                     rx->argv[rx->argc++] = argv[i];
                 return 1;
             }
-            strcpy(rx->bin_name, cand);
-            rx->argv[0] = rx->bin_name;
-            rx->argc = 1;
-            for (int i = 1; i < argc && rx->argc < ARGV_MAX; i++)
-                rx->argv[rx->argc++] = argv[i];
-            return 1;
         }
     }
     return -1;
@@ -1530,7 +1907,7 @@ static int run_single_external(struct stage *st, int bg) {
     int pin = -1, pout = -1;
     FILE *fin = NULL, *fout = NULL;
     if (st->in_file) {
-        fin = fopen(st->in_file, "rb");
+        fin = shell_fopen(st->in_file, "rb");
         if (!fin) {
             printf("shell: cannot open %s\n", st->in_file);
             return 1;
@@ -1539,7 +1916,7 @@ static int run_single_external(struct stage *st, int bg) {
         minios_pipe(MINIOS_PIPE_RESET, pin, NULL, 0);
     }
     if (st->out_file) {
-        fout = fopen(st->out_file, st->out_append ? "ab" : "wb");
+        fout = shell_fopen(st->out_file, st->out_append ? "ab" : "wb");
         if (!fout) {
             if (fin) fclose(fin);
             printf("shell: cannot write %s\n", st->out_file);
@@ -1673,7 +2050,7 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
                 osink.is_tty = 1;
             }
             if (st->in_file) {
-                isrc.fp = fopen(st->in_file, "rb");
+                isrc.fp = shell_fopen(st->in_file, "rb");
                 if (!isrc.fp) {
                     printf("shell: cannot open %s\n", st->in_file);
                     return 1;
@@ -1681,7 +2058,7 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
                 isrc.kind = SRC_FILE;
             }
             if (st->out_file) {
-                osink.fp = fopen(st->out_file, st->out_append ? "ab" : "wb");
+                osink.fp = shell_fopen(st->out_file, st->out_append ? "ab" : "wb");
                 if (!osink.fp) {
                     if (isrc.fp) fclose(isrc.fp);
                     printf("shell: cannot write %s\n", st->out_file);
@@ -1720,7 +2097,7 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
             memset(&osink, 0, sizeof(osink));
 
             if (i == 0 && st->in_file) {
-                isrc.fp = fopen(st->in_file, "rb");
+                isrc.fp = shell_fopen(st->in_file, "rb");
                 if (!isrc.fp) {
                     printf("shell: cannot open %s\n", st->in_file);
                     return 1;
@@ -1738,7 +2115,7 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
                 osink.mem_cap = MEM_PIPE_CAP;
                 osink.is_tty = 0;
             } else if (st->out_file) {
-                osink.fp = fopen(st->out_file, st->out_append ? "ab" : "wb");
+                osink.fp = shell_fopen(st->out_file, st->out_append ? "ab" : "wb");
                 if (!osink.fp) {
                     if (isrc.fp) fclose(isrc.fp);
                     printf("shell: cannot write %s\n", st->out_file);
@@ -1778,7 +2155,7 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
         int pout = -1;
         FILE *fout = NULL;
         if (g_stages[1].out_file) {
-            fout = fopen(g_stages[1].out_file, g_stages[1].out_append ? "ab" : "wb");
+            fout = shell_fopen(g_stages[1].out_file, g_stages[1].out_append ? "ab" : "wb");
             if (!fout) {
                 printf("shell: cannot write %s\n", g_stages[1].out_file);
                 return 1;
@@ -1798,7 +2175,7 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
         memset(&isrc, 0, sizeof(isrc));
         memset(&osink, 0, sizeof(osink));
         if (g_stages[0].in_file) {
-            isrc.fp = fopen(g_stages[0].in_file, "rb");
+            isrc.fp = shell_fopen(g_stages[0].in_file, "rb");
             if (isrc.fp) isrc.kind = SRC_FILE;
         }
         osink.kind = SINK_KPIPE;
@@ -1842,7 +2219,7 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
         isrc.kind = SRC_KPIPE;
         isrc.pipe_id = 0;
         if (g_stages[1].out_file) {
-            osink.fp = fopen(g_stages[1].out_file, g_stages[1].out_append ? "ab" : "wb");
+            osink.fp = shell_fopen(g_stages[1].out_file, g_stages[1].out_append ? "ab" : "wb");
             if (!osink.fp) {
                 minios_pipe(MINIOS_PIPE_CLOSE_READ, 0, NULL, 0);
                 (void)minios_wait(pid, 0);
@@ -1882,8 +2259,8 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
     int out_pipe = -1;
     FILE *fout = NULL;
     if (g_stages[nstages - 1].out_file && npipes < 4) {
-        fout = fopen(g_stages[nstages - 1].out_file,
-                     g_stages[nstages - 1].out_append ? "ab" : "wb");
+        fout = shell_fopen(g_stages[nstages - 1].out_file,
+                           g_stages[nstages - 1].out_append ? "ab" : "wb");
         if (!fout) {
             printf("shell: cannot write %s\n", g_stages[nstages - 1].out_file);
             return 1;

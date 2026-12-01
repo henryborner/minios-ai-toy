@@ -62,11 +62,30 @@
 #define MINIOS_PIPE_CLOSE_READ  4
 
 /* ---- Data structures ---- */
+#define MINIOS_FS_MINIFS     1u
+#define MINIOS_FS_RAMFS      2u
+#define MINIOS_FS_FAT32_FILE 3u
+#define MINIOS_FS_FAT32_DIR  4u
+
 #ifndef MINIOS_STAT_DEFINED
 #define MINIOS_STAT_DEFINED
 struct minios_stat {
     uint32_t size;
-    uint32_t kind; /* 1 = MiniFS, 2 = RAMFS */
+    uint32_t kind; /* MINIOS_FS_* */
+};
+#endif
+
+#ifndef MINIOS_DISKINFO_DEFINED
+#define MINIOS_DISKINFO_DEFINED
+struct minios_diskinfo {
+    uint32_t present;
+    uint32_t mounted;
+    uint32_t total_sectors;
+    uint32_t total_kb;
+    uint32_t free_kb;
+    uint32_t cluster_bytes;
+    char model[44];
+    char label[16];
 };
 #endif
 
@@ -84,6 +103,20 @@ struct minios_dirent {
 struct minios_sysinfo {
     uint32_t ticks, uptime_s, free_frames, total_frames;
     uint32_t heap_used, tasks, last_module_ticks;
+};
+#endif
+
+#ifndef MINIOS_RTC_DEFINED
+#define MINIOS_RTC_DEFINED
+struct minios_rtc {
+    uint16_t year;   /* full year, e.g. 2026 */
+    uint8_t month;   /* 1..12 */
+    uint8_t day;     /* 1..31 */
+    uint8_t hour;    /* 0..23 */
+    uint8_t minute;  /* 0..59 */
+    uint8_t second;  /* 0..59 */
+    uint8_t wday;    /* 0=Sun..6=Sat */
+    uint8_t _pad;
 };
 #endif
 
@@ -160,6 +193,7 @@ int minios_open_win(int which);
 int minios_new_console(void);
 int minios_console_size(int *cols, int *rows);
 int minios_kdiag(const char *cmd);
+int minios_rtc_get(struct minios_rtc *out);
 
 /* ---- Process spawning ---- */
 int minios_spawn(const char *name);
@@ -179,6 +213,10 @@ int minios_poll_ctrl_c(void);
 /* ---- Filesystem ---- */
 int minios_stat(const char *name, struct minios_stat *st);
 int minios_readdir(uint32_t index, struct minios_dirent *de);
+int minios_mkdir(const char *path);
+int minios_rmdir(const char *path);
+int minios_readdir_path(const char *path, uint32_t index, struct minios_dirent *de);
+int minios_disk_info(struct minios_diskinfo *out);
 
 /* ---- System information ---- */
 int minios_sysinfo(struct minios_sysinfo *si);

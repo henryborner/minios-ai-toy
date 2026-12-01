@@ -238,9 +238,9 @@ def ensure_host_compiler() -> None:
 
 
 def compile_kernel_objects(td: Path) -> dict[str, Path]:
-    """Compile the four unmodified kernel C files with MiniCC."""
+    """Compile the kernel C files with MiniCC."""
     objects: dict[str, Path] = {}
-    for stem in ("umpz", "fdc", "gui", "kernel"):
+    for stem in ("umpz", "fdc", "ata", "fat32", "gui", "kernel"):
         src = CDIR / f"{stem}.c"
         if not src.exists():
             raise SystemExit(f"missing kernel source: {src}")
@@ -321,7 +321,8 @@ def link_minicc_kernel(td: Path, objects: dict[str, Path],
     run([ld, "-m", "elf_i386", "-T", str(LINKER_LD), "--gc-sections",
          "-o", str(elf), *map(str, nasm_objects),
          str(objects["kernel"]), str(objects["umpz"]),
-         str(objects["gui"]), str(objects["fdc"])])
+         str(objects["gui"]), str(objects["fdc"]),
+         str(objects["ata"]), str(objects["fat32"])])
     run([objcopy, "-O", "binary", str(elf), str(bin_path)])
     return elf, bin_path
 

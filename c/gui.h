@@ -101,4 +101,18 @@ extern volatile int mouse_buttons;
 void machine_reboot(void);
 void machine_halt(void);
 
+struct kernel_rtc {
+    u16 year;   /* full year, e.g. 2026 */
+    u8 month;   /* 1..12 */
+    u8 day;     /* 1..31 */
+    u8 hour;    /* 0..23 */
+    u8 minute;  /* 0..59 */
+    u8 second;  /* 0..59 */
+    u8 wday;    /* 0=Sun..6=Sat */
+    u8 _pad;
+};
+
+void kernel_rtc_read(struct kernel_rtc *out);
+void gui_console_on_input(int cid);
+
 #endif

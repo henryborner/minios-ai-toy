@@ -38,7 +38,7 @@
 #define COL_SHADOW_1    254
 #define COL_SHADOW_2    255
 
-#define TERM_ROWS 96
+#define TERM_ROWS 384
 #define TERM_COLS 80
 #define GUI_KEY_PGUP 0xFE
 #define GUI_KEY_PGDN 0xFF
@@ -66,7 +66,7 @@
 #define MENU_W (UI_HI ? 232 : 120)
 #define MENU_ITEM_H (UI_HI ? 28 : 12)
 #define MENU_HDR_H (UI_HI ? 34 : 0)
-#define MENU_ITEMS 12
+#define MENU_ITEMS 13
 #define MENU_H (MENU_HDR_H + MENU_ITEMS * MENU_ITEM_H + (UI_HI ? 12 : 4))
 #define MENU_Y (TASKBAR_Y - MENU_H - (UI_HI ? 8 : 4))
 
@@ -84,6 +84,7 @@
 #define HIT_TB_C2 3
 #define HIT_TB_SYS 4
 #define HIT_TB_WIN 5
+#define HIT_TB_CLOCK 6
 #define HIT_TB_WINDOW_BASE 400000
 #define HIT_MENU_BASE 100
 #define HIT_CTX_BASE 1000
@@ -110,6 +111,7 @@ struct console {
     int win_id;
     char title[32];
     char term[TERM_ROWS][TERM_COLS];
+    int head;
     int n;
     int cur;
     int col;
@@ -231,7 +233,10 @@ static char clipboard[4096];
 static int clipboard_len;
 static int sel_id = -1;
 static int sel_active;
+static int sel_dragging;
 static int sel_r0, sel_c0, sel_r1, sel_c1;
+static u32 sel_last_tick;
+static int sel_last_win = -1, sel_last_r, sel_last_c;
 
 
 
@@ -304,12 +309,6 @@ static const char cursor_art[18][13] = {
     "X.....XWX...", "......XXX..."
 };
 static int cursor_shape;
-
-static inline u8 inb(u16 port) {
-    u8 value;
-    __asm__ __volatile__("inb %1, %0" : "=a"(value) : "Nd"(port));
-    return value;
-}
 
 static inline void outb(u16 port, u8 value) {
     __asm__ __volatile__("outb %0, %1" : : "a"(value), "Nd"(port));
@@ -803,15 +802,6 @@ static void blit_rect(int x, int y, int w, int h) {
 /* -----------------------------------------------------------------------------
  * RTC / time strings
  * ----------------------------------------------------------------------------- */
-static u8 cmos_read(u8 reg) {
-    outb(0x70, (u8)(0x80 | reg));
-    return inb(0x71);
-}
-
-static int bcd2(u8 v) {
-    return (v >> 4) * 10 + (v & 0x0F);
-}
-
 static void two_digits(char *out, int value) {
     out[0] = (char)('0' + (value / 10) % 10);
     out[1] = (char)('0' + value % 10);
@@ -822,34 +812,27 @@ static void update_clock(int force) {
         return;
     rtc_last_tick = ticks;
     rtc_valid = 1;
-    int sec = bcd2(cmos_read(0x00));
-    int min = bcd2(cmos_read(0x02));
-    int hour = bcd2(cmos_read(0x04));
-    int day = bcd2(cmos_read(0x07));
-    int month = bcd2(cmos_read(0x08));
-    int year = bcd2(cmos_read(0x09));
-    int century = bcd2(cmos_read(0x32));
+    struct kernel_rtc r;
+    kernel_rtc_read(&r);
 
-    clock_hm[0] = (char)('0' + hour / 10);
-    clock_hm[1] = (char)('0' + hour % 10);
+    two_digits(&clock_hm[0], (int)r.hour);
     clock_hm[2] = ':';
-    clock_hm[3] = (char)('0' + min / 10);
-    clock_hm[4] = (char)('0' + min % 10);
+    two_digits(&clock_hm[3], (int)r.minute);
     clock_hm[5] = 0;
 
-    two_digits(&clock_hms[0], hour);
+    two_digits(&clock_hms[0], (int)r.hour);
     clock_hms[2] = ':';
-    two_digits(&clock_hms[3], min);
+    two_digits(&clock_hms[3], (int)r.minute);
     clock_hms[5] = ':';
-    two_digits(&clock_hms[6], sec);
+    two_digits(&clock_hms[6], (int)r.second);
     clock_hms[8] = 0;
 
-    two_digits(&date_str[0], century);
-    two_digits(&date_str[2], year);
+    two_digits(&date_str[0], (int)(r.year / 100u));
+    two_digits(&date_str[2], (int)(r.year % 100u));
     date_str[4] = '-';
-    two_digits(&date_str[5], month);
+    two_digits(&date_str[5], (int)r.month);
     date_str[7] = '-';
-    two_digits(&date_str[8], day);
+    two_digits(&date_str[8], (int)r.day);
     date_str[10] = 0;
 }
 
@@ -1170,15 +1153,144 @@ static void init_windows(void) {
 /* -----------------------------------------------------------------------------
  * Terminal / shell
  * ----------------------------------------------------------------------------- */
+static inline int term_phys(const struct console *c, int logical_row) {
+    if (logical_row < 0)
+        logical_row = 0;
+    if (logical_row >= TERM_ROWS)
+        logical_row = TERM_ROWS - 1;
+    int r = c->head + logical_row;
+    if (r >= TERM_ROWS)
+        r -= TERM_ROWS;
+    return r;
+}
+
+static void sel_normalize(int *sr0, int *sc0, int *sr1, int *sc1) {
+    int r0 = sel_r0, c0 = sel_c0, r1 = sel_r1, c1 = sel_c1;
+    if (r0 > r1 || (r0 == r1 && c0 > c1)) {
+        int tr = r0, tc = c0;
+        r0 = r1; c0 = c1;
+        r1 = tr; c1 = tc;
+    }
+    *sr0 = r0; *sc0 = c0;
+    *sr1 = r1; *sc1 = c1;
+}
+
+static int sel_row_cols(const struct console *c, int r,
+                        int sr0, int sc0, int sr1, int sc1,
+                        int *c0, int *c1) {
+    if (r < sr0 || r > sr1)
+        return 0;
+    *c0 = (r == sr0) ? sc0 : 0;
+    *c1 = (r == sr1) ? sc1 : (c->cols - 1);
+    if (*c0 < 0) *c0 = 0;
+    if (*c1 >= c->cols) *c1 = c->cols - 1;
+    return *c0 <= *c1;
+}
+
+static void sel_clear(void) {
+    if (sel_id >= 0) {
+        struct console *sc = console_for_window(sel_id);
+        if (sc)
+            mark_console_rect(sc);
+    }
+    sel_id = -1;
+    sel_active = 0;
+    sel_dragging = 0;
+}
+
+static void term_copy_selection(const struct console *c) {
+    if (!c || !sel_active || sel_id != c->win_id)
+        return;
+    int sr0, sc0, sr1, sc1;
+    sel_normalize(&sr0, &sc0, &sr1, &sc1);
+    if (sr0 < 0) sr0 = 0;
+    if (sr1 >= c->n) sr1 = c->n - 1;
+    if (sr0 > sr1) {
+        clipboard_len = 0;
+        clipboard[0] = 0;
+        return;
+    }
+    int max_len = (int)sizeof(clipboard) - 1;
+    clipboard_len = 0;
+    for (int r = sr0; r <= sr1 && clipboard_len < max_len; r++) {
+        int c0, c1;
+        if (!sel_row_cols(c, r, sr0, sc0, sr1, sc1, &c0, &c1))
+            continue;
+        int pr = term_phys(c, r);
+        int last = c1;
+        while (last >= c0) {
+            char ch = c->term[pr][last];
+            if (ch != 0 && ch != ' ')
+                break;
+            last--;
+        }
+        for (int col = c0; col <= last && clipboard_len < max_len; col++) {
+            char ch = c->term[pr][col];
+            clipboard[clipboard_len++] = ch ? ch : ' ';
+        }
+        if (r < sr1 && clipboard_len < max_len)
+            clipboard[clipboard_len++] = '\n';
+    }
+    clipboard[clipboard_len] = 0;
+}
+
+static void term_copy_line(const struct console *c) {
+    if (!c || c->cur < 0 || c->cur >= c->n)
+        return;
+    const char *row = c->term[term_phys(c, c->cur)];
+    if (row[0] == 'C' && row[1] == ':' && row[2] == '\\' &&
+        row[3] == '>' && row[4] == ' ')
+        row += 5;
+    int max_len = (int)sizeof(clipboard) - 1;
+    clipboard_len = 0;
+    while (clipboard_len < max_len && row[clipboard_len]) {
+        clipboard[clipboard_len] = row[clipboard_len];
+        clipboard_len++;
+    }
+    clipboard[clipboard_len] = 0;
+}
+
+static void term_paste(int cid) {
+    extern void kernel_kbd_inject(int cid, const char *s);
+    if (cid < 0 || cid >= console_count || clipboard_len <= 0)
+        return;
+    clipboard[clipboard_len] = 0;
+    if (consoles[cid].scroll > 0) {
+        consoles[cid].scroll = 0;
+        mark_console_rect(&consoles[cid]);
+    }
+    kernel_kbd_inject(cid, clipboard);
+}
+
+void gui_console_on_input(int cid) {
+    if (cid < 0 || cid >= console_count || !consoles)
+        return;
+    struct console *c = &consoles[cid];
+    if (focus_win != c->win_id)
+        return;
+    if (c->scroll > 0) {
+        c->scroll = 0;
+        mark_console_rect(c);
+    }
+    if (sel_active && sel_id == c->win_id) {
+        sel_active = 0;
+        sel_dragging = 0;
+        sel_id = -1;
+        mark_console_rect(c);
+    }
+}
+
 static int line_len(struct console *c, int index) {
+    int pr = term_phys(c, index);
     int n = 0;
-    while (n < TERM_COLS - 1 && c->term[index][n])
+    while (n < TERM_COLS - 1 && c->term[pr][n])
         n++;
     return n;
 }
 
 static void term_clear(struct console *c) {
     mark_console_rect(c);
+    c->head = 0;
     for (int r = 0; r < TERM_ROWS; r++)
         for (int col = 0; col < TERM_COLS; col++) {
             c->term[r][col] = 0;
@@ -1192,6 +1304,11 @@ static void term_clear(struct console *c) {
     c->esc = 0;
     c->cur_attr = term_default_attr;
     c->ansi_len = 0;
+    if (sel_id == c->win_id) {
+        sel_id = -1;
+        sel_active = 0;
+        sel_dragging = 0;
+    }
 }
 
 static void term_newline(struct console *c) {
@@ -1201,27 +1318,37 @@ static void term_newline(struct console *c) {
     else
         mark_cells(c, c->n, 0, c->cols);
     if (c->n < TERM_ROWS) {
+        int pr = term_phys(c, c->n);
         for (int col = 0; col < TERM_COLS; col++) {
-            c->term[c->n][col] = 0;
+            c->term[pr][col] = 0;
             if (c->attrs)
-                c->attrs[c->n * TERM_COLS + col] = term_default_attr;
+                c->attrs[pr * TERM_COLS + col] = term_default_attr;
         }
         c->cur = c->n;
         c->n++;
     } else {
-        for (int r = 1; r < TERM_ROWS; r++)
-            for (int col = 0; col < TERM_COLS; col++) {
-                c->term[r - 1][col] = c->term[r][col];
-                if (c->attrs)
-                    c->attrs[(r - 1) * TERM_COLS + col] =
-                        c->attrs[r * TERM_COLS + col];
-            }
+        c->head++;
+        if (c->head >= TERM_ROWS)
+            c->head -= TERM_ROWS;
+        int pr = term_phys(c, TERM_ROWS - 1);
         for (int col = 0; col < TERM_COLS; col++) {
-            c->term[TERM_ROWS - 1][col] = 0;
+            c->term[pr][col] = 0;
             if (c->attrs)
-                c->attrs[(TERM_ROWS - 1) * TERM_COLS + col] = term_default_attr;
+                c->attrs[pr * TERM_COLS + col] = term_default_attr;
         }
         c->cur = TERM_ROWS - 1;
+        if (sel_id == c->win_id && (sel_active || sel_dragging)) {
+            sel_r0--;
+            sel_r1--;
+            if (sel_r0 < 0 && sel_r1 < 0) {
+                sel_active = 0;
+                sel_dragging = 0;
+                sel_id = -1;
+            } else {
+                if (sel_r0 < 0) { sel_r0 = 0; sel_c0 = 0; }
+                if (sel_r1 < 0) { sel_r1 = 0; sel_c1 = 0; }
+            }
+        }
     }
     if (was_scrolled) {
         c->scroll++;
@@ -1308,8 +1435,10 @@ static void scrollbar_draw(struct console *c) {
 }
 
 static void term_attr_put(struct console *c, int row, int col, u8 attr) {
-    if (c->attrs && row >= 0 && row < TERM_ROWS && col >= 0 && col < TERM_COLS)
-        c->attrs[row * TERM_COLS + col] = attr;
+    if (c->attrs && row >= 0 && row < TERM_ROWS && col >= 0 && col < TERM_COLS) {
+        int pr = term_phys(c, row);
+        c->attrs[pr * TERM_COLS + col] = attr;
+    }
 }
 
 static void term_sgr(struct console *c) {
@@ -1404,9 +1533,10 @@ static int term_ansi_final(struct console *c, char ch) {
         mark_console_rect(c);
     } else if (ch == 'K') {
         int start = (p0 == 2) ? 0 : c->col;
+        int pr = term_phys(c, c->cur);
         mark_cells(c, c->cur, start, c->cols);
         for (int i = start; i < TERM_COLS; i++) {
-            c->term[c->cur][i] = 0;
+            c->term[pr][i] = 0;
             term_attr_put(c, c->cur, i, c->cur_attr);
         }
     } else if (ch == 'J') {
@@ -1456,13 +1586,14 @@ static void term_putc_mode(struct console *c, char ch, int insert) {
     if (ch == '\b') {
         int len = line_len(c, c->cur);
         if (c->col > 0) {
+            int pr = term_phys(c, c->cur);
             mark_cells(c, c->cur, c->col - 1, len);
             for (int i = c->col - 1; i < len - 1; i++) {
-                c->term[c->cur][i] = c->term[c->cur][i + 1];
+                c->term[pr][i] = c->term[pr][i + 1];
                 if (c->attrs)
-                    c->attrs[c->cur * TERM_COLS + i] = c->attrs[c->cur * TERM_COLS + i + 1];
+                    c->attrs[pr * TERM_COLS + i] = c->attrs[pr * TERM_COLS + i + 1];
             }
-            c->term[c->cur][len > 0 ? len - 1 : 0] = 0;
+            c->term[pr][len > 0 ? len - 1 : 0] = 0;
             term_attr_put(c, c->cur, len - 1, term_default_attr);
             c->col--;
         }
@@ -1478,27 +1609,28 @@ static void term_putc_mode(struct console *c, char ch, int insert) {
         return;
     if (c->col >= c->cols)
         term_newline(c);
+    int pr = term_phys(c, c->cur);
     int len = line_len(c, c->cur);
     mark_cells(c, c->cur, min_i(c->col, len),
                insert && c->col < len ? len + 1 : c->col + 1);
     if (insert && c->col < len && len < TERM_COLS - 2) {
         for (int i = len; i > c->col; i--) {
-            c->term[c->cur][i] = c->term[c->cur][i - 1];
+            c->term[pr][i] = c->term[pr][i - 1];
             if (c->attrs)
-                c->attrs[c->cur * TERM_COLS + i] = c->attrs[c->cur * TERM_COLS + i - 1];
+                c->attrs[pr * TERM_COLS + i] = c->attrs[pr * TERM_COLS + i - 1];
         }
-        c->term[c->cur][len + 1] = 0;
+        c->term[pr][len + 1] = 0;
     } else if (c->col > len) {
         for (int i = len; i < c->col; i++) {
-            c->term[c->cur][i] = ' ';
+            c->term[pr][i] = ' ';
             term_attr_put(c, c->cur, i, term_default_attr);
         }
     }
-    c->term[c->cur][c->col] = ch;
+    c->term[pr][c->col] = ch;
     term_attr_put(c, c->cur, c->col, c->cur_attr);
     c->col++;
     if (c->col >= len)
-        c->term[c->cur][c->col] = 0;
+        c->term[pr][c->col] = 0;
 }
 
 static void term_putc(struct console *c, char ch) {
@@ -2683,8 +2815,11 @@ static void draw_taskbar(void) {
             taskbar_button(dx, ty + 1, bw, label, HIT_TB_WINDOW_BASE + id, focus_win == id);
             dx += bw + 4;
         }
+        int cpress = is_pressed(HIT_TB_CLOCK);
         classic_bevel(scr_w - 76, ty + 5, 70, TASKBAR_H - 9, 1);
-        text(scr_w - 60, ty + 11, clock_hm, 0);
+        if (cpress)
+            fill_rect(scr_w - 74, ty + 7, 66, TASKBAR_H - 13, 8);
+        text(scr_w - 60, ty + 11, clock_hm, cpress ? 15 : 0);
         return;
     }
     if (UI_HI) {
@@ -2726,6 +2861,11 @@ static void draw_taskbar(void) {
         if (fill < 2) fill = 2;
         if (fill > 42) fill = 42;
         fill_rect(rx + 1, ty + 17, fill, 4, COL_ACCENT_HOV);
+        int c_hov = inside(pointer_x, pointer_y, scr_w - 76, ty + 1, 74, TASKBAR_H - 1);
+        if (is_pressed(HIT_TB_CLOCK))
+            fill_rect(scr_w - 76, ty + 1, 74, TASKBAR_H - 1, COL_TB_ACT);
+        else if (c_hov)
+            fill_rect(scr_w - 76, ty + 1, 74, TASKBAR_H - 1, COL_TB_HOV);
         text(scr_w - 64, ty + 11, clock_hm, 15);
         return;
     }
@@ -2755,9 +2895,10 @@ static void draw_taskbar(void) {
     }
 
     int cx = scr_w - 56;
+    int cpress = is_pressed(HIT_TB_CLOCK);
     fill_rect(cx, ty + 2, 52, 10, 0);
-    fill_rect(cx + 1, ty + 3, 50, 8, 15);
-    text(cx + 10, ty + 3, clock_hm, 0);
+    fill_rect(cx + 1, ty + 3, 50, 8, cpress ? 1 : 15);
+    text(cx + 10, ty + 3, clock_hm, cpress ? 15 : 0);
 }
 
 static void window_frame(int id) {
@@ -2869,11 +3010,11 @@ static void draw_console(int ci) {
     clip_set(c->x + 1, c->y + TITLE_H, c->w - 2, c->h - TITLE_H - 1);
     u8 def_bg = (UI_HI && term_dark) ? COL_DARK_WIN : (term_default_attr >> 4);
     fill_rect(c->x + 1, c->y + TITLE_H, c->w - 2, c->h - TITLE_H - 1, def_bg);
-    int start = c->n > c->rows ? c->n - c->rows - c->scroll : 0;
-    int slo = sel_r0 < sel_r1 ? sel_r0 : sel_r1;
-    int shi = sel_r0 < sel_r1 ? sel_r1 : sel_r0;
-    int clo = sel_c0 < sel_c1 ? sel_c0 : sel_c1;
-    int chi = sel_c0 < sel_c1 ? sel_c1 : sel_c0;
+    int start = first_console_row(c);
+    int sr0 = 0, sc0 = 0, sr1 = 0, sc1 = 0;
+    int has_sel = sel_active && sel_id == c->win_id;
+    if (has_sel)
+        sel_normalize(&sr0, &sc0, &sr1, &sc1);
     int rh = UI_ROW_H;
     int px0 = c->x + TERM_PAD_X;
     for (int r = 0; r < c->rows; r++) {
@@ -2883,14 +3024,16 @@ static void draw_console(int ci) {
         int cy = c->y + TEXT_DY + r * rh;
         if (cy + rh < clip_y0 || cy >= clip_y1)
             continue;
+        int pr = term_phys(c, idx);
+        int rc0 = 0, rc1 = -1;
+        int row_sel = has_sel && sel_row_cols(c, idx, sr0, sc0, sr1, sc1, &rc0, &rc1);
         for (int col = 0; col < c->cols; col++) {
             int cx = px0 + col * 8;
             if (cx + 8 < clip_x0 || cx >= clip_x1)
                 continue;
-            u8 attr = c->attrs ? c->attrs[idx * TERM_COLS + col] : term_default_attr;
-            char ch = c->term[idx][col];
-            int inv = sel_active && sel_id == c->win_id && idx >= slo && idx <= shi &&
-                      col >= clo && col <= chi;
+            u8 attr = c->attrs ? c->attrs[pr * TERM_COLS + col] : term_default_attr;
+            char ch = c->term[pr][col];
+            int inv = row_sel && col >= rc0 && col <= rc1;
             u8 bg = inv ? (attr & 15) : (attr >> 4);
             u8 fg = inv ? (attr >> 4) : (attr & 15);
             if (UI_HI) {
@@ -2972,12 +3115,12 @@ static void draw_menu(void) {
         return;
     const char *items[MENU_ITEMS] = {
         "Terminal", "Files", "Editor", "Paint", "Python",
-        "Task Monitor", "Calculator", "Games", "Settings", "About MiniOS",
-        "Reboot", "Shut Down"
+        "Task Monitor", "Calculator", "Clock", "Games", "Settings",
+        "About MiniOS", "Reboot", "Shut Down"
     };
     static const u8 mcols[MENU_ITEMS] = {
         COL_DARK_WIN, 14, COL_ACCENT, 12, COL_ACCENT_HOV,
-        3, 9, 2, COL_TEXT_SEC, COL_ACCENT, 6, 4
+        3, 9, 11, 2, COL_TEXT_SEC, COL_ACCENT, 6, 4
     };
     if (UI_HI && desktop_theme == 3) {
         classic_bevel(MENU_X, MENU_Y, MENU_W, MENU_H, 0);
@@ -2989,7 +3132,7 @@ static void draw_menu(void) {
         text(MENU_X + 32, MENU_Y + 9, "MiniOS 2.0", 15);
         for (int i = 0; i < MENU_ITEMS; i++) {
             int iy = MENU_Y + MENU_HDR_H + 6 + i * MENU_ITEM_H;
-            if ((i == 8 || i == 10) && vbe_bpp == 32 && fb32) {
+            if ((i == 9 || i == 11) && vbe_bpp == 32 && fb32) {
                 fill_rect32(MENU_X + 8, iy - 2, MENU_W - 16, 1, 0x00808080u);
                 fill_rect32(MENU_X + 8, iy - 1, MENU_W - 16, 1, 0x00FFFFFFu);
             }
@@ -3026,7 +3169,7 @@ static void draw_menu(void) {
 
         for (int i = 0; i < MENU_ITEMS; i++) {
             int iy = MENU_Y + MENU_HDR_H + 6 + i * MENU_ITEM_H;
-            if (i == 7 || i == 9)
+            if (i == 9 || i == 11)
                 fill_rect(MENU_X + 10, iy - 1, MENU_W - 20, 1, sep);
             int hov = inside(pointer_x, pointer_y, MENU_X + 6, iy, MENU_W - 12, MENU_ITEM_H);
             int hit = HIT_MENU_BASE + i;
@@ -3196,7 +3339,7 @@ static const char *ctx_label(int i) {
     if (ctx_target >= 0) {
         static const char *items[7] = {
             "Scroll top", "Scroll bottom", "Clear", "Minimize", "Close",
-            "Copy line", "Paste"
+            "Copy", "Paste"
         };
         return (i >= 0 && i < 7) ? items[i] : "";
     }
@@ -3254,22 +3397,12 @@ static void activate_context(int idx) {
         } else if (idx == 3) minimize_window(win_id);
         else if (idx == 4) hide_window(win_id);
         else if (idx == 5) {
-            const char *row = c->term[c->cur];
-            if (row[0] == 'C' && row[1] == ':' && row[2] == '\\' &&
-                row[3] == '>' && row[4] == ' ')
-                row += 5;
-            clipboard_len = 0;
-            while (row[clipboard_len] && clipboard_len < 255) {
-                clipboard[clipboard_len] = row[clipboard_len];
-                clipboard_len++;
-            }
-            clipboard[clipboard_len] = 0;
+            if (sel_active && sel_id == win_id)
+                term_copy_selection(c);
+            else
+                term_copy_line(c);
         } else if (idx == 6) {
-            extern void kernel_kbd_inject(int cid, const char *s);
-            if (clipboard_len > 0) {
-                clipboard[clipboard_len] = 0;
-                kernel_kbd_inject(target, clipboard);
-            }
+            term_paste(target);
         }
         return;
     }
@@ -4067,6 +4200,7 @@ static void mark_icon_area(int i) {
 
 static int is_taskbar_hit(int hit) {
     return hit == HIT_START || hit == HIT_TB_SYS || hit == HIT_TB_WIN ||
+           hit == HIT_TB_CLOCK ||
            (hit >= HIT_TB_WINDOW_BASE && hit < HIT_TB_WINDOW_BASE + win_live);
 }
 
@@ -4578,12 +4712,14 @@ static int hit_test(int x, int y) {
             if (inside(x, y, 0, TASKBAR_Y, 48, TASKBAR_H)) return HIT_START;
             if (inside(x, y, 50, TASKBAR_Y, 52, TASKBAR_H)) return HIT_TB_SYS;
             if (inside(x, y, 104, TASKBAR_Y, 56, TASKBAR_H)) return HIT_TB_WIN;
+            if (inside(x, y, scr_w - 76, TASKBAR_Y, 76, TASKBAR_H)) return HIT_TB_CLOCK;
             int id = taskbar_dynamic_hit(x, y);
             return id >= 0 ? (HIT_TB_WINDOW_BASE + id) : HIT_NONE;
         }
         if (inside(x, y, 2, TASKBAR_Y, 44, 14)) return HIT_START;
         if (inside(x, y, 48, TASKBAR_Y, 50, 14)) return HIT_TB_SYS;
         if (inside(x, y, 100, TASKBAR_Y, 56, 14)) return HIT_TB_WIN;
+        if (inside(x, y, scr_w - 56, TASKBAR_Y, 52, 14)) return HIT_TB_CLOCK;
         int id = taskbar_dynamic_hit(x, y);
         return id >= 0 ? (HIT_TB_WINDOW_BASE + id) : HIT_NONE;
     }
@@ -4894,6 +5030,7 @@ static void activate_hit(int hit) {
         return;
     }
     if (hit == HIT_TB_SYS) { gui_shell_exec("settings system"); return; }
+    if (hit == HIT_TB_CLOCK) { gui_shell_exec("clock"); return; }
     if (hit == HIT_TB_WIN) {
         list_open = !list_open;
         list_sel = focus_win >= 0 ? focus_win : 0;
@@ -4968,10 +5105,11 @@ static void activate_hit(int hit) {
         else if (idx == 4) gui_shell_exec("py");
         else if (idx == 5) gui_shell_exec("top -g");
         else if (idx == 6) gui_shell_exec("calc");
-        else if (idx == 7) gui_shell_exec("snake");
-        else if (idx == 8) gui_shell_exec("settings");
-        else if (idx == 9) gui_shell_exec("settings about");
-        else if (idx == 10) {
+        else if (idx == 7) gui_shell_exec("clock");
+        else if (idx == 8) gui_shell_exec("snake");
+        else if (idx == 9) gui_shell_exec("settings");
+        else if (idx == 10) gui_shell_exec("settings about");
+        else if (idx == 11) {
             extern void machine_reboot(void);
             machine_reboot();
         } else {
@@ -4987,6 +5125,24 @@ void gui_mouse_wheel(int dz) {
         if (list_sel < 0) list_sel = 0;
         if (list_sel >= win_live) list_sel = win_live - 1;
         return;
+    }
+    for (int i = win_live - 1; i >= 0; i--) {
+        int id = zorder[i];
+        struct window *w = &wins[id];
+        if (!w->visible || !inside(pointer_x, pointer_y, w->x, w->y, w->w, w->h))
+            continue;
+        int cslot = canvas_slot_for_window(id);
+        if (cslot >= 0 && canvases[cslot].open) {
+            canvas_active = &canvases[cslot];
+            canvas_push_event(GUI_EV_WHEEL, 0, dz, 0, 0);
+            return;
+        }
+        struct console *cw = console_for_window(id);
+        if (cw) {
+            term_scroll_by(cw, dz * 3);
+            return;
+        }
+        break;
     }
     int cslot = canvas_slot_for_window(focus_win);
     if (cslot >= 0 && canvases[cslot].open) {
@@ -5144,8 +5300,22 @@ void gui_mouse_event(int x, int y, int buttons) {
         }
     }
 
+    if ((buttons & 4) && !(last_buttons & 4) &&
+        hit >= HIT_BODY_BASE && hit < HIT_BODY_BASE + win_live) {
+        int id = hit - HIT_BODY_BASE;
+        int mci = console_index_for_window(id);
+        if (mci >= 0) {
+            focus_window(id);
+            term_paste(mci);
+            last_buttons = buttons;
+            return;
+        }
+    }
+
     if (press) {
         pressed_hit = hit;
+        if (sel_active && hit != HIT_BODY_BASE + sel_id && hit != HIT_SCROLL_BASE + sel_id)
+            sel_clear();
         if (hit >= HIT_SCROLL_BASE && hit < HIT_SCROLL_BASE + win_live) {
             int id = hit - HIT_SCROLL_BASE;
             int cidx = console_index_for_window(id);
@@ -5184,39 +5354,87 @@ void gui_mouse_event(int x, int y, int buttons) {
             int ctx_ci = console_index_for_window(id);
             if (ctx_ci >= 0) {
                 struct console *c = &consoles[ctx_ci];
-                int start = c->n > c->rows ? c->n - c->rows - c->scroll : 0;
+                int start = first_console_row(c);
                 int rr = (y - (c->y + TEXT_DY)) / UI_ROW_H;
                 int cc = (x - (c->x + TERM_PAD_X)) / 8;
                 if (rr < 0) rr = 0;
                 if (rr >= c->rows) rr = c->rows - 1;
                 if (cc < 0) cc = 0;
                 if (cc >= c->cols) cc = c->cols - 1;
-                sel_id = id;
-                sel_active = 0;
-                sel_r0 = sel_r1 = start + rr;
-                sel_c0 = sel_c1 = cc;
+                int lrow = start + rr;
+                if (lrow >= c->n) lrow = c->n > 0 ? c->n - 1 : 0;
+                if (sel_active)
+                    sel_clear();
+                if (sel_last_win == id && (u32)(ticks - sel_last_tick) < 35 &&
+                    sel_last_r == lrow && sel_last_c == cc) {
+                    int pr = term_phys(c, lrow);
+                    char target_ch = c->term[pr][cc];
+                    int is_ws = (target_ch == 0 || target_ch == ' ');
+                    int wc0 = cc, wc1 = cc;
+                    while (wc0 > 0) {
+                        char ch = c->term[pr][wc0 - 1];
+                        int ws = (ch == 0 || ch == ' ');
+                        if (ws != is_ws)
+                            break;
+                        wc0--;
+                    }
+                    while (wc1 + 1 < c->cols) {
+                        char ch = c->term[pr][wc1 + 1];
+                        int ws = (ch == 0 || ch == ' ');
+                        if (ws != is_ws)
+                            break;
+                        wc1++;
+                    }
+                    sel_id = id;
+                    sel_active = 1;
+                    sel_dragging = 0;
+                    sel_r0 = sel_r1 = lrow;
+                    sel_c0 = wc0;
+                    sel_c1 = wc1;
+                    sel_last_win = -1;
+                    term_copy_selection(c);
+                    mark_console_rect(c);
+                } else {
+                    sel_last_win = id;
+                    sel_last_tick = ticks;
+                    sel_last_r = lrow;
+                    sel_last_c = cc;
+                    sel_id = id;
+                    sel_active = 0;
+                    sel_dragging = 1;
+                    sel_r0 = sel_r1 = lrow;
+                    sel_c0 = sel_c1 = cc;
+                }
             }
         } else if (hit == HIT_NONE) {
             focus_win = -1;
         }
     }
 
-    if ((buttons & 1) && sel_id >= 0) {
+    if ((buttons & 1) && sel_dragging && sel_id >= 0) {
         struct console *c = console_for_window(sel_id);
         if (c) {
             int old_r = sel_r1, old_c = sel_c1;
-            int start = c->n > c->rows ? c->n - c->rows - c->scroll : 0;
+            int old_scroll = c->scroll;
+            if (y < c->y + TEXT_DY)
+                term_scroll_by(c, 1);
+            else if (y >= c->y + TEXT_DY + c->rows * UI_ROW_H)
+                term_scroll_by(c, -1);
+            int start = first_console_row(c);
             int rr = (y - (c->y + TEXT_DY)) / UI_ROW_H;
             int cc = (x - (c->x + TERM_PAD_X)) / 8;
+            if (y < c->y + TEXT_DY) rr = 0;
             if (rr < 0) rr = 0;
             if (rr >= c->rows) rr = c->rows - 1;
             if (cc < 0) cc = 0;
             if (cc >= c->cols) cc = c->cols - 1;
-            sel_r1 = start + rr;
+            int lrow = start + rr;
+            if (lrow >= c->n) lrow = c->n > 0 ? c->n - 1 : 0;
+            sel_r1 = lrow;
             sel_c1 = cc;
             if (sel_r1 != sel_r0 || sel_c1 != sel_c0)
                 sel_active = 1;
-            if (old_r != sel_r1 || old_c != sel_c1)
+            if (old_r != sel_r1 || old_c != sel_c1 || old_scroll != c->scroll)
                 mark_console_rect(c);
         }
     }
@@ -5229,30 +5447,19 @@ void gui_mouse_event(int x, int y, int buttons) {
     }
 
     if (release) {
-        if (sel_id >= 0 && sel_active) {
-            int slo = sel_r0 < sel_r1 ? sel_r0 : sel_r1;
-            int shi = sel_r0 < sel_r1 ? sel_r1 : sel_r0;
-            int clo = sel_c0 < sel_c1 ? sel_c0 : sel_c1;
-            int chi = sel_c0 < sel_c1 ? sel_c1 : sel_c0;
-            struct console *c = console_for_window(sel_id);
-            mark_console_rect(c);
-            clipboard_len = 0;
-            for (int r = slo; r <= shi && clipboard_len < 255; r++) {
-                for (int col = clo; col <= chi && clipboard_len < 255; col++) {
-                    char ch = c->term[r][col];
-                    if (ch)
-                        clipboard[clipboard_len++] = ch;
+        if (sel_dragging) {
+            sel_dragging = 0;
+            if (sel_id >= 0 && sel_active) {
+                struct console *c = console_for_window(sel_id);
+                if (c) {
+                    term_copy_selection(c);
+                    mark_console_rect(c);
                 }
-                if (clipboard_len < 255)
-                    clipboard[clipboard_len++] = '\n';
+            } else {
+                sel_id = -1;
+                sel_active = 0;
             }
-            while (clipboard_len > 0 &&
-                   (clipboard[clipboard_len - 1] == '\n' ||
-                    clipboard[clipboard_len - 1] == ' '))
-                clipboard_len--;
         }
-        sel_id = -1;
-        sel_active = 0;
         snap_mode = 0;
         if (pressed_hit != HIT_NONE && hit == pressed_hit)
             activate_hit(pressed_hit);
@@ -5300,6 +5507,10 @@ void gui_key(char ch) {
         return;
     }
     if (ch == 27) {
+        if (sel_active) {
+            sel_clear();
+            return;
+        }
         if (console_index_for_window(focus_win) < 0)
             focus_window(WIN_C0);
         return;
@@ -5368,6 +5579,26 @@ void gui_special(int key) {
             focus_window(consoles[4].win_id);
         menu_open = 0;
         list_open = 0;
+    } else if (key == 15) {
+        struct console *c = console_for_window(focus_win);
+        if (c)
+            term_scroll_by(c, c->rows > 1 ? c->rows - 1 : 1);
+    } else if (key == 16) {
+        struct console *c = console_for_window(focus_win);
+        if (c)
+            term_scroll_by(c, -(c->rows > 1 ? c->rows - 1 : 1));
+    } else if (key == 17) {
+        struct console *c = console_for_window(focus_win);
+        if (c) {
+            if (sel_active && sel_id == c->win_id)
+                term_copy_selection(c);
+            else
+                term_copy_line(c);
+        }
+    } else if (key == 18) {
+        int cid = console_index_for_window(focus_win);
+        if (cid >= 0)
+            term_paste(cid);
     }
 }
 

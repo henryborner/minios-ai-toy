@@ -323,6 +323,12 @@ int minios_kdiag(const char *cmd) {
     return sys_sys_ctl(7, (uint32_t)(uintptr_t)cmd, 0);
 }
 
+int minios_rtc_get(struct minios_rtc *out) {
+    if (!out)
+        return -1;
+    return sys_rtc_get(out);
+}
+
 int minios_spawn_ex(const struct minios_spawn_req *req) {
     if (!req)
         return -1;
@@ -339,6 +345,30 @@ int minios_readdir(uint32_t index, struct minios_dirent *de) {
     if (!de)
         return 0;
     return sys_readdir_idx(index, de);
+}
+
+int minios_mkdir(const char *path) {
+    if (!path)
+        return -1;
+    return sys_mkdir(path);
+}
+
+int minios_rmdir(const char *path) {
+    if (!path)
+        return -1;
+    return sys_rmdir(path);
+}
+
+int minios_readdir_path(const char *path, uint32_t index, struct minios_dirent *de) {
+    if (!de)
+        return 0;
+    return sys_readdir_path(path, index, de);
+}
+
+int minios_disk_info(struct minios_diskinfo *out) {
+    if (!out)
+        return -1;
+    return sys_disk_info(out);
 }
 
 int minios_sysinfo(struct minios_sysinfo *si) {

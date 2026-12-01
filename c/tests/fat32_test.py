@@ -1,0 +1,515 @@
+#!/usr/bin/env python3
+"""End-to-end verification for ATA/IDE PIO + FAT32 read/write + Directory VFS (D:/).
+
+100% original MIT code. Exercises a booted MiniOS-C.img with an attached
+MBR-partitioned FAT32 IDE disk image across TWO cold-boot QEMU sessions:
+
+1. Host builds a 40 MB MBR-partitioned FAT32 image seeded with `SEED.TXT`
+   and `DESKTOP/WELCOME.TXT`.
+2. Session 1:
+   - `metrics` baseline + `hdinfo` (ATA + FAT32 D: mounted)
+   - Reads host-created `D:/SEED.TXT` and `D:/DESKTOP/WELCOME.TXT`
+   - Directory & file ops: `D:`, `pwd`, `mkdir TESTDIR`, `cd TESTDIR`,
+     `mkdir SUB`, redirection `>`, `mv`, `mv` into dir, cross-drive `cp`
+     (`C:` <-> `D:`), non-empty `rmdir` refusal, empty `rmdir` success
+   - Writes/seeks/verifies a >128 KB (`143,360` B) multi-cluster binary file
+     `D:/BIG140K.BIN` via compiled C program (`cc`)
+   - Copies `C:CLOCK.MEX` -> `D:/BIN/CLK.MEX` and executes `D:/BIN/CLK.MEX --selftest`
+   - MicroPython on `D:`: `open('D:/PYOUT.TXT','w')`, `os.mkdir('D:/PYDIR')`, `os.listdir('D:/')`
+   - `sync` + `metrics` after == before (0 frame leak)
+3. Host-side raw FAT32 disk audit:
+   - Verifies `FAT1 == FAT2`, valid non-looping cluster chains, exact
+     `143,360` B bytes of `BIG140K.BIN`, non-zero >= 2026 DOS RTC date stamp,
+     and clean removal of deleted entries.
+4. Session 2 (cold reboot with same FAT32 disk image):
+   - Verifies all persisted files, directories, checksums, and `.MEX` on `D:`!
+"""
+from __future__ import annotations
+
+import os
+import re
+import socket
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+IMAGE = ROOT / "MiniOS-C.img"
+QEMU = os.environ.get(
+    "MINIOS_QEMU",
+    r"C:\msys64\ucrt64\bin\qemu-system-i386.exe" if os.name == "nt"
+    else "qemu-system-i386",
+)
+
+KEYMAP = {
+    " ": "spc", "\n": "ret", "\t": "tab", "-": "minus", ".": "dot",
+    "/": "slash", "=": "equal", "*": "shift-8", "(": "shift-9",
+    ")": "shift-0", "+": "shift-equal", ":": "shift-semicolon",
+    "_": "shift-minus", ",": "comma", ";": "semicolon",
+    "'": "apostrophe", "\\": "backslash", "[": "bracket_left",
+    "]": "bracket_right", "<": "shift-comma", ">": "shift-dot",
+    '"': "shift-apostrophe", "{": "shift-bracket_left",
+    "}": "shift-bracket_right", "!": "shift-1", "@": "shift-2",
+    "#": "shift-3", "$": "shift-4", "%": "shift-5", "^": "shift-6",
+    "&": "shift-7", "|": "shift-backslash", "?": "shift-slash",
+    "~": "shift-grave_accent",
+}
+
+
+def free_port() -> int:
+    s = socket.socket()
+    s.bind(("127.0.0.1", 0))
+    port = s.getsockname()[1]
+    s.close()
+    return port
+
+
+class Hmp:
+    def __init__(self, port: int):
+        for _ in range(50):
+            try:
+                self.s = socket.create_connection(("127.0.0.1", port), timeout=5)
+                break
+            except OSError:
+                time.sleep(0.15)
+        self.s.settimeout(0.02)
+        time.sleep(0.15)
+        self._drain()
+
+    def _drain(self) -> None:
+        try:
+            while self.s.recv(4096):
+                pass
+        except Exception:
+            pass
+
+    def cmd(self, line: str) -> None:
+        self.s.sendall((line + "\n").encode())
+        time.sleep(0.015)
+        self._drain()
+
+    def key(self, k: str) -> None:
+        self.cmd("sendkey " + k)
+
+    def type(self, text: str) -> None:
+        for c in text:
+            if c == "\n":
+                self.key("ret")
+            elif c == "\t":
+                self.key("tab")
+            elif "A" <= c <= "Z":
+                self.key("shift-" + c.lower())
+            else:
+                self.key(KEYMAP.get(c, c))
+            time.sleep(0.012)
+
+
+def log_bytes(p: Path) -> bytes:
+    return p.read_bytes() if p.exists() else b""
+
+
+def log_size(p: Path) -> int:
+    return p.stat().st_size if p.exists() else 0
+
+
+def wait_for(p: Path, token: bytes, offset: int, timeout: float = 20.0) -> bytes:
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        data = log_bytes(p)[offset:]
+        if token in data:
+            return data
+        time.sleep(0.1)
+    tail = log_bytes(p)[offset:][-1200:]
+    raise AssertionError(f"timed out waiting for {token!r}; got: {tail!r}")
+
+
+def get_metrics(h: Hmp, log: Path) -> tuple[int, int]:
+    off = log_size(log)
+    h.type("metrics\n")
+    data = wait_for(log, b"[metrics] free=", off, 10.0)
+    m = re.findall(rb"\[metrics\] free=(\d+) total=(\d+)", data)
+    if not m:
+        raise AssertionError(f"metrics parse failed: {data!r}")
+    return int(m[-1][0]), int(m[-1][1])
+
+
+def kill_proc(p: subprocess.Popen[bytes]) -> None:
+    if p.poll() is not None:
+        return
+    p.terminate()
+    try:
+        p.wait(timeout=3)
+    except subprocess.TimeoutExpired:
+        p.kill()
+        p.wait(timeout=3)
+
+
+def dos_stamp(year: int = 2026, month: int = 12, day: int = 1,
+              hour: int = 12, minute: int = 0, sec: int = 0) -> tuple[int, int]:
+    date = ((year - 1980) << 9) | (month << 5) | day
+    tm = (hour << 11) | (minute << 5) | (sec // 2)
+    return date, tm
+
+
+def make_dirent(name11: bytes, attr: int, clus: int, size: int) -> bytes:
+    assert len(name11) == 11
+    date, tm = dos_stamp()
+    de = struct.pack(
+        "<11sBBBHHHHHHHI",
+        name11, attr, 0, 0, tm, date, date,
+        (clus >> 16) & 0xFFFF, tm, date, clus & 0xFFFF, size,
+    )
+    assert len(de) == 32
+    return de
+
+
+def create_seeded_fat32_disk(img_path: Path) -> dict[str, int]:
+    """Create a 40 MB MBR-partitioned FAT32 image with host seed files."""
+    disk_mb = 40
+    total_sectors = disk_mb * 2048
+    part_lba = 2048
+    part_secs = total_sectors - part_lba
+    spc = 1
+    rsvd = 32
+    nfats = 2
+    fat_sz = 620
+    data_secs = part_secs - rsvd - nfats * fat_sz
+    assert data_secs >= 65525
+
+    buf = bytearray(total_sectors * 512)
+
+    # MBR partition 0 (type 0x0C FAT32 LBA)
+    pe = struct.pack("<BBBBBBBBII", 0x00, 0x20, 0x21, 0x00, 0x0C,
+                     0xFE, 0xFF, 0xFF, part_lba, part_secs)
+    buf[446:462] = pe
+    buf[510:512] = b"\x55\xAA"
+
+    # VBR
+    vbr = bytearray(512)
+    vbr[0:3] = b"\xEB\x58\x90"
+    vbr[3:11] = b"MINIOS2 "
+    struct.pack_into("<HBHBHHBHHHII", vbr, 11,
+                     512, spc, rsvd, nfats, 0, 0, 0xF8, 0, 63, 255, part_lba, part_secs)
+    struct.pack_into("<IHHIHH12xBBB4s11s8s", vbr, 36,
+                     fat_sz, 0, 0, 2, 1, 6,
+                     0x80, 0, 0x29, b"M2HD", b"MINIOS_HD  ", b"FAT32   ")
+    vbr[510:512] = b"\x55\xAA"
+    voff = part_lba * 512
+    buf[voff:voff + 512] = vbr
+    buf[voff + 6 * 512:voff + 7 * 512] = vbr
+
+    # FSInfo
+    fsi = bytearray(512)
+    struct.pack_into("<I", fsi, 0, 0x41615252)
+    struct.pack_into("<IIII", fsi, 484, 0x61417272, data_secs - 4, 6, 0xAA550000)
+    # Set final signature word at offset 508 properly (0xAA550000 == bytes 00 00 55 AA)
+    struct.pack_into("<I", fsi, 508, 0xAA550000)
+    buf[voff + 512:voff + 1024] = fsi
+
+    def put_clus(clus: int, data: bytes) -> None:
+        lba = part_lba + rsvd + nfats * fat_sz + (clus - 2) * spc
+        off = lba * 512
+        buf[off:off + len(data)] = data
+
+    def set_fat(clus: int, val: int) -> None:
+        for f in range(nfats):
+            foff = (part_lba + rsvd + f * fat_sz) * 512 + clus * 4
+            struct.pack_into("<I", buf, foff, val)
+
+    set_fat(0, 0x0FFFFFF8)
+    set_fat(1, 0x0FFFFFFF)
+    for c in (2, 3, 4, 5):
+        set_fat(c, 0x0FFFFFFF)
+
+    seed_data = b"Host-created FAT32 seed payload!\n"
+    welcome_data = b"Welcome to MiniOS D:/DESKTOP!\n"
+    put_clus(4, seed_data)
+    put_clus(5, welcome_data)
+
+    root_dir = (
+        make_dirent(b"MINIOS_HD  ", 0x08, 0, 0)
+        + make_dirent(b"SEED    TXT", 0x20, 4, len(seed_data))
+        + make_dirent(b"DESKTOP    ", 0x10, 3, 0)
+    )
+    put_clus(2, root_dir)
+
+    desk_dir = (
+        make_dirent(b".          ", 0x10, 3, 0)
+        + make_dirent(b"..         ", 0x10, 0, 0)
+        + make_dirent(b"WELCOME TXT", 0x20, 5, len(welcome_data))
+    )
+    put_clus(3, desk_dir)
+
+    img_path.write_bytes(buf)
+    return {
+        "part_lba": part_lba,
+        "rsvd": rsvd,
+        "nfats": nfats,
+        "fat_sz": fat_sz,
+        "spc": spc,
+        "root_clus": 2,
+    }
+
+
+def _name_from_83(raw: bytes) -> str:
+    base = raw[0:8].decode("ascii", errors="replace").rstrip(" ")
+    ext = raw[8:11].decode("ascii", errors="replace").rstrip(" ")
+    return f"{base}.{ext}" if ext else base
+
+
+def audit_fat32_disk(img_path: Path, info: dict[str, int]) -> None:
+    """Audit FAT1==FAT2, cluster chains, 140 KB payload, timestamps, and deletes."""
+    data = img_path.read_bytes()
+    part_lba = info["part_lba"]
+    rsvd = info["rsvd"]
+    nfats = info["nfats"]
+    fat_sz = info["fat_sz"]
+    spc = info["spc"]
+    data_lba = part_lba + rsvd + nfats * fat_sz
+
+    fat1_off = (part_lba + rsvd) * 512
+    fat2_off = (part_lba + rsvd + fat_sz) * 512
+    fat_bytes = fat_sz * 512
+    fat1 = data[fat1_off:fat1_off + fat_bytes]
+    fat2 = data[fat2_off:fat2_off + fat_bytes]
+    assert fat1 == fat2, "FAT1 and FAT2 diverged!"
+
+    def next_clus(c: int) -> int:
+        return struct.unpack_from("<I", fat1, c * 4)[0] & 0x0FFFFFFF
+
+    def read_chain(start: int, size: int | None = None) -> bytes:
+        if start < 2:
+            return b""
+        seen: set[int] = set()
+        out = bytearray()
+        c = start
+        while 2 <= c < 0x0FFFFFF8:
+            assert c not in seen, f"cluster loop at {c}"
+            seen.add(c)
+            off = (data_lba + (c - 2) * spc) * 512
+            out.extend(data[off:off + spc * 512])
+            c = next_clus(c)
+        return bytes(out[:size]) if size is not None else bytes(out)
+
+    def read_dir(start: int) -> dict[str, tuple[int, int, int, int]]:
+        raw = read_chain(start)
+        entries: dict[str, tuple[int, int, int, int]] = {}
+        for off in range(0, len(raw), 32):
+            de = raw[off:off + 32]
+            if de[0] == 0x00:
+                break
+            if de[0] == 0xE5 or de[11] == 0x0F or (de[11] & 0x08):
+                continue
+            name = _name_from_83(de[:11])
+            attr = de[11]
+            chi, wdate, clo, sz = struct.unpack_from("<H2xHHI", de, 20)
+            clus = (chi << 16) | clo
+            entries[name] = (attr, clus, sz, wdate)
+        return entries
+
+    root = read_dir(info["root_clus"])
+    for req in ("SEED.TXT", "DESKTOP", "TESTDIR", "BIG140K.BIN", "BIN", "PYOUT.TXT", "PYDIR"):
+        assert req in root, f"missing root entry {req}: got {list(root.keys())}"
+    assert "EMPTYD" not in root and "DELETEME.TXT" not in root, (
+        f"deleted entries still visible in root: {list(root.keys())}"
+    )
+
+    pyout = read_chain(root["PYOUT.TXT"][1], root["PYOUT.TXT"][2])
+    assert pyout == b"mpy-fat32-ok", f"unexpected PYOUT.TXT: {pyout!r}"
+
+    attr, big_clus, big_sz, big_date = root["BIG140K.BIN"]
+    assert big_sz == 143360, f"expected 143360 B, got {big_sz}"
+    year = ((big_date >> 9) & 0x7F) + 1980
+    assert year >= 2026, f"unexpected DOS year {year} (raw 0x{big_date:04x})"
+    big_bytes = read_chain(big_clus, big_sz)
+    expected = bytes(((i * 73 + 19) & 0xFF) for i in range(143360))
+    assert big_bytes == expected, "BIG140K.BIN payload mismatch on host disk image!"
+
+    testdir = read_dir(root["TESTDIR"][1])
+    assert "A.TXT" not in testdir and "B.TXT" not in testdir, (
+        f"renamed files still in TESTDIR: {list(testdir.keys())}"
+    )
+    assert "SUB" in testdir and "H.C" in testdir and "CKT" not in testdir, (
+        f"TESTDIR bad: {list(testdir.keys())}"
+    )
+    subdir = read_dir(testdir["SUB"][1])
+    assert "B.TXT" in subdir, f"TESTDIR/SUB missing B.TXT: {list(subdir.keys())}"
+    btxt = read_chain(subdir["B.TXT"][1], subdir["B.TXT"][2])
+    assert b"FAT32_HELLO" in btxt, f"unexpected SUB/B.TXT bytes: {btxt!r}"
+
+    bindir = read_dir(root["BIN"][1])
+    assert "CLK.MEX" in bindir and bindir["CLK.MEX"][2] > 4096
+    print("[PASS] 6. Host FAT32 audit: FAT1==FAT2, 140 KB chain exact, 2026 RTC date, dirs clean")
+
+
+def boot_qemu(td_path: Path, disk_img: Path, log: Path, name: str) -> tuple[subprocess.Popen[bytes], Hmp]:
+    port = free_port()
+    p = subprocess.Popen([
+        QEMU, "-name", name,
+        "-drive", f"file={IMAGE},if=floppy,format=raw,readonly=on",
+        "-drive", f"file={disk_img},if=ide,format=raw",
+        "-boot", "a", "-m", "128", "-vga", "std",
+        "-display", "none",
+        "-monitor", f"tcp:127.0.0.1:{port},server,nowait",
+        "-serial", f"file:{log}", "-rtc", "base=localtime",
+    ], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    time.sleep(3.5)
+    return p, Hmp(port)
+
+
+def main() -> int:
+    if not IMAGE.exists() or IMAGE.stat().st_size != 1_474_560:
+        raise SystemExit(f"bad MiniOS-C.img: {IMAGE}")
+
+    with tempfile.TemporaryDirectory() as td:
+        td_path = Path(td)
+        disk_img = td_path / "fat32_hd.img"
+        info = create_seeded_fat32_disk(disk_img)
+
+        # ---- Session 1 ----
+        log1 = td_path / "session1.log"
+        p, h = boot_qemu(td_path, disk_img, log1, "MiniOS-fat32-s1")
+        try:
+            free0, tot0 = get_metrics(h, log1)
+            print(f"[metrics] baseline free={free0}/{tot0}")
+
+            # 1. hdinfo + read host-created files
+            off = log_size(log1)
+            h.type("hdinfo > C:O1.TXT ; cat D:/SEED.TXT >> C:O1.TXT ; cat D:/DESKTOP/WELCOME.TXT >> C:O1.TXT ; download O1.TXT\n")
+            d1 = wait_for(log1, b"<<<END>>>", off, 12.0)
+            assert b"FAT32 D: mounted" in d1 and b"MINIOS_HD" in d1, f"hdinfo bad: {d1!r}"
+            assert b"Host-created FAT32 seed payload!" in d1, f"SEED.TXT read failed: {d1!r}"
+            assert b"Welcome to MiniOS D:/DESKTOP!" in d1, f"WELCOME.TXT read failed: {d1!r}"
+            print("[PASS] 1. ATA/IDE probe, FAT32 mount, and host->guest file read")
+
+            # 2. Shell navigation, mkdir/rmdir, mv, cross-drive cp
+            off = log_size(log1)
+            h.type("D:\n")
+            h.type("pwd > C:O2.TXT ; mkdir TESTDIR ; cd TESTDIR ; pwd >> C:O2.TXT\n")
+            h.type("mkdir SUB ; mkdir CKT ; echo FAT32_HELLO > A.TXT\n")
+            h.type("mv A.TXT B.TXT ; mv B.TXT SUB ; cat SUB/B.TXT >> C:O2.TXT\n")
+            h.type("cp C:HELLO.C D:/TESTDIR/H.C ; cp D:/TESTDIR/SUB/B.TXT C:FROMHD.TXT ; cat C:FROMHD.TXT >> C:O2.TXT\n")
+            h.type("rmdir CKT ; cd .. ; mkdir EMPTYD ; echo X > DELETEME.TXT ; rm DELETEME.TXT ; rmdir EMPTYD\n")
+            h.type("cd TESTDIR ; ls > C:O2LS.TXT ; cd ..\n")
+            h.type("download O2.TXT\n")
+            d2 = wait_for(log1, b"<<<END>>>", off, 15.0)
+            assert b"D:/\n" in d2 and b"D:/TESTDIR\n" in d2, f"pwd failed: {d2!r}"
+            assert d2.count(b"FAT32_HELLO") >= 2, f"mv/cp roundtrip failed: {d2!r}"
+
+            # Check non-empty rmdir fails while TESTDIR has files
+            off = log_size(log1)
+            h.type("rmdir TESTDIR\n")
+            time.sleep(0.25)
+            h.type("echo RMDIR_RC=$? > C:O2R.TXT ; download O2R.TXT\n")
+            d2r = wait_for(log1, b"<<<END>>>", off, 10.0)
+            assert b"RMDIR_RC=1" in d2r, f"non-empty rmdir should fail: {d2r!r}"
+            print("[PASS] 2. Shell D:/ cd/pwd/mkdir/rmdir/mv/cp and cross-drive C:<->D: copy")
+
+            # 3. Compile & run >128 KB multi-cluster write + seek + verify in C
+            c_lines = [
+                "#include <stdio.h>",
+                "int main(void){",
+                "  static unsigned char b[512];",
+                '  FILE *f=fopen("D:/BIG140K.BIN","wb"); if(!f) return 1;',
+                "  int off=0;",
+                "  for(int c=0;c<280;c++){",
+                "    for(int i=0;i<512;i++){b[i]=(unsigned char)((off*73+19)&255);off++;}",
+                "    if(fwrite(b,1,512,f)!=512) return 2;",
+                "  }",
+                "  fclose(f);",
+                '  f=fopen("D:/BIG140K.BIN","rb"); if(!f) return 3;',
+                "  if(fseek(f,0,SEEK_END)!=0 || ftell(f)!=143360) return 4;",
+                "  if(fseek(f,100000,SEEK_SET)!=0) return 5;",
+                "  if(fread(b,1,512,f)!=512) return 6;",
+                "  for(int i=0;i<512;i++){",
+                "    if(b[i]!=(unsigned char)(((100000+i)*73+19)&255)) return 7;",
+                "  }",
+                "  fclose(f);",
+                '  printf("BIG140K PASS\\n");',
+                "  return 0;",
+                "}",
+            ]
+            for idx, ln in enumerate(c_lines):
+                op = ">" if idx == 0 else ">>"
+                h.type(f"echo '{ln}' {op} C:BIGTEST.C\n")
+
+            off = log_size(log1)
+            h.type("cc -O1 --slim --mex C:BIGTEST.C -o C:BIGTEST.MEX\n")
+            wait_for(log1, b"BIGTEST.MEX", off, 120.0)
+            time.sleep(0.3)
+
+            off = log_size(log1)
+            h.type("C:BIGTEST.MEX > C:O3.TXT ; download O3.TXT\n")
+            d3 = wait_for(log1, b"<<<END>>>", off, 20.0)
+            assert b"BIG140K PASS" in d3, f"BIG140K C test failed: {d3!r}"
+            print("[PASS] 3. >128 KB (143,360 B) FAT32 write, seek, and checksum verify")
+
+            # 4. Execute .MEX directly off FAT32 D:/BIN/CLK.MEX
+            off = log_size(log1)
+            h.type("mkdir D:/BIN ; cp C:CLOCK.MEX D:/BIN/CLK.MEX\n")
+            h.type("D:/BIN/CLK.MEX --selftest > C:O4.TXT ; download O4.TXT\n")
+            d4 = wait_for(log1, b"<<<END>>>", off, 15.0)
+            assert b"[clock-mex] PASS" in d4, f"exec from D: failed: {d4!r}"
+            print("[PASS] 4. Direct .MEX execution from D:/BIN/CLK.MEX")
+
+            # 5. MicroPython on D:
+            off = log_size(log1)
+            h.type('py -c "import os; f=open(\'D:/PYOUT.TXT\',\'w\'); f.write(\'mpy-fat32-ok\'); f.close(); os.mkdir(\'D:/PYDIR\'); print(\'PYLIST\', sorted(os.listdir(\'D:/\')))" > C:O5.TXT ; download O5.TXT\n')
+            d5 = wait_for(log1, b"<<<END>>>", off, 15.0)
+            assert b"PYLIST" in d5 and b"PYOUT.TXT" in d5 and b"PYDIR" in d5, (
+                f"MicroPython D: failed: {d5!r}"
+            )
+            print("[PASS] 5. MicroPython open()/os.mkdir()/os.listdir() on D:")
+
+            # Clean temp C: files, then verify warmed 0-frame-leak across a full FAT32 + MPY + MEX cycle
+            h.type("C: ; rm O1.TXT O2.TXT O2LS.TXT O2R.TXT O3.TXT O4.TXT O5.TXT FROMHD.TXT BIGTEST.C BIGTEST.MEX\n")
+            h.type("sync\n")
+            time.sleep(0.5)
+            free1, tot1 = get_metrics(h, log1)
+            warm_delta = free0 - free1
+            assert 0 <= warm_delta <= 192, (
+                f"unexpected permanent cache delta {warm_delta} ({free0} -> {free1})"
+            )
+
+            off = log_size(log1)
+            h.type("mkdir D:/LEAKD ; echo lk > D:/LEAKD/F.TXT ; rm D:/LEAKD/F.TXT ; rmdir D:/LEAKD\n")
+            h.type("D:/BIN/CLK.MEX --selftest\n")
+            h.type('py -c "open(\'D:/LK.TXT\',\'w\').write(\'z\')" ; rm D:/LK.TXT\n')
+            h.type("sync\n")
+            wait_for(log1, b"[clock-mex] PASS", off, 15.0)
+            time.sleep(1.2)
+            free2, tot2 = get_metrics(h, log1)
+            assert (free1, tot1) == (free2, tot2), (
+                f"frame leak detected! before=({free1},{tot1}) after=({free2},{tot2})"
+            )
+            print(f"[PASS] 7. 0-frame-leak verified: {free1} == {free2} (warmed delta={warm_delta}, total={tot2})")
+        finally:
+            kill_proc(p)
+
+        # Host-side raw FAT32 filesystem audit
+        audit_fat32_disk(disk_img, info)
+
+        # ---- Session 2: cold reboot persistence check ----
+        log2 = td_path / "session2.log"
+        p2, h2 = boot_qemu(td_path, disk_img, log2, "MiniOS-fat32-s2")
+        try:
+            off = log_size(log2)
+            h2.type("cat D:/PYOUT.TXT > C:P.TXT ; ls D:/DESKTOP >> C:P.TXT ; ls D:/ >> C:P.TXT ; D:/BIN/CLK.MEX --selftest >> C:P.TXT ; download P.TXT\n")
+            s2 = wait_for(log2, b"<<<END>>>", off, 20.0)
+            assert b"mpy-fat32-ok" in s2, f"Session 2 PYOUT.TXT lost: {s2!r}"
+            assert b"WELCOME.TXT" in s2, f"Session 2 D:/DESKTOP bad: {s2!r}"
+            assert b"BIG140K.BIN" in s2, f"Session 2 BIG140K.BIN missing: {s2!r}"
+            assert b"[clock-mex] PASS" in s2, f"Session 2 CLK.MEX failed: {s2!r}"
+            print("[PASS] 8. Cold reboot persistence verified across QEMU sessions")
+        finally:
+            kill_proc(p2)
+
+    print("FAT32 END-TO-END TEST PASS")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

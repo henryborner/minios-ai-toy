@@ -13,16 +13,52 @@
 #include "py/objtuple.h"
 #include "syscall.h"
 
-/* Normalize path like "./foo.py" or "/FOO.PY" to 15-char MiniOS flat name */
-static void normalize_name(const char *src, char out[16]) {
+/* Preserve D:/... paths up to cap-1 bytes; keep C:/ and bare paths flat 15-char names. */
+static void normalize_name(const char *src, char *out, size_t cap) {
+    size_t i = 0;
+    if (!src || cap == 0) {
+        if (cap)
+            out[0] = '\0';
+        return;
+    }
+    if ((src[0] == 'D' || src[0] == 'd') && src[1] == ':') {
+        const char *p = src + 2;
+        while (*p == '/' || *p == '\\') {
+            p++;
+        }
+        if (cap < 4) {
+            out[0] = '\0';
+            return;
+        }
+        out[i++] = 'D';
+        out[i++] = ':';
+        out[i++] = '/';
+        while (*p && i + 1 < cap) {
+            char c = *p++;
+            if (c == '\\') {
+                c = '/';
+            }
+            if (c == '/' && i > 3 && out[i - 1] == '/') {
+                continue;
+            }
+            out[i++] = (char)toupper((unsigned char)c);
+        }
+        while (i > 3 && out[i - 1] == '/') {
+            i--;
+        }
+        out[i] = '\0';
+        return;
+    }
+    if ((src[0] == 'C' || src[0] == 'c') && src[1] == ':') {
+        src += 2;
+    }
     while (src[0] == '.' && src[1] == '/') {
         src += 2;
     }
-    while (*src == '/') {
+    while (*src == '/' || *src == '\\') {
         src++;
     }
-    int i = 0;
-    while (*src && i < 15) {
+    while (*src && i < 15 && i + 1 < cap) {
         out[i++] = (char)toupper((unsigned char)*src++);
     }
     out[i] = '\0';
@@ -175,8 +211,8 @@ mp_obj_t mp_builtin_open(size_t n_args, const mp_obj_t *args, mp_map_t *kwargs) 
     const char *raw_path = mp_obj_str_get_str(args[0]);
     const char *mode = (n_args >= 2) ? mp_obj_str_get_str(args[1]) : "r";
 
-    char name[16];
-    normalize_name(raw_path, name);
+    char name[128];
+    normalize_name(raw_path, name, sizeof(name));
 
     bool is_binary = false;
     bool writable = false;
@@ -208,14 +244,14 @@ MP_DEFINE_CONST_FUN_OBJ_KW(mp_builtin_open_obj, 1, mp_builtin_open);
  * Module import stat & file lexer (RAMFS + MiniFS overlay)
  * ----------------------------------------------------------------------------- */
 mp_import_stat_t mp_import_stat(const char *path) {
-    char name[16];
-    normalize_name(path, name);
+    char name[128];
+    normalize_name(path, name, sizeof(name));
     if (name[0] == '\0') {
         return MP_IMPORT_STAT_NO_EXIST;
     }
     struct minios_stat st;
     if (sys_stat_file(name, &st) == 0) {
-        return MP_IMPORT_STAT_FILE;
+        return (st.kind == 4u) ? MP_IMPORT_STAT_DIR : MP_IMPORT_STAT_FILE;
     }
     int fd = sys_open_ex(name, 0);
     if (fd > 0) {
@@ -249,8 +285,8 @@ static void minios_reader_close(void *data) {
 }
 
 mp_lexer_t *mp_lexer_new_from_file(qstr filename) {
-    char name[16];
-    normalize_name(qstr_str(filename), name);
+    char name[128];
+    normalize_name(qstr_str(filename), name, sizeof(name));
     int fd = sys_open_ex(name, 0);
     if (fd < 0) {
         mp_raise_OSError(MP_ENOENT);
@@ -269,12 +305,25 @@ mp_lexer_t *mp_lexer_new_from_file(qstr filename) {
  * Built-in `os` module for MiniOS
  * ----------------------------------------------------------------------------- */
 static mp_obj_t os_listdir(size_t n_args, const mp_obj_t *args) {
-    (void)n_args;
-    (void)args;
+    const char *path = NULL;
+    char norm[128];
+    if (n_args >= 1 && args[0] != mp_const_none) {
+        const char *raw = mp_obj_str_get_str(args[0]);
+        if (raw[0] != '\0') {
+            if ((raw[0] == 'C' || raw[0] == 'c') && raw[1] == ':') {
+                path = "C:";
+            } else {
+                normalize_name(raw, norm, sizeof(norm));
+                path = norm;
+            }
+        }
+    }
     mp_obj_t list = mp_obj_new_list(0, NULL);
     struct minios_dirent de;
-    for (uint32_t idx = 0; idx < 64; idx++) {
-        if (sys_readdir_idx(idx, &de) <= 0) {
+    for (uint32_t idx = 0; idx < 512; idx++) {
+        int ok = path ? sys_readdir_path(path, idx, &de)
+                      : sys_readdir_idx(idx, &de);
+        if (ok <= 0) {
             break;
         }
         size_t len = strnlen(de.name, 16);
@@ -285,15 +334,16 @@ static mp_obj_t os_listdir(size_t n_args, const mp_obj_t *args) {
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(os_listdir_obj, 0, 1, os_listdir);
 
 static mp_obj_t os_stat_fn(mp_obj_t path_in) {
-    char name[16];
-    normalize_name(mp_obj_str_get_str(path_in), name);
+    char name[128];
+    normalize_name(mp_obj_str_get_str(path_in), name, sizeof(name));
     struct minios_stat st;
     if (sys_stat_file(name, &st) != 0) {
         mp_raise_OSError(MP_ENOENT);
     }
+    mp_int_t mode = (st.kind == 4u) ? 0040755 : 0100644;
     /* Standard 10-tuple (mode, ino, dev, nlink, uid, gid, size, atime, mtime, ctime) */
     mp_obj_t items[10] = {
-        MP_OBJ_NEW_SMALL_INT(0100644),
+        MP_OBJ_NEW_SMALL_INT(mode),
         MP_OBJ_NEW_SMALL_INT(0),
         MP_OBJ_NEW_SMALL_INT((mp_int_t)st.kind),
         MP_OBJ_NEW_SMALL_INT(1),
@@ -309,14 +359,45 @@ static mp_obj_t os_stat_fn(mp_obj_t path_in) {
 static MP_DEFINE_CONST_FUN_OBJ_1(os_stat_obj, os_stat_fn);
 
 static mp_obj_t os_unlink_fn(mp_obj_t path_in) {
-    char name[16];
-    normalize_name(mp_obj_str_get_str(path_in), name);
+    char name[128];
+    normalize_name(mp_obj_str_get_str(path_in), name, sizeof(name));
     if (sys_unlink(name) != 0) {
         mp_raise_OSError(MP_ENOENT);
     }
     return mp_const_none;
 }
 static MP_DEFINE_CONST_FUN_OBJ_1(os_unlink_obj, os_unlink_fn);
+
+static mp_obj_t os_mkdir_fn(mp_obj_t path_in) {
+    char name[128];
+    normalize_name(mp_obj_str_get_str(path_in), name, sizeof(name));
+    if (sys_mkdir(name) != 0) {
+        mp_raise_OSError(MP_EIO);
+    }
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(os_mkdir_obj, os_mkdir_fn);
+
+static mp_obj_t os_rmdir_fn(mp_obj_t path_in) {
+    char name[128];
+    normalize_name(mp_obj_str_get_str(path_in), name, sizeof(name));
+    if (sys_rmdir(name) != 0) {
+        mp_raise_OSError(MP_EIO);
+    }
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_1(os_rmdir_obj, os_rmdir_fn);
+
+static mp_obj_t os_rename_fn(mp_obj_t old_in, mp_obj_t new_in) {
+    char on[128], nn[128];
+    normalize_name(mp_obj_str_get_str(old_in), on, sizeof(on));
+    normalize_name(mp_obj_str_get_str(new_in), nn, sizeof(nn));
+    if (sys_rename(on, nn) != 0) {
+        mp_raise_OSError(MP_EIO);
+    }
+    return mp_const_none;
+}
+static MP_DEFINE_CONST_FUN_OBJ_2(os_rename_obj, os_rename_fn);
 
 static mp_obj_t os_sync_fn(void) {
     if (sys_sync_fs() < 0)
@@ -343,6 +424,9 @@ static const mp_rom_map_elem_t mp_module_os_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_stat), MP_ROM_PTR(&os_stat_obj) },
     { MP_ROM_QSTR(MP_QSTR_remove), MP_ROM_PTR(&os_unlink_obj) },
     { MP_ROM_QSTR(MP_QSTR_unlink), MP_ROM_PTR(&os_unlink_obj) },
+    { MP_ROM_QSTR(MP_QSTR_mkdir), MP_ROM_PTR(&os_mkdir_obj) },
+    { MP_ROM_QSTR(MP_QSTR_rmdir), MP_ROM_PTR(&os_rmdir_obj) },
+    { MP_ROM_QSTR(MP_QSTR_rename), MP_ROM_PTR(&os_rename_obj) },
     { MP_ROM_QSTR(MP_QSTR_sync), MP_ROM_PTR(&os_sync_obj) },
     { MP_ROM_QSTR(MP_QSTR_uname), MP_ROM_PTR(&os_uname_obj) },
 };
