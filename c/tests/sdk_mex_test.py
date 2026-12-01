@@ -57,7 +57,7 @@ QEMU = Path(os.environ.get(
     if os.name == "nt" else "qemu-system-i386"))
 
 FLOPPY_SIZE = 1_474_560
-FS_LBA = 328
+FS_LBA = 584
 FS_OFFSET = FS_LBA * 512
 SAVEFS_LBA = 2560
 FS_MAX_BYTES = (SAVEFS_LBA - FS_LBA) * 512

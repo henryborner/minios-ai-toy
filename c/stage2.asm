@@ -1,6 +1,6 @@
 ; =============================================================================
 ;  MiniOS 2.0 — Stage 2 VBE 2.0 (1024x768 / 800x600 / 640x480 x 32bpp/8bpp LFB)
-;  Loaded by boot.asm from LBA 321 to 0x0000:0x7E00 (outside the
+;  Loaded by boot.asm from LBA 577 to 0x0000:0x7E00 (outside the
 ;  0x8000..0xA3FF FDC DMA buffer). Writes a 16-byte video handoff block at
 ;  0x00000500 ("VBE1" or "VGA1" fallback), enables A20, and enters 32-bit PM.
 ; =============================================================================

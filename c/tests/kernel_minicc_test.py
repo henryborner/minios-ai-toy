@@ -74,12 +74,12 @@ QEMU = Path(os.environ.get(
 
 FLOPPY_SIZE = 1_474_560
 KERNEL_LBA = 1
-KERNEL_SECTORS = 256
-KERNEL_WINDOW = KERNEL_SECTORS * 512          # 131,072 B loaded at 0x10000
-STAGE2_LBA = 321
-PACK_FIRST_LBA = 257
+KERNEL_SECTORS = 512
+KERNEL_WINDOW = KERNEL_SECTORS * 512          # 262,144 B loaded at 0x10000
+STAGE2_LBA = 577
+PACK_FIRST_LBA = KERNEL_SECTORS + 1
 STAGE2_FORCE_VGA_OFF = 0x1FD                   # c/stage2.asm force_vga byte
-FS_LBA = 328
+FS_LBA = 584
 FS_OFFSET = FS_LBA * 512
 STUB_DST = 0x00300000
 STUB_DST_MAX = 0x000F0000
@@ -698,10 +698,10 @@ def build_private_floppy(td: Path, stub: Path) -> Path:
     # Everything outside the compressed-kernel window must stay untouched.
     spans = {
         "boot (LBA 0)": (0, 512),
-        "program pack (LBA 257..320)":
+        "program pack (LBA 513..576)":
             (PACK_FIRST_LBA * 512, STAGE2_LBA * 512),
-        "stage2 (LBA 321)": (STAGE2_LBA * 512, (STAGE2_LBA + 1) * 512),
-        "MiniFS/SaveFS (LBA 328..end)": (FS_OFFSET, FLOPPY_SIZE),
+        "stage2 (LBA 577)": (STAGE2_LBA * 512, (STAGE2_LBA + 1) * 512),
+        "MiniFS/SaveFS (LBA 584..end)": (FS_OFFSET, FLOPPY_SIZE),
     }
     for name, (start, end) in spans.items():
         if image[start:end] != base[start:end]:

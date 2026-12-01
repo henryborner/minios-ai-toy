@@ -1,16 +1,16 @@
 ; =============================================================================
 ;  MiniOS C-kernel boot sector (LBA 0)
 ;  Loads:
-;    - 256 sectors (128 KB) kernel from LBA 1..256  -> 0x1000:0x0000 (0x10000)
-;    -  64 sectors (32 KB) MPK1   from LBA 257..320 -> 0x7000:0x0000 (0x70000)
-;    -   1 sector  (512 B) stage2 from LBA 321      -> 0x0000:0x7E00 (0x07E00)
+;    - 512 sectors (256 KB) kernel from LBA 1..512  -> 0x1000:0x0000 (0x10000)
+;    -  64 sectors (32 KB) MPK1   from LBA 513..576 -> 0x7000:0x0000 (0x70000)
+;    -   1 sector  (512 B) stage2 from LBA 577      -> 0x0000:0x7E00 (0x07E00)
 ;  Then transfers control to stage2 for VBE 640x480x8 LFB setup + 32-bit PM.
 ; =============================================================================
         BITS 16
         ORG 0x7C00
 
 KERNEL_SEG      equ 0x1000       ; ES for 0x10000
-KERNEL_SECTORS  equ 256
+KERNEL_SECTORS  equ 512
 PACK_SEG        equ 0x7000       ; ES for 0x70000
 PACK_SECTORS    equ 64
 STAGE2_OFFSET   equ 0x7E00       ; 0x0000:0x7E00 (outside 0x8000 FDC DMA buf)
@@ -35,7 +35,7 @@ start:
         int     0x13
         jc      fail
 
-        ; Kernel: LBA 1..256 (CHS 0/0/2), loaded to 0x10000.
+        ; Kernel: LBA 1..512 (CHS 0/0/2), loaded to 0x10000.
         mov     ax, KERNEL_SEG
         mov     es, ax
         xor     bx, bx
@@ -45,23 +45,23 @@ start:
         mov     word [left], KERNEL_SECTORS
         call    load_sectors
 
-        ; Program pack: LBA 257..320 (CHS 7/0/6), loaded to 0x70000.
+        ; Program pack: LBA 513..576 (CHS 14/0/10), loaded to 0x70000.
         mov     ax, PACK_SEG
         mov     es, ax
         xor     bx, bx
-        mov     byte [cyl], 7
+        mov     byte [cyl], 14
         mov     byte [head], 0
-        mov     byte [sect], 6
+        mov     byte [sect], 10
         mov     word [left], PACK_SECTORS
         call    load_sectors
 
-        ; Stage 2 VBE/PM trampoline: LBA 321 (CHS 8/1/16), loaded to 0x0000:0x7E00.
+        ; Stage 2 VBE/PM trampoline: LBA 577 (CHS 16/0/2), loaded to 0x0000:0x7E00.
         xor     ax, ax
         mov     es, ax
         mov     bx, STAGE2_OFFSET
-        mov     byte [cyl], 8
-        mov     byte [head], 1
-        mov     byte [sect], 16
+        mov     byte [cyl], 16
+        mov     byte [head], 0
+        mov     byte [sect], 2
         mov     word [left], 1
         call    load_sectors
 

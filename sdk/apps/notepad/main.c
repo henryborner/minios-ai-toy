@@ -60,9 +60,9 @@ static int g_show_ln = 1;
 static int g_hi_line = 1;
 static int g_modal = MODAL_NONE;
 static int g_pending = PEND_NONE;
-static char g_name[16] = "NOTES.TXT";
-static char g_prompt_buf[24] = "";
-static char g_status[80] = "Ready";
+static char g_name[128] = "NOTES.TXT";
+static char g_prompt_buf[96] = "";
+static char g_status[160] = "Ready";
 
 static const char *const k_menus[3] = { "File", "Edit", "View" };
 static const char *const k_menu_file[9] = {
@@ -113,13 +113,42 @@ static int ends_ci(const char *s, const char *suf) {
     return 1;
 }
 
+static int is_d_path(const char *s) {
+    return s && (s[0] == 'D' || s[0] == 'd') && s[1] == ':';
+}
+
 static void normalize_name(char *dst, int cap, const char *src) {
     int p = 0;
-    if (!src) {
-        dst[0] = '\0';
+    if (!src || cap <= 0) {
+        if (cap > 0) dst[0] = '\0';
         return;
     }
     while (*src == ' ') src++;
+    if (is_d_path(src)) {
+        if (cap < 4) { dst[0] = '\0'; return; }
+        src += 2;
+        while (*src == '/' || *src == '\\') src++;
+        dst[p++] = 'D';
+        dst[p++] = ':';
+        dst[p++] = '/';
+        while (*src && p < cap - 1) {
+            char c = *src++;
+            if (c == '\\') c = '/';
+            if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+            if (c == '/' && p > 3 && dst[p - 1] == '/') continue;
+            if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                c == '.' || c == '_' || c == '-' || c == '/') {
+                dst[p++] = c;
+            }
+        }
+        while (p > 3 && dst[p - 1] == '/') p--;
+        dst[p] = '\0';
+        return;
+    }
+    if ((src[0] == 'C' || src[0] == 'c') && src[1] == ':') {
+        src += 2;
+        while (*src == '/' || *src == '\\') src++;
+    }
     while (*src && p < cap - 1 && p < 15) {
         char c = *src++;
         if (c >= 'a' && c <= 'z') c = (char)(c - 32);
@@ -158,7 +187,7 @@ static void reset_buffer(const char *name) {
 }
 
 static void load_file(const char *raw_name) {
-    char clean[16];
+    char clean[128];
     normalize_name(clean, sizeof(clean), raw_name);
     if (clean[0] == '\0')
         strcpy(clean, "NOTES.TXT");
@@ -256,6 +285,11 @@ static int save_file(const char *path) {
 static void save_and_sync(void) {
     if (!save_file(g_name))
         return;
+    if (is_d_path(g_name)) {
+        strcpy(g_status, "Saved to FAT32 ");
+        strcat(g_status, g_name);
+        return;
+    }
     if (minios_sync() == 0) {
         strcpy(g_status, "Saved + synced ");
         strcat(g_status, g_name);
@@ -747,7 +781,7 @@ int main(int argc, char **argv) {
     UiCtx ui;
     ui_ctx_init(&ui);
     int last_theme = minios_get_theme();
-    char last_title[32] = "";
+    char last_title[48] = "";
 
     while (!ui.closed) {
         struct minios_canvas_event ev;
@@ -768,8 +802,11 @@ int main(int argc, char **argv) {
         if (ui.close_requested)
             request_action(&ui, PEND_EXIT);
         {
-            char cur_title[32];
-            strcpy(cur_title, g_name);
+            char cur_title[48];
+            const char *disp = g_name;
+            int dlen = (int)strlen(disp);
+            if (dlen > 28) disp += (dlen - 28);
+            strcpy(cur_title, disp);
             if (g_mod) strcat(cur_title, " *");
             strcat(cur_title, " - Notepad");
             if (strcmp(cur_title, last_title) != 0) {
@@ -1110,7 +1147,7 @@ int main(int argc, char **argv) {
         ui.modal_active = 0;
         if (g_modal == MODAL_OPEN) {
             int mres = ui_modal_prompt(&ui, 210, "Open File",
-                                       "Enter filename (<= 15 chars, e.g. HELLO.C):",
+                                       "Enter filename (e.g. HELLO.C or D:/SEED.TXT):",
                                        g_prompt_buf, sizeof(g_prompt_buf),
                                        "Open", "Cancel");
             if (mres == 1) {
@@ -1127,11 +1164,11 @@ int main(int argc, char **argv) {
             }
         } else if (g_modal == MODAL_SAVE_AS) {
             int mres = ui_modal_prompt(&ui, 220, "Save As",
-                                       "Enter filename (<= 15 chars, ASCII):",
+                                       "Enter filename (or D:/PATH/FILE):",
                                        g_prompt_buf, sizeof(g_prompt_buf),
                                        "Save", "Cancel");
             if (mres == 1) {
-                char clean[16];
+                char clean[128];
                 normalize_name(clean, sizeof(clean), g_prompt_buf);
                 g_modal = MODAL_NONE;
                 ui.focus_id = 0;

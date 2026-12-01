@@ -1488,7 +1488,7 @@ void list_programs(void) {
 /* -----------------------------------------------------------------------------
  * Runtime MiniFS at LBA 200: header, directory, file data.
  * ----------------------------------------------------------------------------- */
-#define FS_LBA 328u
+#define FS_LBA 584u
 #define FS_MAX_ENTRIES 64
 #define FS_MAX_FILE 4096
 

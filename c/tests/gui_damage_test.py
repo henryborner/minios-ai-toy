@@ -7,7 +7,7 @@ is linked with the same flags/order as c/build_c.py, and two temporary
 floppy images are booted in private QEMU processes:
 
   * 1024x768 VBE (normal stage 2)
-  * 320x200 VGA (stage 2 force_vga byte at LBA 321 + 0x1fd patched to 1)
+  * 320x200 VGA (stage 2 force_vga byte at LBA 577 + 0x1fd patched to 1)
 
 Only the QEMU processes started here are terminated, after COM1 reports
 PASS or FAIL.  No monitor or serial TCP port is used.
@@ -31,9 +31,9 @@ IMAGE = ROOT / "MiniOS-C.img"
 
 FLOPPY_SIZE = 1_474_560
 KERNEL_OFFSET = 512
-KERNEL_SECTORS = 256
+KERNEL_SECTORS = 512
 KERNEL_MAX = KERNEL_SECTORS * 512
-STAGE2_LBA = 321
+STAGE2_LBA = 577
 STAGE2_MARK = STAGE2_LBA * 512 + 0x1FD
 BSS_LIMIT = 0x400000
 BOOT_TIMEOUT = 120.0

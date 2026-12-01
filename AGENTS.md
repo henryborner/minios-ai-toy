@@ -4,7 +4,7 @@ This repository builds **MiniOS 2.0** (`MiniOS-C.img`), a 32-bit x86 protected-m
 
 ## Hard Invariants (NEVER Violate)
 1. `MiniOS-C.img` must be **exactly `1,474,560` bytes** (2,880 sectors × 512 bytes).
-2. `c/build/kernel.bin` must stay **≤ `131,072` bytes** (256 sectors) and `__bss_end < 0x400000`.
+2. `c/build/kernel.bin` must stay **≤ `262,144` bytes** (512 sectors) and `__bss_end < 0x400000`.
 3. **100% MIT / permissive licensing**: Do not copy GPL/LGPL code into this repository.
 4. **Do not revert or discard unrelated local changes** in `c/kernel.c` or `c/tests/` (memory A-phase hardening may have uncommitted edits in the working tree).
 5. Preserve `MPY.BIN` and all existing MiniOS commands and smoke tests.
@@ -21,7 +21,7 @@ This repository builds **MiniOS 2.0** (`MiniOS-C.img`), a 32-bit x86 protected-m
 - `UMP1` 24-byte header: `magic="UMP1"`, `entry_offset`, `image_size`, `bss_size`, `heap_size`, `ro_size`. Setting `ro_size = 0` forces private pages so executables never collide with `MPY.BIN`'s `shared_ro`.
 - Syscalls use `int 0x80` (`EAX`=num, `EBX`/`ECX`/`EDX`=args 1..3, return in `EAX`); see `c/mpy_port/syscall.h`.
 - FPU state is saved/restored per task via `fsave`/`frstor`; user entry `_start` must run `fninit` + `fldcw 0x027F`.
-- MiniFS is read-only (LBA `328..2559`), RAMFS is writable in-memory, SaveFS MSV3 (LBA `2560..2819`) atomically snapshots up to 16 RAMFS files / 129 sectors (64.5 KB).
+- MiniFS is read-only (LBA `584..2559`), RAMFS is writable in-memory, SaveFS MSV3 (LBA `2560..2819`) atomically snapshots up to 16 RAMFS files / 129 sectors (64.5 KB).
 - Filenames are flat, uppercase ASCII, max 15 characters (`char name[16]`), no directories.
 
 ## MiniCC Blueprint

@@ -39,7 +39,7 @@ BUILD_SCRIPT = ROOT / "c" / "minicc" / "build_minicc.py"
 QEMU = Path(r"C:\msys64\ucrt64\bin\qemu-system-i386.exe")
 
 FLOPPY_SIZE = 1_474_560
-FS_LBA = 328
+FS_LBA = 584
 SAVEFS_LBA = 2560
 FS_OFFSET = FS_LBA * 512
 FS_MAX_BYTES = (SAVEFS_LBA - FS_LBA) * 512

@@ -8,7 +8,7 @@
 
         section .text
 KERNEL_BASE  equ 0x00300000
-KERNEL_BYTES equ 131072
+KERNEL_BYTES equ 262144
 
 _start:
         cli

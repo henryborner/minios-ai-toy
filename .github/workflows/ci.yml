@@ -49,7 +49,7 @@ jobs:
           img = Path("MiniOS-C.img").stat().st_size
           kern = Path("c/build/kernel.bin").stat().st_size
           assert img == 1_474_560, f"MiniOS-C.img size {img} != 1,474,560"
-          assert kern <= 131_072, f"kernel.bin size {kern} > 131,072"
+          assert kern <= 262_144, f"kernel.bin size {kern} > 262,144"
           print(f"[ci] invariants OK: MiniOS-C.img={img:,} B, kernel.bin={kern:,} B")
           EOF
 
