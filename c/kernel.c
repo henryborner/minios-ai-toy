@@ -18,6 +18,7 @@
 typedef unsigned char  u8;
 typedef unsigned short u16;
 typedef unsigned int   u32;
+typedef unsigned long long u64;
 
 /* Freestanding memory intrinsics required by LLVM/Clang under -Oz for struct copies. */
 void *memcpy(void *dst, const void *src, u32 n) {
@@ -1085,9 +1086,7 @@ static u8 tss_loaded;
 static u8 gdt_ready;
 
 #define VBE_VIRT_BASE 0xE0000000u
-#define VBE_PDE_INDEX (VBE_VIRT_BASE >> 22)
-static u32 vbe_pde_entry;
-static u32 vbe_pde_entry2;
+#define VBE_PD3_INDEX ((VBE_VIRT_BASE - 0xC0000000u) >> 21)
 int vbe_wc;
 
 struct vbe_boot_info {
@@ -1158,68 +1157,83 @@ static void gdt_install(void) {
 }
 
 /* -----------------------------------------------------------------------------
- * Paging: identity-map the first 8 MB, mark the 4 MB user pages U/S.
- * Physical memory frames are discovered from the boot E820 map.  The
- * supervisor direct map covers 4..512 MiB at 16 MiB.
+ * 3-level x86 PAE Paging (CR4.PAE=1, 64-bit PDE/PTE, >4 GiB physical RAM):
+ *   PDPT[0]: 0x00000000..0x3FFFFFFF (per-task: 0..4 MiB kernel, 4..1024 MiB user)
+ *   PDPT[1]: 0x40000000..0x7FFFFFFF (shared direct map phys 0..1 GiB, 2 MiB pages)
+ *   PDPT[2]: 0x80000000..0xBFFFFFFF (shared direct map phys 1..2 GiB, 2 MiB pages)
+ *   PDPT[3]: 0xC0000000..0xFFFFFFFF (shared: 2..2.5 GiB direct, VBE, 4K low direct, kmap)
  * ----------------------------------------------------------------------------- */
-#define FRAME_POOL_START  0x00800000u
-#define LOW_POOL_END      0x01000000u
-#define HIGH_POOL_START   0x01000000u
-#define MAX_PHYS          0xA0000000u
-#define MAX_FRAME_PAGES   (MAX_PHYS / 0x1000u)
-#define DIRECT_PHYS_START 0x00400000u
-#define DIRECT_BASE       0xF0000000u
-#define LOW_DIRECT_PDE    (DIRECT_BASE >> 22)
-#define HIGH_BASE         0x40000000u
-#define LOW_DIRECT_PT_COUNT 3u
-#define HIGH_PSE_COUNT    (MAX_PHYS / 0x400000u)
+#define PAE_ADDR_MASK       0x000FFFFFFFFFF000ULL
+#define FRAME_POOL_START    0x00800000u
+#define LOW_POOL_END        0x01000000u
+#define HIGH_POOL_START     0x01000000u
+#define LOWMEM_MAX          0xA0000000ULL
+#define LOWMEM_MAX_PAGES    ((u32)(LOWMEM_MAX >> 12))
+#define MAX_PHYS_PAE        0x1000000000ULL          /* 64 GiB max managed RAM */
+#define MAX_FRAME_PAGES     ((u32)(MAX_PHYS_PAE >> 12))
+#define DIRECT_PHYS_START   0x00400000u
+#define DIRECT_BASE         0xF0000000u
+#define LOW_DIRECT_PD3_IDX  ((DIRECT_BASE - 0xC0000000u) >> 21)
+#define LOW_DIRECT_PT_COUNT 6u                       /* 6 * 2 MiB = 12 MiB */
+#define HIGH_BASE           0x40000000u
+#define KMAP_BASE           0xF8000000u
+#define KMAP_PD3_IDX        ((KMAP_BASE - 0xC0000000u) >> 21)
+#define KMAP_SLOTS          32u
 
-static u32 page_directory[1024] __attribute__((aligned(4096)));
-static u32 page_table0[1024] __attribute__((aligned(4096)));
-static u32 page_table1[1024] __attribute__((aligned(4096)));
-static u32 direct_pt[LOW_DIRECT_PT_COUNT][1024] __attribute__((aligned(4096)));
+static u64 kern_pd1[512] __attribute__((aligned(4096)));
+static u64 kern_pd2[512] __attribute__((aligned(4096)));
+static u64 kern_pd3[512] __attribute__((aligned(4096)));
+static u64 direct_pt[LOW_DIRECT_PT_COUNT][512] __attribute__((aligned(4096)));
+static u64 kmap_pt[512] __attribute__((aligned(4096)));
+static u32 kmap_used_mask;
 
-static void install_high_pse(u32 *pd) {
-    for (u32 i = 0; i < HIGH_PSE_COUNT; i++)
-        pd[(HIGH_BASE >> 22) + i] = i * 0x400000u | 0x083u;
+static u64 boot_pdpt[4] __attribute__((aligned(32)));
+static u64 boot_pd0[512] __attribute__((aligned(4096)));
+static u64 boot_pt0[2][512] __attribute__((aligned(4096)));
+static u64 page_table1[512] __attribute__((aligned(4096)));
+
+static void init_shared_pae_pds(void) {
+    for (u32 i = 0; i < 512; i++) {
+        kern_pd1[i] = ((u64)i << 21) | 0x083ULL;
+        kern_pd2[i] = (0x40000000ULL + ((u64)i << 21)) | 0x083ULL;
+        kern_pd3[i] = 0;
+        kmap_pt[i] = 0;
+    }
+    for (u32 i = 0; i < 256; i++)
+        kern_pd3[i] = (0x80000000ULL + ((u64)i << 21)) | 0x083ULL;
+    for (u32 i = 0; i < LOW_DIRECT_PT_COUNT; i++)
+        kern_pd3[LOW_DIRECT_PD3_IDX + i] = (u64)(u32)direct_pt[i] | 0x003ULL;
+    kern_pd3[KMAP_PD3_IDX] = (u64)(u32)kmap_pt | 0x003ULL;
+    kmap_used_mask = 0;
 }
 
-static void enable_pse(void) {
+static void enable_pae(void) {
     u32 cr4;
     __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
-    cr4 |= 0x00000010u;
+    cr4 |= 0x00000030u; /* CR4.PAE (bit 5) | CR4.PSE (bit 4) */
     __asm__ __volatile__("mov %0, %%cr4" : : "r"(cr4));
 }
 
 static void paging_install(void) {
-    for (int i = 0; i < 1024; i++) {
-        page_directory[i] = 0;
-        page_table0[i] = 0;
-        page_table1[i] = 0;
-    }
-
-    page_directory[0] = (u32)page_table0 | 0x003;   /* supervisor 0-4 MB */
-    page_directory[1] = (u32)page_table1 | 0x007;   /* user-capable 4-8 MB */
-    for (u32 i = 0; i < LOW_DIRECT_PT_COUNT; i++)
-        page_directory[LOW_DIRECT_PDE + i] = (u32)direct_pt[i] | 0x003;
-    install_high_pse(page_directory);
-    enable_pse();
-    if (vbe_active) {
-        page_directory[VBE_PDE_INDEX] = vbe_pde_entry;
-        if (vbe_pde_entry2)
-            page_directory[VBE_PDE_INDEX + 1] = vbe_pde_entry2;
-    }
-
-    for (int i = 0; i < 1024; i++) {
-        page_table0[i] = (u32)(i * 0x1000) | 0x003;
-        page_table1[i] = (u32)(0x400000 + i * 0x1000) | 0x003;
+    for (int i = 0; i < 512; i++) {
+        boot_pd0[i] = 0;
+        boot_pt0[0][i] = (u64)((u32)i * 0x1000u) | 0x003ULL;
+        boot_pt0[1][i] = (u64)(0x200000u + (u32)i * 0x1000u) | 0x003ULL;
+        page_table1[i] = (u64)(0x400000u + (u32)i * 0x1000u) | 0x003ULL;
     }
     for (int i = 0; i < 4; i++)
-        page_table1[i] |= 0x004;                    /* user code + stack */
+        page_table1[i] |= 0x004ULL;                 /* user code + stack */
 
-    /* Switch to the new identity mapping before touching 0x400000: under a
-       task page directory that virtual address points at the task's page. */
-    __asm__ __volatile__("mov %0, %%cr3" : : "r"((u32)page_directory));
+    boot_pd0[0] = (u64)(u32)boot_pt0[0] | 0x003ULL; /* supervisor 0-2 MB */
+    boot_pd0[1] = (u64)(u32)boot_pt0[1] | 0x003ULL; /* supervisor 2-4 MB */
+    boot_pd0[2] = (u64)(u32)page_table1 | 0x007ULL; /* user-capable 4-6 MB */
+    boot_pdpt[0] = (u64)(u32)boot_pd0 | 0x001ULL;
+    boot_pdpt[1] = (u64)(u32)kern_pd1 | 0x001ULL;
+    boot_pdpt[2] = (u64)(u32)kern_pd2 | 0x001ULL;
+    boot_pdpt[3] = (u64)(u32)kern_pd3 | 0x001ULL;
+
+    /* Switch to the identity mapping before touching 0x400000. */
+    __asm__ __volatile__("mov %0, %%cr3" : : "r"((u32)boot_pdpt));
 
     u32 len = (u32)(user_blob_end - user_blob_start);
     if (len > 4096)
@@ -1230,8 +1244,11 @@ static void paging_install(void) {
 
     u32 cr0;
     __asm__ __volatile__("mov %%cr0, %0" : "=r"(cr0));
-    cr0 |= 0x80000000u;
-    __asm__ __volatile__("mov %0, %%cr0" : : "r"(cr0));
+    if (!(cr0 & 0x80000000u)) {
+        enable_pae();
+        cr0 |= 0x80000000u;
+        __asm__ __volatile__("mov %0, %%cr0" : : "r"(cr0));
+    }
 }
 
 /* -----------------------------------------------------------------------------
@@ -1625,8 +1642,9 @@ _Static_assert(UMPZ_STAGE_PHYS == BIG_CODE_PHYS,
 #define BIG_USER_STACK   0x004F0000u
 #define BIG_USER_HEAP    0x00500000u
 #define HEAP_VIRT_BASE   0x00500000u
-#define USER_PT_COUNT    255
-#define USER_END         (BIG_USER_CODE + USER_PT_COUNT * 0x400000u)
+#define USER_PAE_PDE_START 2u
+#define USER_PAE_PDE_END   511u
+#define USER_END           0x40000000u
 #define HEAP_VIRT_MAX    USER_END
 #define BIG_STACK_PAGES  16
 #define BIG_HEAP_PAGES   256
@@ -1639,7 +1657,7 @@ struct task {
     u32 kesp;
     u32 *tf;
     u32 cr3;
-    u32 *pd;
+    u64 *pd;
     u32 pd_phys;
     u8 *kstack;
     u16 kstack_pages;
@@ -2003,7 +2021,7 @@ struct ramfile {
     u8 used;
     char name[16];
     u32 size;
-    u32 *pages;
+    u64 *pages;
     u32 page_cap;
     u32 page_buf_pages;
 };
@@ -2013,7 +2031,7 @@ static u32 ramfile_buf_pages;
 static volatile u8 fs_snapshot_busy;
 static int fs_sync_owner = -1;
 
-static u32 task_kernel_pt[1024] __attribute__((aligned(4096)));
+static u64 task_kernel_pt[2][512] __attribute__((aligned(4096)));
 
 /* Dynamically allocated E820 physical frame bitmaps (0 static BSS). */
 static u32 *frame_bitmap;
@@ -2024,12 +2042,17 @@ static u32 frame_used;
 static u8 frames_ready;
 
 /* Never modified while active: safe kernel mapping used during task setup. */
-static u32 sched_safe_pd[1024] __attribute__((aligned(4096)));
-static u32 sched_safe_pt[1024] __attribute__((aligned(4096)));
+static u64 sched_safe_pdpt[4] __attribute__((aligned(32)));
+static u64 sched_safe_pd0[512] __attribute__((aligned(4096)));
+static u64 sched_safe_pt[2][512] __attribute__((aligned(4096)));
 static u8 sched_safe_ready;
 
 static void set_cr3(u32 value) {
     __asm__ __volatile__("mov %0, %%cr3" : : "r"(value));
+}
+
+static inline void frame_invlpg(u32 va) {
+    __asm__ __volatile__("invlpg (%0)" : : "r"(va) : "memory");
 }
 
 static void *direct_ptr(u32 phys) {
@@ -2038,14 +2061,51 @@ static void *direct_ptr(u32 phys) {
     return (void *)(HIGH_BASE + phys);
 }
 
+/* Temporary HIGHMEM mapping window for physical pages >= LOWMEM_MAX (incl. >4 GiB). */
+static void *kmap_page(u64 phys) {
+    u64 base = phys & PAE_ADDR_MASK;
+    if (base < LOWMEM_MAX)
+        return direct_ptr((u32)base);
+    u32 flags = irq_save_flags();
+    u32 slot = KMAP_SLOTS;
+    for (u32 i = 0; i < KMAP_SLOTS; i++) {
+        if (!(kmap_used_mask & (1u << i))) {
+            kmap_used_mask |= (1u << i);
+            slot = i;
+            break;
+        }
+    }
+    if (slot == KMAP_SLOTS) {
+        irq_restore_flags(flags);
+        return 0;
+    }
+    u32 va = KMAP_BASE + (slot << 12);
+    kmap_pt[slot] = base | 0x003ULL;
+    frame_invlpg(va);
+    irq_restore_flags(flags);
+    return (void *)va;
+}
+
+static void kunmap_page(void *p) {
+    u32 va = (u32)p;
+    if (va < KMAP_BASE || va >= KMAP_BASE + (KMAP_SLOTS << 12))
+        return;
+    u32 slot = (va - KMAP_BASE) >> 12;
+    u32 flags = irq_save_flags();
+    kmap_pt[slot] = 0;
+    frame_invlpg(va);
+    kmap_used_mask &= ~(1u << slot);
+    irq_restore_flags(flags);
+}
+
 static void frame_init(void) {
     if (frames_ready)
         return;
 
     for (u32 t = 0; t < LOW_DIRECT_PT_COUNT; t++) {
-        for (int i = 0; i < 1024; i++) {
-            u32 phys = DIRECT_PHYS_START + (u32)t * 0x400000u + (u32)i * 0x1000u;
-            direct_pt[t][i] = phys | 0x003;
+        for (u32 i = 0; i < 512; i++) {
+            u32 phys = DIRECT_PHYS_START + (t << 21) + (i << 12);
+            direct_pt[t][i] = (u64)phys | 0x003ULL;
         }
     }
 
@@ -2064,7 +2124,7 @@ static void frame_init(void) {
         if (n > 32) n = 32;
     }
     memmap_entry entries[32];
-    u32 top_phys = LOW_POOL_END;
+    u64 top_phys = (u64)LOW_POOL_END;
     for (int i = 0; i < n; i++) {
         volatile u32 *e = (volatile u32 *)(0x2000u + (u32)i * 24u);
         entries[i].base_lo = e[0];
@@ -2072,18 +2132,19 @@ static void frame_init(void) {
         entries[i].len_lo = e[2];
         entries[i].len_hi = e[3];
         entries[i].type = e[4];
-        if (entries[i].type == 1 && entries[i].base_hi == 0 && entries[i].base_lo < MAX_PHYS) {
-            u32 end;
-            if (entries[i].len_hi != 0 || entries[i].base_lo + entries[i].len_lo < entries[i].base_lo ||
-                entries[i].base_lo + entries[i].len_lo > MAX_PHYS)
-                end = MAX_PHYS;
-            else
-                end = entries[i].base_lo + entries[i].len_lo;
-            if (end > top_phys)
-                top_phys = end;
+        if (entries[i].type == 1) {
+            u64 base = ((u64)entries[i].base_hi << 32) | entries[i].base_lo;
+            u64 len  = ((u64)entries[i].len_hi  << 32) | entries[i].len_lo;
+            if (len > 0 && base < MAX_PHYS_PAE) {
+                u64 end = base + len;
+                if (end < base || end > MAX_PHYS_PAE)
+                    end = MAX_PHYS_PAE;
+                if (end > top_phys)
+                    top_phys = end;
+            }
         }
     }
-    frame_max_pages = ((top_phys / 0x1000u) + 31u) & ~31u;
+    frame_max_pages = (((u32)(top_phys >> 12)) + 31u) & ~31u;
     if (frame_max_pages > MAX_FRAME_PAGES)
         frame_max_pages = MAX_FRAME_PAGES;
     u32 bm_words = (frame_max_pages + 31u) / 32u;
@@ -2100,14 +2161,10 @@ static void frame_init(void) {
     frames_ready = 1;
 }
 
-static inline void frame_invlpg(u32 va) {
-    __asm__ __volatile__("invlpg (%0)" : : "r"(va) : "memory");
-}
-
 static u32 frame_fail_after;
 void kernel_mem_fail_after(u32 n) { frame_fail_after = n; }
 
-static u32 frame_alloc_from(u32 pages, u32 first_page, u32 last_page) {
+static u64 frame_alloc_from64(u32 pages, u32 first_page, u32 last_page) {
     if (frame_fail_after) {
         if (frame_fail_after == 1) {
             frame_fail_after = 0;
@@ -2117,9 +2174,11 @@ static u32 frame_alloc_from(u32 pages, u32 first_page, u32 last_page) {
     }
     if (pages == 0 || pages > frame_total - frame_used)
         return 0;
+    if (last_page > frame_max_pages)
+        last_page = frame_max_pages;
     if (first_page >= last_page)
         return 0;
-    u32 start = frame_find_run_from(frame_bitmap, frame_max_pages, pages,
+    u32 start = frame_find_run_from(frame_bitmap, last_page, pages,
                                     first_page);
     if (start == 0xFFFFFFFFu || start + pages > last_page)
         return 0;
@@ -2127,38 +2186,48 @@ static u32 frame_alloc_from(u32 pages, u32 first_page, u32 last_page) {
         u32 bit = start + j;
         frame_bitmap[bit / 32] |= (1u << (bit % 32));
         frame_alloc_bitmap[bit / 32] |= (1u << (bit % 32));
-        u32 phys = bit * 0x1000u;
-        if (phys >= DIRECT_PHYS_START && phys < LOW_POOL_END) {
-            u32 idx = (phys - DIRECT_PHYS_START) >> 12;
-            u32 *pte = &direct_pt[idx / 1024u][idx % 1024u];
-            if (!(*pte & 1)) {
-                *pte = phys | 0x003;
-                frame_invlpg(DIRECT_BASE + (phys - DIRECT_PHYS_START));
+        u64 phys = (u64)bit << 12;
+        if (phys >= (u64)DIRECT_PHYS_START && phys < (u64)LOW_POOL_END) {
+            u32 idx = ((u32)phys - DIRECT_PHYS_START) >> 12;
+            u64 *pte = &direct_pt[idx >> 9][idx & 511u];
+            if (!(*pte & 1ULL)) {
+                *pte = phys | 0x003ULL;
+                frame_invlpg(DIRECT_BASE + ((u32)phys - DIRECT_PHYS_START));
             }
         }
     }
     frame_used += pages;
-    return start * 0x1000u;
+    return (u64)start << 12;
 }
 
+/* Always returns a 32-bit LOWMEM physical address (< LOWMEM_MAX = 2.5 GiB). */
 static u32 frame_alloc_pages(u32 pages) {
-    u32 p = frame_alloc_from(pages, HIGH_POOL_START / 0x1000u,
-                             frame_max_pages);
+    u32 hi_end = frame_max_pages < LOWMEM_MAX_PAGES ? frame_max_pages : LOWMEM_MAX_PAGES;
+    u64 p = frame_alloc_from64(pages, HIGH_POOL_START >> 12, hi_end);
     if (!p)
-        p = frame_alloc_from(pages, FRAME_POOL_START / 0x1000u,
-                             LOW_POOL_END / 0x1000u);
+        p = frame_alloc_from64(pages, FRAME_POOL_START >> 12, LOW_POOL_END >> 12);
+    return (u32)p;
+}
+
+/* Prefers HIGHMEM (>= LOWMEM_MAX, incl. >4 GiB) before falling back to LOWMEM. */
+static u64 frame_alloc_any_pages(u32 pages) {
+    u64 p = 0;
+    if (frame_max_pages > LOWMEM_MAX_PAGES)
+        p = frame_alloc_from64(pages, LOWMEM_MAX_PAGES, frame_max_pages);
+    if (!p)
+        p = (u64)frame_alloc_pages(pages);
     return p;
 }
 
 static u32 frame_alloc_low_pages(u32 pages) {
-    return frame_alloc_from(pages, FRAME_POOL_START / 0x1000u,
-                            LOW_POOL_END / 0x1000u);
+    return (u32)frame_alloc_from64(pages, FRAME_POOL_START >> 12,
+                                   LOW_POOL_END >> 12);
 }
 
-static void frame_free_pages(u32 base, u32 pages) {
-    if (pages == 0 || (base & 0xFFFu) || base >= MAX_PHYS)
+static void frame_free_pages64(u64 base, u32 pages) {
+    if (pages == 0 || (base & 0xFFFULL) || base >= MAX_PHYS_PAE)
         return;
-    u32 start = base / 0x1000u;
+    u32 start = (u32)(base >> 12);
     if (start + pages > frame_max_pages)
         return;
     for (u32 j = 0; j < pages; j++) {
@@ -2175,10 +2244,29 @@ static void frame_free_pages(u32 base, u32 pages) {
     frame_used -= pages;
 }
 
+static void frame_free_pages(u32 base, u32 pages) {
+    frame_free_pages64((u64)base, pages);
+}
+
+static void frame_zero64(u64 phys, u32 pages) {
+    if (phys + ((u64)pages << 12) <= LOWMEM_MAX) {
+        u8 *p = (u8 *)direct_ptr((u32)phys);
+        for (u32 i = 0; i < pages * 0x1000u; i++)
+            p[i] = 0;
+        return;
+    }
+    for (u32 pg = 0; pg < pages; pg++) {
+        u8 *p = (u8 *)kmap_page(phys + ((u64)pg << 12));
+        if (p) {
+            for (u32 i = 0; i < 4096u; i++)
+                p[i] = 0;
+            kunmap_page(p);
+        }
+    }
+}
+
 static void frame_zero(u32 phys, u32 pages) {
-    u8 *p = (u8 *)direct_ptr(phys);
-    for (u32 i = 0; i < pages * 0x1000u; i++)
-        p[i] = 0;
+    frame_zero64((u64)phys, pages);
 }
 
 u32 kernel_free_frames(void) {
@@ -2236,14 +2324,34 @@ int kernel_mem_selftest(void) {
     }
 
     u32 high512_ok = 1;
-    if (frame_total > 0x20000000u / 0x1000u) {
+    if (frame_max_pages > (0x20000000u >> 12)) {
         high512_ok = 0;
-        u32 hp = frame_alloc_from(1, 0x20000000u / 0x1000u, frame_max_pages);
+        u64 hp = frame_alloc_from64(1, 0x20000000u >> 12,
+                                    frame_max_pages < LOWMEM_MAX_PAGES
+                                        ? frame_max_pages : LOWMEM_MAX_PAGES);
         if (hp) {
-            u8 *v = (u8 *)direct_ptr(hp);
+            u8 *v = (u8 *)direct_ptr((u32)hp);
             *(u32 *)v = 0x51200000u;
             high512_ok = *(u32 *)v == 0x51200000u;
-            frame_free_pages(hp, 1);
+            frame_free_pages64(hp, 1);
+        }
+    }
+
+    /* PAE >4 GiB HIGHMEM kmap selftest when RAM above 4 GiB is present. */
+    u32 pae4g_ok = 1;
+    if (frame_max_pages > 0x100000u) {
+        pae4g_ok = 0;
+        u64 p4g = frame_alloc_from64(1, 0x100000u, frame_max_pages);
+        if (p4g >= 0x100000000ULL) {
+            u8 *v = (u8 *)kmap_page(p4g);
+            if (v) {
+                *(u32 *)v = 0x4A340000u;
+                *(u32 *)(v + 4092) = 0xCAFE4000u;
+                pae4g_ok = (*(u32 *)v == 0x4A340000u &&
+                            *(u32 *)(v + 4092) == 0xCAFE4000u);
+                kunmap_page(v);
+            }
+            frame_free_pages64(p4g, 1);
         }
     }
 
@@ -2254,9 +2362,9 @@ int kernel_mem_selftest(void) {
         u8 *gv = (u8 *)direct_ptr(gp);
         if (task_guard_pte(gv, 0)) {
             u32 idx = (gp - DIRECT_PHYS_START) >> 12;
-            u32 cleared = !(direct_pt[idx / 1024u][idx % 1024u] & 1);
+            u32 cleared = !(direct_pt[idx >> 9][idx & 511u] & 1ULL);
             if (task_guard_pte(gv, 1)) {
-                u32 restored_pte = direct_pt[idx / 1024u][idx % 1024u] & 1;
+                u32 restored_pte = (u32)(direct_pt[idx >> 9][idx & 511u] & 1ULL);
                 guard_ok = cleared && restored_pte;
             }
         }
@@ -2271,7 +2379,7 @@ int kernel_mem_selftest(void) {
     while (*s) *p++ = *s++;
     u32 vals[4] = { initial, allocated, restored,
                     (unique_ok && data_ok && high_ok && high512_ok &&
-                     guard_ok && cr3_before) };
+                     pae4g_ok && guard_ok && cr3_before) };
     for (int k = 0; k < 4; k++) {
         char tmp[12];
         int n = 0;
@@ -2325,31 +2433,32 @@ static void *kernel_alloc_low_pages_zero(u32 pages) {
 static void task_system_init(void) {
     if (!sched_safe_ready) {
         for (u32 t = 0; t < LOW_DIRECT_PT_COUNT; t++) {
-            for (int i = 0; i < 1024; i++) {
-                u32 phys = DIRECT_PHYS_START + t * 0x400000u + (u32)i * 0x1000u;
-                direct_pt[t][i] = phys | 0x003;
+            for (u32 i = 0; i < 512; i++) {
+                u32 phys = DIRECT_PHYS_START + (t << 21) + (i << 12);
+                direct_pt[t][i] = (u64)phys | 0x003ULL;
             }
         }
-        for (int i = 0; i < 1024; i++) {
-            sched_safe_pt[i] = (u32)(i * 0x1000) | 0x003;
-            sched_safe_pd[i] = 0;
+        init_shared_pae_pds();
+        for (u32 i = 0; i < 512; i++) {
+            sched_safe_pt[0][i] = (u64)(i * 0x1000u) | 0x003ULL;
+            sched_safe_pt[1][i] = (u64)(0x200000u + i * 0x1000u) | 0x003ULL;
+            sched_safe_pd0[i] = 0;
         }
-        sched_safe_pd[0] = (u32)sched_safe_pt | 0x003;
-        for (u32 i = 0; i < LOW_DIRECT_PT_COUNT; i++)
-            sched_safe_pd[LOW_DIRECT_PDE + i] = (u32)direct_pt[i] | 0x003;
-        install_high_pse(sched_safe_pd);
-        enable_pse();
+        sched_safe_pd0[0] = (u64)(u32)sched_safe_pt[0] | 0x003ULL;
+        sched_safe_pd0[1] = (u64)(u32)sched_safe_pt[1] | 0x003ULL;
+        sched_safe_pdpt[0] = (u64)(u32)sched_safe_pd0 | 0x001ULL;
+        sched_safe_pdpt[1] = (u64)(u32)kern_pd1 | 0x001ULL;
+        sched_safe_pdpt[2] = (u64)(u32)kern_pd2 | 0x001ULL;
+        sched_safe_pdpt[3] = (u64)(u32)kern_pd3 | 0x001ULL;
+        enable_pae();
         sched_safe_ready = 1;
     }
-    if (vbe_active) {
-        sched_safe_pd[VBE_PDE_INDEX] = vbe_pde_entry;
-        if (vbe_pde_entry2)
-            sched_safe_pd[VBE_PDE_INDEX + 1] = vbe_pde_entry2;
-    }
-    set_cr3((u32)sched_safe_pd);
+    set_cr3((u32)sched_safe_pdpt);
 
-    for (int i = 0; i < 1024; i++)
-        task_kernel_pt[i] = (u32)(i * 0x1000) | 0x003;
+    for (u32 i = 0; i < 512; i++) {
+        task_kernel_pt[0][i] = (u64)(i * 0x1000u) | 0x003ULL;
+        task_kernel_pt[1][i] = (u64)(0x200000u + i * 0x1000u) | 0x003ULL;
+    }
 
     u32 cr0;
     __asm__ __volatile__("mov %%cr0, %0" : "=r"(cr0));
@@ -2360,15 +2469,15 @@ static void task_system_init(void) {
     frame_init();
 }
 
-static u32 user_unmap_page(int slot, u32 va);
+static u64 user_unmap_page(int slot, u32 va);
 static void user_maybe_free_table(int slot, u32 va);
 
 static void task_free_heap(int slot) {
     for (u32 i = 0; i < tasks[slot].heap_pages; i++) {
         u32 va = HEAP_VIRT_BASE + i * 0x1000u;
-        u32 phys = user_unmap_page(slot, va);
+        u64 phys = user_unmap_page(slot, va);
         if (phys)
-            frame_free_pages(phys, 1);
+            frame_free_pages64(phys, 1);
         user_maybe_free_table(slot, va);
     }
     tasks[slot].heap_pages = 0;
@@ -2458,62 +2567,81 @@ static int task_alloc_slot(void) {
 
 static inline void brk_invlpg(u32 va);
 
-static u32 *user_pte_ptr(int slot, u32 va) {
-    u32 pde = va >> 22;
-    if (slot < 0 || slot >= task_cap || !tasks[slot].pd || pde < 1 || pde > USER_PT_COUNT)
+static u64 *user_pte_ptr(int slot, u32 va) {
+    u32 pde = va >> 21;
+    if (slot < 0 || slot >= task_cap || !tasks[slot].pd ||
+        pde < USER_PAE_PDE_START || pde > USER_PAE_PDE_END)
         return 0;
-    u32 pde_val = tasks[slot].pd[pde];
-    if (!(pde_val & 1u))
+    u64 pde_val = tasks[slot].pd[pde];
+    if (!(pde_val & 1ULL))
         return 0;
-    u32 *pt = (u32 *)direct_ptr(pde_val & 0xFFFFF000u);
-    return &pt[(va >> 12) & 1023u];
+    u64 *pt = (u64 *)direct_ptr((u32)(pde_val & PAE_ADDR_MASK));
+    return &pt[(va >> 12) & 511u];
 }
 
-static u32 user_pte_get(int slot, u32 va) {
-    u32 *pte = user_pte_ptr(slot, va);
+static u64 user_pte_get(int slot, u32 va) {
+    u64 *pte = user_pte_ptr(slot, va);
     return pte ? *pte : 0;
 }
 
-static u8 *user_va_ptr(int slot, u32 va) {
-    u32 pte = user_pte_get(slot, va);
-    if (!(pte & 1))
+static int user_write_u8(int slot, u32 va, u8 val) {
+    u64 pte = user_pte_get(slot, va);
+    if (!(pte & 1ULL))
         return 0;
-    return (u8 *)direct_ptr(pte & 0xFFFFF000u) + (va & 0xFFFu);
+    u8 *pg = (u8 *)kmap_page(pte & PAE_ADDR_MASK);
+    if (!pg)
+        return 0;
+    pg[va & 0xFFFu] = val;
+    kunmap_page(pg);
+    return 1;
+}
+
+static int user_write_u32(int slot, u32 va, u32 val) {
+    u64 pte = user_pte_get(slot, va);
+    if (!(pte & 1ULL))
+        return 0;
+    u8 *pg = (u8 *)kmap_page(pte & PAE_ADDR_MASK);
+    if (!pg)
+        return 0;
+    *(u32 *)(pg + (va & 0xFFFu)) = val;
+    kunmap_page(pg);
+    return 1;
 }
 
 static int user_ensure_table(int slot, u32 va) {
-    u32 pde = va >> 22;
-    if (slot < 0 || slot >= task_cap || !tasks[slot].pd || pde < 1 || pde > USER_PT_COUNT)
+    u32 pde = va >> 21;
+    if (slot < 0 || slot >= task_cap || !tasks[slot].pd ||
+        pde < USER_PAE_PDE_START || pde > USER_PAE_PDE_END)
         return 0;
-    if (tasks[slot].pd[pde] & 1u)
+    if (tasks[slot].pd[pde] & 1ULL)
         return 1;
     u32 phys = frame_alloc_pages(1);
     if (!phys)
         return 0;
     frame_zero(phys, 1);
-    tasks[slot].pd[pde] = phys | 0x007;
+    tasks[slot].pd[pde] = (u64)phys | 0x007ULL;
     return 1;
 }
 
-static int user_map_page(int slot, u32 va, u32 phys, u32 flags) {
+static int user_map_page(int slot, u32 va, u64 phys, u32 flags) {
     if (va < BIG_USER_CODE || va >= USER_END ||
         !user_ensure_table(slot, va))
         return 0;
-    u32 *pte = user_pte_ptr(slot, va);
+    u64 *pte = user_pte_ptr(slot, va);
     if (!pte)
         return 0;
-    *pte = phys | flags;
+    *pte = (phys & PAE_ADDR_MASK) | (u64)flags;
     if (slot == current_task)
         brk_invlpg(va);
     return 1;
 }
 
-static u32 user_unmap_page(int slot, u32 va) {
-    u32 *pte = user_pte_ptr(slot, va);
+static u64 user_unmap_page(int slot, u32 va) {
+    u64 *pte = user_pte_ptr(slot, va);
     if (!pte)
         return 0;
-    u32 phys = *pte & 0xFFFFF000u;
-    if (!(*pte & 1))
+    u64 phys = *pte & PAE_ADDR_MASK;
+    if (!(*pte & 1ULL))
         return 0;
     *pte = 0;
     if (slot == current_task)
@@ -2522,29 +2650,30 @@ static u32 user_unmap_page(int slot, u32 va) {
 }
 
 static void user_maybe_free_table(int slot, u32 va) {
-    u32 pde = va >> 22;
-    if (slot < 0 || slot >= task_cap || !tasks[slot].pd || pde < 1 || pde > USER_PT_COUNT)
+    u32 pde = va >> 21;
+    if (slot < 0 || slot >= task_cap || !tasks[slot].pd ||
+        pde < USER_PAE_PDE_START || pde > USER_PAE_PDE_END)
         return;
-    u32 pde_val = tasks[slot].pd[pde];
-    if (!(pde_val & 1u))
+    u64 pde_val = tasks[slot].pd[pde];
+    if (!(pde_val & 1ULL))
         return;
-    u32 phys = pde_val & 0xFFFFF000u;
-    u32 *pt = (u32 *)direct_ptr(phys);
-    for (int i = 0; i < 1024; i++)
-        if (pt[i] & 1)
+    u32 phys = (u32)(pde_val & PAE_ADDR_MASK);
+    u64 *pt = (u64 *)direct_ptr(phys);
+    for (int i = 0; i < 512; i++)
+        if (pt[i] & 1ULL)
             return;
     tasks[slot].pd[pde] = 0;
     if (slot == current_task)
-        brk_invlpg(va & 0xFFC00000u);
+        brk_invlpg(va & 0xFFE00000u);
     if (phys)
         frame_free_pages(phys, 1);
 }
 
 static void free_user_range(int slot, u32 va, u32 pages) {
     for (u32 i = 0; i < pages; i++) {
-        u32 p = user_unmap_page(slot, va + i * 0x1000u);
+        u64 p = user_unmap_page(slot, va + i * 0x1000u);
         if (p)
-            frame_free_pages(p, 1);
+            frame_free_pages64(p, 1);
         user_maybe_free_table(slot, va + i * 0x1000u);
     }
 }
@@ -2552,34 +2681,33 @@ static void free_user_range(int slot, u32 va, u32 pages) {
 static void user_free_tables(int slot) {
     if (!tasks[slot].pd)
         return;
-    for (u32 pde = 1; pde <= USER_PT_COUNT; pde++) {
-        u32 pde_val = tasks[slot].pd[pde];
-        if (pde_val & 1u) {
-            u32 phys = pde_val & 0xFFFFF000u;
+    for (u32 pde = USER_PAE_PDE_START; pde <= USER_PAE_PDE_END; pde++) {
+        u64 pde_val = tasks[slot].pd[pde];
+        if (pde_val & 1ULL) {
+            u32 phys = (u32)(pde_val & PAE_ADDR_MASK);
             tasks[slot].pd[pde] = 0;
             if (slot == current_task)
-                brk_invlpg(pde * 0x400000u);
+                brk_invlpg(pde << 21);
             frame_free_pages(phys, 1);
         }
     }
 }
 
 static int task_fill_pd(int slot) {
-    u32 pd_phys = frame_alloc_pages(1);
+    /* 2 contiguous LOWMEM pages: page 0 = pd0[512], page 1 = pdpt[4]. */
+    u32 pd_phys = frame_alloc_pages(2);
     if (!pd_phys)
         return 0;
-    frame_zero(pd_phys, 1);
-    tasks[slot].pd = (u32 *)direct_ptr(pd_phys);
+    frame_zero(pd_phys, 2);
+    tasks[slot].pd = (u64 *)direct_ptr(pd_phys);
     tasks[slot].pd_phys = pd_phys;
-    tasks[slot].pd[0] = (u32)task_kernel_pt | 0x003;
-    for (u32 i = 0; i < LOW_DIRECT_PT_COUNT; i++)
-        tasks[slot].pd[LOW_DIRECT_PDE + i] = (u32)direct_pt[i] | 0x003;
-    install_high_pse(tasks[slot].pd);
-    if (vbe_active) {
-        tasks[slot].pd[VBE_PDE_INDEX] = vbe_pde_entry;
-        if (vbe_pde_entry2)
-            tasks[slot].pd[VBE_PDE_INDEX + 1] = vbe_pde_entry2;
-    }
+    tasks[slot].pd[0] = (u64)(u32)task_kernel_pt[0] | 0x003ULL;
+    tasks[slot].pd[1] = (u64)(u32)task_kernel_pt[1] | 0x003ULL;
+    u64 *pdpt = (u64 *)direct_ptr(pd_phys + 0x1000u);
+    pdpt[0] = (u64)pd_phys | 0x001ULL;
+    pdpt[1] = (u64)(u32)kern_pd1 | 0x001ULL;
+    pdpt[2] = (u64)(u32)kern_pd2 | 0x001ULL;
+    pdpt[3] = (u64)(u32)kern_pd3 | 0x001ULL;
     return 1;
 }
 
@@ -2591,8 +2719,8 @@ static void vbe_init(void) {
     vbe_lfb = 0;
     vbe_pitch = 320;
     vbe_phys_base = 0x000A0000u;
-    vbe_pde_entry = 0;
-    vbe_pde_entry2 = 0;
+    for (u32 k = 0; k < 4; k++)
+        kern_pd3[VBE_PD3_INDEX + k] = 0;
     scr_w = 320;
     scr_h = 200;
 
@@ -2602,28 +2730,20 @@ static void vbe_init(void) {
         vi->height >= 480 && vi->height <= 1024 &&
         (vi->bpp == 32 || vi->bpp == 8) && vi->phys_base >= 0x00100000u) {
         u32 bpp_bytes = (vi->bpp == 32) ? 4u : 1u;
-        u32 map_base = vi->phys_base & 0xFFC00000u;
+        u32 map_base = vi->phys_base & 0xFFE00000u;
         u32 map_off = vi->phys_base - map_base;
         u32 pitch = vi->pitch ? (u32)vi->pitch : (u32)vi->width * bpp_bytes;
         u32 fb_bytes = pitch * (u32)vi->height;
-        int need2 = (map_off + fb_bytes > 0x00400000u);
-        if (map_off + fb_bytes <= 0x00800000u &&
-            (!need2 || map_base <= 0xFF800000u)) {
-            u32 cr4;
-            __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
-            cr4 |= 0x00000010u; /* CR4.PSE for 4 MB supervisor LFB page(s) */
-            __asm__ __volatile__("mov %0, %%cr4" : : "r"(cr4));
-
-            vbe_wc = mtrr_wc_4m(map_base);
-            vbe_pde_entry = map_base | (vbe_wc ? 0x083u : 0x09Bu);
-            sched_safe_pd[VBE_PDE_INDEX] = vbe_pde_entry;
-            if (map_off + fb_bytes > 0x00400000u) {
-                u32 map_base2 = map_base + 0x00400000u;
-                int wc2 = mtrr_wc_4m(map_base2);
-                vbe_pde_entry2 = map_base2 | (wc2 ? 0x083u : 0x09Bu);
-                sched_safe_pd[VBE_PDE_INDEX + 1] = vbe_pde_entry2;
+        u32 n2m = (map_off + fb_bytes + 0x001FFFFFu) >> 21;
+        if (n2m >= 1u && n2m <= 4u &&
+            (u64)map_base + ((u64)n2m << 21) <= 0x100000000ULL) {
+            vbe_wc = mtrr_wc_4m(map_base & 0xFFC00000u);
+            for (u32 k = 0; k < n2m; k++) {
+                u32 mb = map_base + (k << 21);
+                int wc = (k == 0) ? vbe_wc : mtrr_wc_4m(mb & 0xFFC00000u);
+                kern_pd3[VBE_PD3_INDEX + k] = (u64)mb | (wc ? 0x083ULL : 0x09BULL);
             }
-            set_cr3((u32)sched_safe_pd);
+            set_cr3((u32)sched_safe_pdpt);
 
             vbe_active = 1;
             vbe_bpp = vi->bpp;
@@ -2666,11 +2786,11 @@ static int task_guard_pte(u8 *base, int present) {
     if (v < DIRECT_BASE)
         return 0;
     u32 idx = (v - DIRECT_BASE) >> 12;
-    if (idx >= (u32)LOW_DIRECT_PT_COUNT * 1024u)
+    if (idx >= (u32)LOW_DIRECT_PT_COUNT * 512u)
         return 0;
-    direct_pt[idx / 1024u][idx % 1024u] =
-        present ? (DIRECT_PHYS_START + idx * 0x1000u) | 0x003 : 0;
-    u32 va = DIRECT_BASE + idx * 0x1000u;
+    direct_pt[idx >> 9][idx & 511u] =
+        present ? ((u64)(DIRECT_PHYS_START + (idx << 12)) | 0x003ULL) : 0ULL;
+    u32 va = DIRECT_BASE + (idx << 12);
     __asm__ __volatile__("invlpg (%0)" : : "r"(va) : "memory");
     return 1;
 }
@@ -2739,7 +2859,7 @@ static int task_create(const char *name, const u8 *src, const u8 *end) {
 
     task_init_kernel_context(slot, frame);
     tasks[slot].kstack_top = top;
-    tasks[slot].cr3 = tasks[slot].pd_phys;
+    tasks[slot].cr3 = tasks[slot].pd_phys + 0x1000u;
     tasks[slot].code_phys = code;
     tasks[slot].stack_phys = 0;
     tasks[slot].heap_phys = 0;
@@ -2900,25 +3020,25 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
             goto map_fail;
     }
     for (u32 i = 0; i < BIG_STACK_PAGES; i++) {
-        u32 sp = frame_alloc_pages(1);
+        u64 sp = frame_alloc_any_pages(1);
         if (!sp)
             goto map_fail;
-        frame_zero(sp, 1);
+        frame_zero64(sp, 1);
         tasks[slot].stack_pages = i + 1;
         if (!user_map_page(slot, BIG_USER_STACK + i * 0x1000u, sp, 0x007)) {
-            frame_free_pages(sp, 1);
+            frame_free_pages64(sp, 1);
             tasks[slot].stack_pages = i;
             goto map_fail;
         }
     }
     for (u32 i = 0; i < BIG_HEAP_PAGES; i++) {
-        u32 hp = frame_alloc_pages(1);
+        u64 hp = frame_alloc_any_pages(1);
         if (!hp)
             goto map_fail;
-        frame_zero(hp, 1);
+        frame_zero64(hp, 1);
         tasks[slot].heap_pages = i + 1;
         if (!user_map_page(slot, BIG_USER_HEAP + i * 0x1000u, hp, 0x007)) {
-            frame_free_pages(hp, 1);
+            frame_free_pages64(hp, 1);
             tasks[slot].heap_pages = i;
             goto map_fail;
         }
@@ -2936,7 +3056,7 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
 
     task_init_kernel_context(slot, frame);
     tasks[slot].kstack_top = top;
-    tasks[slot].cr3 = tasks[slot].pd_phys;
+    tasks[slot].cr3 = tasks[slot].pd_phys + 0x1000u;
     tasks[slot].code_phys = code;
     tasks[slot].stack_phys = 0;
     tasks[slot].heap_phys = 0;
@@ -3026,8 +3146,8 @@ static void sched_init_task0(void) {
     task_tables_init();
     tasks[0].state = TASK_RUNNING;
     task_set_name(0, "kernel");
-    tasks[0].cr3 = (u32)sched_safe_pd;
-    tasks[0].pd = sched_safe_pd;
+    tasks[0].cr3 = (u32)sched_safe_pdpt;
+    tasks[0].pd = sched_safe_pd0;
     tasks[0].kstack = task0_kstack;
     tasks[0].kstack_pages = 2;
     tasks[0].kstack_top = (u32)task0_kstack + sizeof(task0_kstack);
@@ -3039,7 +3159,7 @@ static void sched_init_task0(void) {
     current_task = 0;
     scheduler_active = 1;
     tss.esp0 = 0x00080000u;
-    set_cr3((u32)sched_safe_pd);
+    set_cr3((u32)sched_safe_pdpt);
 }
 
 static int next_ready(void) {
@@ -3072,7 +3192,7 @@ static void sched_switch(int next) {
         __asm__ __volatile__("fsave %0" : "=m"(tasks[prev].fpu));
     if (next == 0) {
         tss.esp0 = 0x00080000u;
-        set_cr3((u32)sched_safe_pd);
+        set_cr3((u32)sched_safe_pdpt);
     } else {
         __asm__ __volatile__("frstor %0" : : "m"(tasks[next].fpu));
         tss.esp0 = tasks[next].kstack_top;
@@ -3177,7 +3297,7 @@ static void task_free_frames(int slot) {
     if (slot > 0) {
         user_free_tables(slot);
         if (tasks[slot].pd)
-            kernel_free_pages_ptr(tasks[slot].pd, 1);
+            kernel_free_pages_ptr(tasks[slot].pd, 2);
         if (tasks[slot].kstack) {
             task_guard_pte(tasks[slot].kstack, 1);
             kernel_free_pages_ptr(tasks[slot].kstack, tasks[slot].kstack_pages);
@@ -3341,7 +3461,7 @@ static void task_exit(u32 status) {
     tasks[me].frames_freed = 0;
     wake_parent(me);
     /* The current kernel stack must stay mapped until we switch away. */
-    set_cr3((u32)sched_safe_pd);
+    set_cr3((u32)sched_safe_pdpt);
     extern void gui_prompt_console(int cid);
     extern void gui_canvas_release_owner(u32 pid);
     gui_canvas_release_owner(tasks[me].pid);
@@ -4078,33 +4198,25 @@ static int build_user_args_on_stack(int slot, u32 argc, u32 uargv,
         if (sp < stack_base + 64)
             return 0;
         for (int j = 0; j <= len; j++) {
-            u8 *dst = user_va_ptr(slot, sp + (u32)j);
-            if (!dst)
+            if (!user_write_u8(slot, sp + (u32)j, *(volatile u8 *)(up + (u32)j)))
                 return 0;
-            *dst = *(volatile u8 *)(up + (u32)j);
         }
         ptrs[i] = sp;
     }
     sp &= ~3u;
     sp -= 4;
-    u32 *zero = (u32 *)user_va_ptr(slot, sp);
-    if (!zero)
+    if (!user_write_u32(slot, sp, 0))
         return 0;
-    *zero = 0;
     for (int i = (int)argc - 1; i >= 0; i--) {
         sp -= 4;
-        u32 *slotp = (u32 *)user_va_ptr(slot, sp);
-        if (!slotp)
+        if (!user_write_u32(slot, sp, ptrs[i]))
             return 0;
-        *slotp = ptrs[i];
     }
     sp -= 4;
     if (sp < stack_base + 64)
         return 0;
-    u32 *argcp = (u32 *)user_va_ptr(slot, sp);
-    if (!argcp)
+    if (!user_write_u32(slot, sp, argc))
         return 0;
-    *argcp = argc;
     ((u32 *)tasks[slot].esp)[11] = sp;
     return 1;
 }
@@ -4273,33 +4385,25 @@ static int build_args_on_stack(int slot, u32 argc, const char *const *argv,
         if (sp < stack_base + 64)
             return 0;
         for (int j = 0; j <= len; j++) {
-            u8 *dst = user_va_ptr(slot, sp + (u32)j);
-            if (!dst)
+            if (!user_write_u8(slot, sp + (u32)j, (u8)s[j]))
                 return 0;
-            *dst = (u8)s[j];
         }
         ptrs[i] = sp;
     }
     sp &= ~3u;
     sp -= 4;
-    u32 *zero = (u32 *)user_va_ptr(slot, sp);
-    if (!zero)
+    if (!user_write_u32(slot, sp, 0))
         return 0;
-    *zero = 0;
     for (int i = (int)argc - 1; i >= 0; i--) {
         sp -= 4;
-        u32 *slotp = (u32 *)user_va_ptr(slot, sp);
-        if (!slotp)
+        if (!user_write_u32(slot, sp, ptrs[i]))
             return 0;
-        *slotp = ptrs[i];
     }
     sp -= 4;
     if (sp < stack_base + 64)
         return 0;
-    u32 *argcp = (u32 *)user_va_ptr(slot, sp);
-    if (!argcp)
+    if (!user_write_u32(slot, sp, argc))
         return 0;
-    *argcp = argc;
     ((u32 *)tasks[slot].esp)[11] = sp;
     return 1;
 }
@@ -4975,9 +5079,9 @@ static int ramfile_ensure_pages(struct ramfile *r, u32 need) {
     u32 ncap = r->page_cap ? r->page_cap : 64u;
     while (ncap < need)
         ncap *= 2u;
-    u32 bytes = ncap * 4u;
+    u32 bytes = ncap * 8u;
     u32 bpages = (bytes + 4095u) / 4096u;
-    u32 *np = (u32 *)kernel_alloc_pages_zero(bpages);
+    u64 *np = (u64 *)kernel_alloc_pages_zero(bpages);
     if (!np)
         return 0;
     for (u32 i = 0; i < r->page_cap; i++)
@@ -5003,7 +5107,7 @@ static void ramfile_free_from(struct ramfile *r, int first) {
         return;
     for (u32 p = (u32)first; p < r->page_cap; p++) {
         if (r->pages[p]) {
-            frame_free_pages(r->pages[p], 1);
+            frame_free_pages64(r->pages[p], 1);
             r->pages[p] = 0;
         }
     }
@@ -5032,21 +5136,25 @@ static int ramfile_rw(struct ramfile *r, u32 off, u8 *buf, u32 len, int wr) {
             if (!ramfile_ensure_pages(r, page + 1u))
                 return (int)done;
             if (!r->pages[page]) {
-                u32 p = frame_alloc_pages(1);
+                u64 p = frame_alloc_any_pages(1);
                 if (!p)
                     return (int)done;
-                frame_zero(p, 1);
+                frame_zero64(p, 1);
                 r->pages[page] = p;
             }
         }
         if (page < r->page_cap && r->pages && r->pages[page]) {
-            u8 *dst = (u8 *)direct_ptr(r->pages[page]) + in;
+            u8 *pg = (u8 *)kmap_page(r->pages[page]);
+            if (!pg)
+                return (int)done;
+            u8 *dst = pg + in;
             if (wr)
                 for (u32 i = 0; i < chunk; i++)
                     dst[i] = buf[done + i];
             else
                 for (u32 i = 0; i < chunk; i++)
                     buf[done + i] = dst[i];
+            kunmap_page(pg);
         } else if (!wr) {
             for (u32 i = 0; i < chunk; i++)
                 buf[done + i] = 0;
@@ -6416,9 +6524,9 @@ static u32 task_brk(u32 addr) {
     if (pages < old_pages) {
         for (u32 i = pages; i < old_pages; i++) {
             u32 va = HEAP_VIRT_BASE + i * 0x1000u;
-            u32 phys = user_unmap_page(current_task, va);
+            u64 phys = user_unmap_page(current_task, va);
             if (phys)
-                frame_free_pages(phys, 1);
+                frame_free_pages64(phys, 1);
             user_maybe_free_table(current_task, va);
         }
         tasks[current_task].heap_pages = pages;
@@ -6427,22 +6535,22 @@ static u32 task_brk(u32 addr) {
     }
 
     for (u32 i = old_pages; i < pages; i++) {
-        u32 phys = frame_alloc_pages(1);
+        u64 phys = frame_alloc_any_pages(1);
         if (!phys || !user_map_page(current_task, HEAP_VIRT_BASE + i * 0x1000u,
                                     phys, 0x007)) {
             if (phys)
-                frame_free_pages(phys, 1);
+                frame_free_pages64(phys, 1);
             for (u32 j = old_pages; j < i; j++) {
                 u32 va = HEAP_VIRT_BASE + j * 0x1000u;
-                u32 p = user_unmap_page(current_task, va);
+                u64 p = user_unmap_page(current_task, va);
                 if (p)
-                    frame_free_pages(p, 1);
+                    frame_free_pages64(p, 1);
                 user_maybe_free_table(current_task, va);
             }
             tasks[current_task].heap_pages = old_pages;
             return 0xFFFFFFFFu;
         }
-        frame_zero(phys, 1);
+        frame_zero64(phys, 1);
     }
     tasks[current_task].heap_pages = pages;
     tasks[current_task].heap_phys = 0;
@@ -6456,6 +6564,24 @@ static int fd_unlink(const char *name) {
     if (ri < 0)
         return -1;
     ramfile_delete(ri);
+    return 0;
+}
+
+static int fd_rename(const char *old_name, const char *new_name) {
+    if (fs_snapshot_busy || !old_name || !old_name[0] || !new_name || !new_name[0])
+        return -1;
+    int src = ramfile_find(old_name);
+    if (src < 0)
+        return -1;
+    if (name16_eq(ramfiles[src].name, new_name))
+        return 0;
+    int dst = ramfile_find(new_name);
+    if (dst >= 0 && dst != src)
+        ramfile_delete(dst);
+    for (int i = 0; i < 16; i++)
+        ramfiles[src].name[i] = 0;
+    for (int i = 0; i < 15 && new_name[i]; i++)
+        ramfiles[src].name[i] = new_name[i];
     return 0;
 }
 
@@ -6499,10 +6625,10 @@ static int user_page_present(u32 addr) {
     if (addr < USER_BASE || addr >= USER_END)
         return 0;
     if (!scheduler_active) {
-        if (addr >= 0x800000u)
+        if (addr >= 0x600000u)
             return 0;
         u32 idx = (addr - USER_BASE) >> 12;
-        return (page_table1[idx] & 5) == 5;
+        return (page_table1[idx] & 5ULL) == 5ULL;
     }
     if (current_task < 0 || current_task >= task_cap)
         return 0;
@@ -6513,10 +6639,10 @@ static int user_page_writable(u32 addr) {
     if (addr < USER_BASE || addr >= USER_END)
         return 0;
     if (!scheduler_active) {
-        if (addr >= 0x800000u)
+        if (addr >= 0x600000u)
             return 0;
         u32 idx = (addr - USER_BASE) >> 12;
-        return (page_table1[idx] & 7) == 7;
+        return (page_table1[idx] & 7ULL) == 7ULL;
     }
     if (current_task < 0 || current_task >= task_cap)
         return 0;
@@ -7183,6 +7309,14 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
             }
         }
         SYS_RET(frame) = (u32)pid;
+    } else if (number == 40) {
+        /* SYS_RENAME: EBX = old_name, ECX = new_name (atomic in-place RAMFS rename). */
+        u32 oldp = SYS_ARG1(frame);
+        u32 newp = SYS_ARG2(frame);
+        int r = -1;
+        if (user_str_ok(oldp, 256) && user_str_ok(newp, 256))
+            r = fd_rename((const char *)oldp, (const char *)newp);
+        SYS_RET(frame) = (u32)r;
     } else {
         gui_sys_print("[ring3] unknown syscall.\n");
     }
@@ -7235,10 +7369,10 @@ static void cpu_vendor(void) {
 void bsod_entry(void);
 
 static void kernel_protections_on(void) {
-    page_table0[0] = 0;
-    sched_safe_pt[0] = 0;
-    task_kernel_pt[0] = 0;
-    set_cr3((u32)sched_safe_pd);
+    boot_pt0[0][0] = 0;
+    sched_safe_pt[0][0] = 0;
+    task_kernel_pt[0][0] = 0;
+    set_cr3((u32)sched_safe_pdpt);
     u32 cr0;
     __asm__ __volatile__("mov %%cr0, %0" : "=r"(cr0));
     cr0 |= 0x00010000u;
@@ -7249,7 +7383,7 @@ static void df_tss_init(void) {
     u8 *p = (u8 *)&df_tss;
     for (unsigned i = 0; i < sizeof(df_tss); i++)
         p[i] = 0;
-    df_tss.cr3 = (u32)sched_safe_pd;
+    df_tss.cr3 = (u32)sched_safe_pdpt;
     df_tss.eip = (u32)bsod_entry;
     df_tss.eflags = 0x2;
     df_tss.esp = (u32)df_stack + sizeof(df_stack);

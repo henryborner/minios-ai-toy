@@ -48,6 +48,7 @@
 #define SYS_PROC_CTL     37
 #define SYS_SYS_CTL      38
 #define SYS_SPAWN_EX     39
+#define SYS_RENAME       40
 
 #define MINIOS_PIPE_RESET       0
 #define MINIOS_PIPE_WRITE       1
@@ -321,6 +322,11 @@ static inline int sys_sys_ctl(uint32_t op, uint32_t arg1, uint32_t arg2) {
 
 static inline int sys_spawn_ex(const struct minios_spawn_req *req) {
     return (int)(int32_t)minios_syscall1(SYS_SPAWN_EX, (uint32_t)req);
+}
+
+static inline int sys_rename(const char *old_name, const char *new_name) {
+    return (int)(int32_t)minios_syscall2(SYS_RENAME, (uint32_t)old_name,
+                                         (uint32_t)new_name);
 }
 
 #endif /* MINICC_RT_SYSCALL_H */

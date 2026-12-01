@@ -567,6 +567,8 @@ int rename(const char *oldpath, const char *newpath) {
         return -1;
     }
 
+    if (sys_rename(on, nn) == 0)
+        return 0;
     in = sys_open_ex(on, 0);
     if (in < 0) {
         errno = ENOENT;

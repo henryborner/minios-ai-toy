@@ -20,48 +20,48 @@ static inline void mm_set_range(uint32_t *bm, uint32_t total,
 }
 
 /* Build a page bitmap where 1=unavailable.  Available ranges are copied in,
-   then all non-type-1 ranges are marked reserved.  Overlaps count once. */
+   then all non-type-1 ranges are marked reserved.  Overlaps count once.
+   Uses 64-bit physical addresses (PAE) with bit-shifts only (no 64-bit div). */
 static inline uint32_t memmap_build(uint32_t *bm, uint32_t total_pages,
                                     uint32_t pool_start_page,
                                     const memmap_entry *e, int n) {
+    uint64_t max_bytes = (uint64_t)total_pages << 12;
+    uint64_t pool_bytes = (uint64_t)pool_start_page << 12;
+
     for (uint32_t i = 0; i < (total_pages + 31) / 32; i++)
         bm[i] = 0xFFFFFFFFu;
 
     for (int k = 0; k < n; k++) {
-        if (e[k].type != 1 || e[k].base_hi != 0)
+        if (e[k].type != 1)
             continue;
-        uint32_t base = e[k].base_lo;
-        if (base >= total_pages * 4096u)
+        uint64_t base = ((uint64_t)e[k].base_hi << 32) | e[k].base_lo;
+        uint64_t len  = ((uint64_t)e[k].len_hi  << 32) | e[k].len_lo;
+        if (len == 0 || base >= max_bytes)
             continue;
-        uint32_t end;
-        if (e[k].len_hi != 0 || base + e[k].len_lo < base ||
-            base + e[k].len_lo > total_pages * 4096u)
-            end = total_pages * 4096u;
-        else
-            end = base + e[k].len_lo;
-        uint32_t pbase = base;
-        if (pbase < pool_start_page * 4096u)
-            pbase = pool_start_page * 4096u;
-        uint32_t first = (pbase + 0xFFFu) / 4096u;
-        uint32_t last = end / 4096u;
+        uint64_t end = base + len;
+        if (end < base || end > max_bytes)
+            end = max_bytes;
+        uint64_t pbase = base < pool_bytes ? pool_bytes : base;
+        if (pbase >= end)
+            continue;
+        uint32_t first = (uint32_t)((pbase + 0xFFFULL) >> 12);
+        uint32_t last  = (uint32_t)(end >> 12);
         if (first < last)
             mm_set_range(bm, total_pages, first, last, 0);
     }
 
     for (int k = 0; k < n; k++) {
-        if (e[k].type == 1 || e[k].base_hi != 0)
+        if (e[k].type == 1)
             continue;
-        uint32_t base = e[k].base_lo;
-        if (base >= total_pages * 4096u)
+        uint64_t base = ((uint64_t)e[k].base_hi << 32) | e[k].base_lo;
+        uint64_t len  = ((uint64_t)e[k].len_hi  << 32) | e[k].len_lo;
+        if (len == 0 || base >= max_bytes)
             continue;
-        uint32_t end;
-        if (e[k].len_hi != 0 || base + e[k].len_lo < base ||
-            base + e[k].len_lo > total_pages * 4096u)
-            end = total_pages * 4096u;
-        else
-            end = base + e[k].len_lo;
-        uint32_t first = base / 4096u;
-        uint32_t last = (end + 0xFFFu) / 4096u;
+        uint64_t end = base + len;
+        if (end < base || end > max_bytes)
+            end = max_bytes;
+        uint32_t first = (uint32_t)(base >> 12);
+        uint32_t last  = (uint32_t)((end + 0xFFFULL) >> 12);
         mm_set_range(bm, total_pages, first, last, 1);
     }
 
