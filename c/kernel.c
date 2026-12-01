@@ -1159,7 +1159,7 @@ static void gdt_install(void) {
 #define FRAME_POOL_START  0x00800000u
 #define LOW_POOL_END      0x01000000u
 #define HIGH_POOL_START   0x01000000u
-#define MAX_PHYS          0x80000000u
+#define MAX_PHYS          0xA0000000u
 #define MAX_FRAME_PAGES   (MAX_PHYS / 0x1000u)
 #define DIRECT_PHYS_START 0x00400000u
 #define DIRECT_BASE       0xF0000000u
@@ -1619,7 +1619,7 @@ _Static_assert(UMPZ_STAGE_PHYS == BIG_CODE_PHYS,
 #define BIG_USER_STACK   0x004F0000u
 #define BIG_USER_HEAP    0x00500000u
 #define HEAP_VIRT_BASE   0x00500000u
-#define USER_PT_COUNT    20
+#define USER_PT_COUNT    255
 #define USER_END         (BIG_USER_CODE + USER_PT_COUNT * 0x400000u)
 #define HEAP_VIRT_MAX    USER_END
 #define BIG_STACK_PAGES  16
@@ -1634,8 +1634,6 @@ struct task {
     u32 *tf;
     u32 cr3;
     u32 *pd;
-    u32 *upt[USER_PT_COUNT];
-    u32 upt_phys[USER_PT_COUNT];
     u32 pd_phys;
     u8 *kstack;
     u16 kstack_pages;
@@ -1984,7 +1982,7 @@ struct fd_entry {
 };
 
 
-#define MAX_RAMFILES 32
+#define RAMFILE_INIT_CAP 32
 #define NPIPES 4
 struct kpipe {
     u32 phys;
@@ -1993,24 +1991,28 @@ struct kpipe {
     u8 used;
 };
 static struct kpipe pipes[NPIPES];
-/* M13b: 236 pages = 944 KiB, matching the widened UMP1 code window so a
- * later stage can write a full stage-3 compiler image straight into RAMFS. */
+/* Dynamic RAMFS: zero static BSS, grows file table and per-file page tables on demand. */
 #define RAMFILE_MAX_PAGES 236
 struct ramfile {
     u8 used;
     char name[16];
     u32 size;
-    u32 pages[RAMFILE_MAX_PAGES];
+    u32 *pages;
+    u32 page_cap;
+    u32 page_buf_pages;
 };
-static struct ramfile ramfiles[MAX_RAMFILES];
+static struct ramfile *ramfiles;
+static int ramfile_cap;
+static u32 ramfile_buf_pages;
 static volatile u8 fs_snapshot_busy;
 static int fs_sync_owner = -1;
 
 static u32 task_kernel_pt[1024] __attribute__((aligned(4096)));
 
-/* One bitmap for all physical pages up to 512 MiB. */
-static u32 frame_bitmap[(MAX_FRAME_PAGES + 31) / 32];
-static u32 frame_alloc_bitmap[(MAX_FRAME_PAGES + 31) / 32];
+/* Dynamically allocated E820 physical frame bitmaps (0 static BSS). */
+static u32 *frame_bitmap;
+static u32 *frame_alloc_bitmap;
+static u32 frame_max_pages;
 static u32 frame_total;
 static u32 frame_used;
 static u8 frames_ready;
@@ -2041,8 +2043,6 @@ static void frame_init(void) {
         }
     }
 
-    for (u32 i = 0; i < (MAX_FRAME_PAGES + 31) / 32; i++)
-        frame_alloc_bitmap[i] = 0;
     frame_total = 0;
     frame_used = 0;
 
@@ -2058,6 +2058,7 @@ static void frame_init(void) {
         if (n > 32) n = 32;
     }
     memmap_entry entries[32];
+    u32 top_phys = LOW_POOL_END;
     for (int i = 0; i < n; i++) {
         volatile u32 *e = (volatile u32 *)(0x2000u + (u32)i * 24u);
         entries[i].base_lo = e[0];
@@ -2065,9 +2066,29 @@ static void frame_init(void) {
         entries[i].len_lo = e[2];
         entries[i].len_hi = e[3];
         entries[i].type = e[4];
+        if (entries[i].type == 1 && entries[i].base_hi == 0 && entries[i].base_lo < MAX_PHYS) {
+            u32 end;
+            if (entries[i].len_hi != 0 || entries[i].base_lo + entries[i].len_lo < entries[i].base_lo ||
+                entries[i].base_lo + entries[i].len_lo > MAX_PHYS)
+                end = MAX_PHYS;
+            else
+                end = entries[i].base_lo + entries[i].len_lo;
+            if (end > top_phys)
+                top_phys = end;
+        }
     }
-    frame_total = memmap_build(frame_bitmap, MAX_FRAME_PAGES,
-                               FRAME_POOL_START / 0x1000u, entries, n);
+    frame_max_pages = ((top_phys / 0x1000u) + 31u) & ~31u;
+    if (frame_max_pages > MAX_FRAME_PAGES)
+        frame_max_pages = MAX_FRAME_PAGES;
+    u32 bm_words = (frame_max_pages + 31u) / 32u;
+    u32 bm_pages = (bm_words * 4u + 4095u) / 4096u;
+    u32 bm_phys = FRAME_POOL_START;
+    frame_bitmap = (u32 *)direct_ptr(bm_phys);
+    frame_alloc_bitmap = (u32 *)direct_ptr(bm_phys + bm_pages * 0x1000u);
+    for (u32 i = 0; i < bm_words; i++)
+        frame_alloc_bitmap[i] = 0;
+    frame_total = memmap_build(frame_bitmap, frame_max_pages,
+                               (bm_phys / 0x1000u) + bm_pages * 2u, entries, n);
     if (frame_total == 0)
         serial_puts("[mm] no usable E820 memory\n");
     frames_ready = 1;
@@ -2092,7 +2113,7 @@ static u32 frame_alloc_from(u32 pages, u32 first_page, u32 last_page) {
         return 0;
     if (first_page >= last_page)
         return 0;
-    u32 start = frame_find_run_from(frame_bitmap, MAX_FRAME_PAGES, pages,
+    u32 start = frame_find_run_from(frame_bitmap, frame_max_pages, pages,
                                     first_page);
     if (start == 0xFFFFFFFFu || start + pages > last_page)
         return 0;
@@ -2115,8 +2136,12 @@ static u32 frame_alloc_from(u32 pages, u32 first_page, u32 last_page) {
 }
 
 static u32 frame_alloc_pages(u32 pages) {
-    return frame_alloc_from(pages, HIGH_POOL_START / 0x1000u,
-                            MAX_FRAME_PAGES);
+    u32 p = frame_alloc_from(pages, HIGH_POOL_START / 0x1000u,
+                             frame_max_pages);
+    if (!p)
+        p = frame_alloc_from(pages, FRAME_POOL_START / 0x1000u,
+                             LOW_POOL_END / 0x1000u);
+    return p;
 }
 
 static u32 frame_alloc_low_pages(u32 pages) {
@@ -2128,7 +2153,7 @@ static void frame_free_pages(u32 base, u32 pages) {
     if (pages == 0 || (base & 0xFFFu) || base >= MAX_PHYS)
         return;
     u32 start = base / 0x1000u;
-    if (start + pages > MAX_FRAME_PAGES)
+    if (start + pages > frame_max_pages)
         return;
     for (u32 j = 0; j < pages; j++) {
         u32 bit = start + j;
@@ -2207,7 +2232,7 @@ int kernel_mem_selftest(void) {
     u32 high512_ok = 1;
     if (frame_total > 0x20000000u / 0x1000u) {
         high512_ok = 0;
-        u32 hp = frame_alloc_from(1, 0x20000000u / 0x1000u, MAX_FRAME_PAGES);
+        u32 hp = frame_alloc_from(1, 0x20000000u / 0x1000u, frame_max_pages);
         if (hp) {
             u8 *v = (u8 *)direct_ptr(hp);
             *(u32 *)v = 0x51200000u;
@@ -2292,8 +2317,13 @@ static void *kernel_alloc_low_pages_zero(u32 pages) {
 }
 
 static void task_system_init(void) {
-    frame_init();
     if (!sched_safe_ready) {
+        for (u32 t = 0; t < LOW_DIRECT_PT_COUNT; t++) {
+            for (int i = 0; i < 1024; i++) {
+                u32 phys = DIRECT_PHYS_START + t * 0x400000u + (u32)i * 0x1000u;
+                direct_pt[t][i] = phys | 0x003;
+            }
+        }
         for (int i = 0; i < 1024; i++) {
             sched_safe_pt[i] = (u32)(i * 0x1000) | 0x003;
             sched_safe_pd[i] = 0;
@@ -2321,6 +2351,7 @@ static void task_system_init(void) {
         cr0 |= 0x80000000u;
         __asm__ __volatile__("mov %0, %%cr0" : : "r"(cr0));
     }
+    frame_init();
 }
 
 static u32 user_unmap_page(int slot, u32 va);
@@ -2423,12 +2454,13 @@ static inline void brk_invlpg(u32 va);
 
 static u32 *user_pte_ptr(int slot, u32 va) {
     u32 pde = va >> 22;
-    if (slot < 0 || slot >= task_cap || pde < 1 || pde > USER_PT_COUNT)
+    if (slot < 0 || slot >= task_cap || !tasks[slot].pd || pde < 1 || pde > USER_PT_COUNT)
         return 0;
-    u32 idx = pde - 1;
-    if (!tasks[slot].upt[idx])
+    u32 pde_val = tasks[slot].pd[pde];
+    if (!(pde_val & 1u))
         return 0;
-    return &tasks[slot].upt[idx][(va >> 12) & 1023u];
+    u32 *pt = (u32 *)direct_ptr(pde_val & 0xFFFFF000u);
+    return &pt[(va >> 12) & 1023u];
 }
 
 static u32 user_pte_get(int slot, u32 va) {
@@ -2445,17 +2477,14 @@ static u8 *user_va_ptr(int slot, u32 va) {
 
 static int user_ensure_table(int slot, u32 va) {
     u32 pde = va >> 22;
-    if (pde < 1 || pde > USER_PT_COUNT)
+    if (slot < 0 || slot >= task_cap || !tasks[slot].pd || pde < 1 || pde > USER_PT_COUNT)
         return 0;
-    u32 idx = pde - 1;
-    if (tasks[slot].upt[idx])
+    if (tasks[slot].pd[pde] & 1u)
         return 1;
-    u32 phys = frame_alloc_low_pages(1);
+    u32 phys = frame_alloc_pages(1);
     if (!phys)
         return 0;
     frame_zero(phys, 1);
-    tasks[slot].upt_phys[idx] = phys;
-    tasks[slot].upt[idx] = (u32 *)direct_ptr(phys);
     tasks[slot].pd[pde] = phys | 0x007;
     return 1;
 }
@@ -2488,18 +2517,17 @@ static u32 user_unmap_page(int slot, u32 va) {
 
 static void user_maybe_free_table(int slot, u32 va) {
     u32 pde = va >> 22;
-    if (slot < 0 || slot >= task_cap || pde < 1 || pde > USER_PT_COUNT)
+    if (slot < 0 || slot >= task_cap || !tasks[slot].pd || pde < 1 || pde > USER_PT_COUNT)
         return;
-    u32 idx = pde - 1;
-    if (!tasks[slot].upt[idx])
+    u32 pde_val = tasks[slot].pd[pde];
+    if (!(pde_val & 1u))
         return;
+    u32 phys = pde_val & 0xFFFFF000u;
+    u32 *pt = (u32 *)direct_ptr(phys);
     for (int i = 0; i < 1024; i++)
-        if (tasks[slot].upt[idx][i] & 1)
+        if (pt[i] & 1)
             return;
-    u32 phys = tasks[slot].upt_phys[idx];
     tasks[slot].pd[pde] = 0;
-    tasks[slot].upt[idx] = 0;
-    tasks[slot].upt_phys[idx] = 0;
     if (slot == current_task)
         brk_invlpg(va & 0xFFC00000u);
     if (phys)
@@ -2516,28 +2544,27 @@ static void free_user_range(int slot, u32 va, u32 pages) {
 }
 
 static void user_free_tables(int slot) {
-    for (u32 idx = 0; idx < USER_PT_COUNT; idx++) {
-        if (tasks[slot].upt_phys[idx]) {
+    if (!tasks[slot].pd)
+        return;
+    for (u32 pde = 1; pde <= USER_PT_COUNT; pde++) {
+        u32 pde_val = tasks[slot].pd[pde];
+        if (pde_val & 1u) {
+            u32 phys = pde_val & 0xFFFFF000u;
+            tasks[slot].pd[pde] = 0;
             if (slot == current_task)
-                brk_invlpg(BIG_USER_CODE + (idx + 1) * 0x400000u);
-            frame_free_pages(tasks[slot].upt_phys[idx], 1);
+                brk_invlpg(pde * 0x400000u);
+            frame_free_pages(phys, 1);
         }
-        tasks[slot].upt[idx] = 0;
-        tasks[slot].upt_phys[idx] = 0;
     }
 }
 
 static int task_fill_pd(int slot) {
-    u32 pd_phys = frame_alloc_low_pages(1);
+    u32 pd_phys = frame_alloc_pages(1);
     if (!pd_phys)
         return 0;
     frame_zero(pd_phys, 1);
     tasks[slot].pd = (u32 *)direct_ptr(pd_phys);
     tasks[slot].pd_phys = pd_phys;
-    for (u32 i = 0; i < USER_PT_COUNT; i++) {
-        tasks[slot].upt[i] = 0;
-        tasks[slot].upt_phys[i] = 0;
-    }
     tasks[slot].pd[0] = (u32)task_kernel_pt | 0x003;
     for (u32 i = 0; i < LOW_DIRECT_PT_COUNT; i++)
         tasks[slot].pd[LOW_DIRECT_PDE + i] = (u32)direct_pt[i] | 0x003;
@@ -4919,8 +4946,46 @@ int kernel_pipe_bind_console(int console, int id, int write) {
     return 0;
 }
 
+static int ramfiles_grow(void) {
+    int ncap = ramfile_cap ? ramfile_cap * 2 : RAMFILE_INIT_CAP;
+    u32 bytes = (u32)ncap * (u32)sizeof(struct ramfile);
+    u32 pages = (bytes + 4095u) / 4096u;
+    struct ramfile *nr = (struct ramfile *)kernel_alloc_pages_zero(pages);
+    if (!nr)
+        return 0;
+    for (int i = 0; i < ramfile_cap; i++)
+        nr[i] = ramfiles[i];
+    if (ramfiles)
+        kernel_free_pages_ptr(ramfiles, ramfile_buf_pages);
+    ramfiles = nr;
+    ramfile_cap = ncap;
+    ramfile_buf_pages = pages;
+    return 1;
+}
+
+static int ramfile_ensure_pages(struct ramfile *r, u32 need) {
+    if (need <= r->page_cap)
+        return 1;
+    u32 ncap = r->page_cap ? r->page_cap : 64u;
+    while (ncap < need)
+        ncap *= 2u;
+    u32 bytes = ncap * 4u;
+    u32 bpages = (bytes + 4095u) / 4096u;
+    u32 *np = (u32 *)kernel_alloc_pages_zero(bpages);
+    if (!np)
+        return 0;
+    for (u32 i = 0; i < r->page_cap; i++)
+        np[i] = r->pages[i];
+    if (r->pages)
+        kernel_free_pages_ptr(r->pages, r->page_buf_pages);
+    r->pages = np;
+    r->page_cap = ncap;
+    r->page_buf_pages = bpages;
+    return 1;
+}
+
 static int ramfile_find(const char *name) {
-    for (int i = 0; i < MAX_RAMFILES; i++) {
+    for (int i = 0; i < ramfile_cap; i++) {
         if (ramfiles[i].used && name16_eq(ramfiles[i].name, name))
             return i;
     }
@@ -4928,16 +4993,24 @@ static int ramfile_find(const char *name) {
 }
 
 static void ramfile_free_from(struct ramfile *r, int first) {
-    for (int p = first; p < RAMFILE_MAX_PAGES; p++) {
+    if (!r || !r->pages)
+        return;
+    for (u32 p = (u32)first; p < r->page_cap; p++) {
         if (r->pages[p]) {
             frame_free_pages(r->pages[p], 1);
             r->pages[p] = 0;
         }
     }
+    if (first == 0) {
+        kernel_free_pages_ptr(r->pages, r->page_buf_pages);
+        r->pages = 0;
+        r->page_cap = 0;
+        r->page_buf_pages = 0;
+    }
 }
 
 static int ramfile_rw(struct ramfile *r, u32 off, u8 *buf, u32 len, int wr) {
-    if (!r || off + len < off || off + len > RAMFILE_MAX_PAGES * 0x1000u)
+    if (!r || off + len < off)
         return -1;
     if (wr && fs_snapshot_busy)
         return -1;
@@ -4949,14 +5022,18 @@ static int ramfile_rw(struct ramfile *r, u32 off, u8 *buf, u32 len, int wr) {
         u32 chunk = 0x1000u - in;
         if (chunk > len - done)
             chunk = len - done;
-        if (wr && !r->pages[page]) {
-            u32 p = frame_alloc_pages(1);
-            if (!p)
+        if (wr) {
+            if (!ramfile_ensure_pages(r, page + 1u))
                 return (int)done;
-            frame_zero(p, 1);
-            r->pages[page] = p;
+            if (!r->pages[page]) {
+                u32 p = frame_alloc_pages(1);
+                if (!p)
+                    return (int)done;
+                frame_zero(p, 1);
+                r->pages[page] = p;
+            }
         }
-        if (r->pages[page]) {
+        if (page < r->page_cap && r->pages && r->pages[page]) {
             u8 *dst = (u8 *)direct_ptr(r->pages[page]) + in;
             if (wr)
                 for (u32 i = 0; i < chunk; i++)
@@ -5034,18 +5111,23 @@ static int ramfile_create(const char *name) {
     if (fs_snapshot_busy)
         return -1;
     int idx = -1;
-    for (int i = 0; i < MAX_RAMFILES; i++) {
+    for (int i = 0; i < ramfile_cap; i++) {
         if (!ramfiles[i].used) {
             idx = i;
             break;
         }
     }
-    if (idx < 0)
-        return -1;
+    if (idx < 0) {
+        int old_cap = ramfile_cap;
+        if (!ramfiles_grow())
+            return -1;
+        idx = old_cap;
+    }
     ramfiles[idx].used = 1;
     ramfiles[idx].size = 0;
-    for (int p = 0; p < RAMFILE_MAX_PAGES; p++)
-        ramfiles[idx].pages[p] = 0;
+    ramfiles[idx].pages = 0;
+    ramfiles[idx].page_cap = 0;
+    ramfiles[idx].page_buf_pages = 0;
     for (int i = 0; i < 16; i++)
         ramfiles[idx].name[i] = 0;
     for (int i = 0; i < 15 && name[i]; i++)
@@ -5056,7 +5138,7 @@ static int ramfile_create(const char *name) {
 static void ramfile_delete(int idx) {
     if (fs_snapshot_busy)
         return;
-    if (idx < 0 || idx >= MAX_RAMFILES || !ramfiles[idx].used)
+    if (idx < 0 || idx >= ramfile_cap || !ramfiles[idx].used)
         return;
     ramfile_free_from(&ramfiles[idx], 0);
     ramfiles[idx].used = 0;
@@ -5585,7 +5667,7 @@ static int savefs_sync(void) {
     h.generation = ++savefs_generation;
 
     u32 total = 0, count = 0;
-    for (int i = 0; i < MAX_RAMFILES; i++) {
+    for (int i = 0; i < ramfile_cap; i++) {
         if (!ramfiles[i].used)
             continue;
         if (count >= 16 || ramfiles[i].size > RAMFILE_MAX_PAGES * 0x1000u)
@@ -5598,7 +5680,7 @@ static int savefs_sync(void) {
 
     u32 lba = SAVE_DATA_LBA;
     count = 0;
-    for (int i = 0; i < MAX_RAMFILES; i++) {
+    for (int i = 0; i < ramfile_cap; i++) {
         if (!ramfiles[i].used)
             continue;
         struct ramfile *r = &ramfiles[i];
@@ -5780,7 +5862,7 @@ static int savefs_sync(void) {
     h.magic[0] = 'M'; h.magic[1] = 'S'; h.magic[2] = 'V'; h.magic[3] = '3';
 
     u32 total = 0, count = 0;
-    for (int i = 0; i < MAX_RAMFILES; i++) {
+    for (int i = 0; i < ramfile_cap; i++) {
         if (!ramfiles[i].used)
             continue;
         if (count >= 16 || ramfiles[i].size > RAMFILE_MAX_PAGES * 0x1000u)
@@ -5796,7 +5878,7 @@ static int savefs_sync(void) {
     u32 data_lba = target ? SAVE3_DATA_B : SAVE3_DATA_A;
     u32 lba = data_lba;
     count = 0;
-    for (int i = 0; i < MAX_RAMFILES; i++) {
+    for (int i = 0; i < ramfile_cap; i++) {
         if (!ramfiles[i].used)
             continue;
         struct ramfile *r = &ramfiles[i];
@@ -5915,7 +5997,7 @@ int kernel_pipe_reset(int id) {
 
 int kernel_pipe_ls(int id) {
     int any = 0;
-    for (int i = 0; i < MAX_RAMFILES; i++) {
+    for (int i = 0; i < ramfile_cap; i++) {
         if (!ramfiles[i].used)
             continue;
         for (int j = 0; j < 16 && ramfiles[i].name[j]; j++)
@@ -5950,7 +6032,7 @@ int kernel_pipe_ls(int id) {
 
 void list_ram_files(void) {
     int any = 0;
-    for (int i = 0; i < MAX_RAMFILES; i++) {
+    for (int i = 0; i < ramfile_cap; i++) {
         if (!ramfiles[i].used)
             continue;
         if (!any) {
@@ -6020,7 +6102,7 @@ static int fd_read(int fd, u8 *buf, u32 len) {
     if (!f->used)
         return -1;
     if (f->kind == 1) {
-        if (f->ram_index >= MAX_RAMFILES || !ramfiles[f->ram_index].used)
+        if (f->ram_index >= ramfile_cap || !ramfiles[f->ram_index].used)
             return -1;
         struct ramfile *r = &ramfiles[f->ram_index];
         if (f->offset >= r->size)
@@ -6145,7 +6227,7 @@ static int fd_write(int fd, const u8 *buf, u32 len) {
     struct fd_entry *f = &tasks[current_task].fds[fd - 1];
     if (!f->used || f->kind != 1 || !f->writable)
         return -1;
-    if (f->ram_index >= MAX_RAMFILES || !ramfiles[f->ram_index].used)
+    if (f->ram_index >= ramfile_cap || !ramfiles[f->ram_index].used)
         return -1;
     struct ramfile *r = &ramfiles[f->ram_index];
     if (fs_snapshot_busy)
@@ -6234,7 +6316,7 @@ static int sys_stat(const char *name, struct user_stat *out) {
 
 static int sys_readdir(u32 index, struct user_dirent *out) {
     u32 pos = 0;
-    for (int i = 0; i < MAX_RAMFILES; i++) {
+    for (int i = 0; i < ramfile_cap; i++) {
         if (!ramfiles[i].used)
             continue;
         if (pos == index) {
@@ -6382,7 +6464,7 @@ static int fd_seek(int fd, int offset, int whence) {
     if (whence == 0) base = 0;
     else if (whence == 1) base = (int)f->offset;
     else if (whence == 2) {
-        if (f->kind == 1 && f->ram_index < MAX_RAMFILES &&
+        if (f->kind == 1 && f->ram_index < ramfile_cap &&
             ramfiles[f->ram_index].used) {
             f->size = ramfiles[f->ram_index].size;
             base = (int)f->size;

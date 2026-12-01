@@ -143,6 +143,8 @@ struct canvas_state {
     struct damage unpublished;
     u8 *buf, *back, *target;
     int w, h;
+    int buf_w, buf_h;
+    u32 buf_pages;
     int open, batch, key_capture;
     int win_id;
     u32 owner_pid;
@@ -2944,7 +2946,7 @@ static void draw_canvas(int id) {
             for (int y = sy0; y < sy1; y++) {
                 int py = cy + y;
                 u32 *dst = fb32 + py * scr_w + cx + sx0;
-                const u32 *src = (const u32 *)cs->buf + y * CANVAS_MAX_W + sx0;
+                const u32 *src = (const u32 *)cs->buf + y * cs->buf_w + sx0;
                 for (int i = 0; i < span; i++)
                     dst[i] = src[i];
             }
@@ -2953,7 +2955,7 @@ static void draw_canvas(int id) {
         for (int y = sy0; y < sy1; y++) {
             int py = cy + y;
             u8 *dst = fb + py * scr_w + cx + sx0;
-            const u8 *src = cs->buf + y * CANVAS_MAX_W + sx0;
+            const u8 *src = cs->buf + y * cs->buf_w + sx0;
             int i = 0;
             for (; i + 4 <= span; i += 4)
                 *(u32 *)(dst + i) = *(const u32 *)(src + i);
@@ -3363,9 +3365,55 @@ static u8 canvas_col8(u32 c) {
     }
     return (u8)c;
 }
-static u32 canvas_buf_pages(void) {
-    u32 bytes = (u32)(CANVAS_MAX_W * CANVAS_MAX_H) * (vbe_bpp == 32 ? 4u : 1u);
+static u32 canvas_buf_pages_for(int w, int h) {
+    u32 bytes = (u32)w * (u32)h * (vbe_bpp == 32 ? 4u : 1u);
     return (bytes + 4095u) / 4096u;
+}
+
+static int canvas_ensure_buf(struct canvas_state *cs, int nw, int nh) {
+    extern void *kernel_alloc_pages_zero(u32 pages);
+    extern u32 kernel_free_frames(void);
+    extern void kernel_free_pages_ptr(void *p, u32 pages);
+    if (!cs || nw <= 0 || nh <= 0)
+        return 0;
+    if (cs->buf && cs->buf_w >= nw && cs->buf_h >= nh)
+        return 1;
+    int aw = (cs->buf_w > nw) ? cs->buf_w : nw;
+    int ah = (cs->buf_h > nh) ? cs->buf_h : nh;
+    u32 pages = canvas_buf_pages_for(aw, ah);
+    if (kernel_free_frames() < pages * 2u + 32u)
+        return 0;
+    u8 *nbuf = (u8 *)kernel_alloc_pages_zero(pages);
+    u8 *nback = (u8 *)kernel_alloc_pages_zero(pages);
+    if (!nbuf || !nback) {
+        if (nbuf) kernel_free_pages_ptr(nbuf, pages);
+        if (nback) kernel_free_pages_ptr(nback, pages);
+        return 0;
+    }
+    if (cs->buf && cs->back && cs->buf_w > 0 && cs->buf_h > 0) {
+        int cw = (cs->buf_w < aw) ? cs->buf_w : aw;
+        int ch = (cs->buf_h < ah) ? cs->buf_h : ah;
+        int bpp = (vbe_bpp == 32) ? 4 : 1;
+        for (int y = 0; y < ch; y++) {
+            u8 *db = nbuf + (u32)y * (u32)aw * (u32)bpp;
+            const u8 *sb = cs->buf + (u32)y * (u32)cs->buf_w * (u32)bpp;
+            u8 *dk = nback + (u32)y * (u32)aw * (u32)bpp;
+            const u8 *sk = cs->back + (u32)y * (u32)cs->buf_w * (u32)bpp;
+            for (int i = 0; i < cw * bpp; i++) {
+                db[i] = sb[i];
+                dk[i] = sk[i];
+            }
+        }
+        kernel_free_pages_ptr(cs->buf, cs->buf_pages);
+        kernel_free_pages_ptr(cs->back, cs->buf_pages);
+    }
+    cs->buf = nbuf;
+    cs->back = nback;
+    cs->target = cs->batch ? nback : nbuf;
+    cs->buf_w = aw;
+    cs->buf_h = ah;
+    cs->buf_pages = pages;
+    return 1;
 }
 static void canvas_pixel(int x, int y, u32 color);
 
@@ -3467,9 +3515,9 @@ static void canvas_pixel(int x, int y, u32 color) {
         (unsigned)y >= (unsigned)canvas_h)
         return;
     if (vbe_bpp == 32)
-        ((u32 *)canvas_target)[y * CANVAS_MAX_W + x] = canvas_col32(color);
+        ((u32 *)canvas_target)[y * canvas_active->buf_w + x] = canvas_col32(color);
     else
-        canvas_target[y * CANVAS_MAX_W + x] = canvas_col8(color);
+        canvas_target[y * canvas_active->buf_w + x] = canvas_col8(color);
 }
 
 static void canvas_push_event(u32 type, int x, int y, u32 buttons, u32 key) {
@@ -3598,26 +3646,8 @@ int gui_canvas_open(const char *title) {
     if (slot < 0)
         return -1;
     canvas_active = &canvases[slot];
-    if (!canvas_buf) {
-        extern u32 kernel_free_frames(void);
-        extern void kernel_free_pages_ptr(void *p, u32 pages);
-        u32 pages = canvas_buf_pages();
-        if (kernel_free_frames() < pages * 2 + 32)
-            return -1;
-        canvas_buf = (u8 *)kernel_alloc_pages_zero(pages);
-        canvas_back = (u8 *)kernel_alloc_pages_zero(pages);
-        if (!canvas_buf || !canvas_back) {
-            if (canvas_buf)
-                kernel_free_pages_ptr(canvas_buf, pages);
-            if (canvas_back)
-                kernel_free_pages_ptr(canvas_back, pages);
-            canvas_buf = canvas_back = 0;
-            canvas_target = 0;
-            return -1;
-        }
-        canvas_target = canvas_buf;
-        canvas_qhead = canvas_qtail = 0;
-    }
+    if (!canvas_ensure_buf(canvas_active, canvas_w, canvas_h))
+        return -1;
     int id = canvas_active->win_id;
     wins[id].x = UI_HI ? 180 + slot * 28 : ((scr_w >= 640) ? 120 + slot * 24 : 50 + slot * 8);
     wins[id].y = UI_HI ? 72 + slot * 26 : ((scr_w >= 640) ? 34 + slot * 22 : 30 + slot * 6);
@@ -3672,6 +3702,8 @@ int gui_canvas_config(const struct gui_canvas_cfg *cfg) {
     if (nw + 4 > scr_w) nw = scr_w - 4;
     if (nh + TITLE_H + 2 > TASKBAR_Y - UI_TOP_Y) nh = TASKBAR_Y - UI_TOP_Y - TITLE_H - 2;
     if (nw != canvas_w || nh != canvas_h) {
+        if (!canvas_ensure_buf(canvas_active, nw, nh))
+            return -1;
         canvas_w = nw;
         canvas_h = nh;
         w->w = canvas_w + 4;
@@ -3706,7 +3738,6 @@ int gui_canvas_set_title(const char *title) {
 
 void gui_canvas_release_owner(u32 pid) {
     extern void kernel_free_pages_ptr(void *p, u32 pages);
-    u32 pages = canvas_buf_pages();
     for (int i = 0; i < canvas_live; i++) {
         if (!canvases[i].open || canvases[i].owner_pid != pid)
             continue;
@@ -3715,10 +3746,12 @@ void gui_canvas_release_owner(u32 pid) {
         canvas_key_capture = 0;
         hide_window(canvas_active->win_id);
         if (canvas_buf)
-            kernel_free_pages_ptr(canvas_buf, pages);
+            kernel_free_pages_ptr(canvas_buf, canvas_active->buf_pages);
         if (canvas_back)
-            kernel_free_pages_ptr(canvas_back, pages);
+            kernel_free_pages_ptr(canvas_back, canvas_active->buf_pages);
         canvas_buf = canvas_back = canvas_target = 0;
+        canvas_active->buf_w = canvas_active->buf_h = 0;
+        canvas_active->buf_pages = 0;
         canvas_qhead = canvas_qtail = 0;
         canvases[i].unpublished.count = 0;
         canvases[i].owner_pid = 0;
@@ -3738,12 +3771,13 @@ void gui_canvas_close(void) {
     canvas_push_event(GUI_EV_CLOSE, 0, 0, 0, 0);
     canvas_queue[(u8)((canvas_qhead + 31) & 31)].closed = 1;
     hide_window(canvas_active->win_id);
-    u32 pages = canvas_buf_pages();
     if (canvas_buf)
-        kernel_free_pages_ptr(canvas_buf, pages);
+        kernel_free_pages_ptr(canvas_buf, canvas_active->buf_pages);
     if (canvas_back)
-        kernel_free_pages_ptr(canvas_back, pages);
+        kernel_free_pages_ptr(canvas_back, canvas_active->buf_pages);
     canvas_buf = canvas_back = canvas_target = 0;
+    canvas_active->buf_w = canvas_active->buf_h = 0;
+    canvas_active->buf_pages = 0;
     canvas_qhead = canvas_qtail = 0;
     canvas_active->unpublished.count = 0;
     canvas_active->owner_pid = 0;
@@ -3757,11 +3791,11 @@ void gui_canvas_batch(int on) {
         if (vbe_bpp == 32) {
             for (int y = 0; y < canvas_h; y++)
                 for (int x = 0; x < canvas_w; x++)
-                    ((u32 *)canvas_back)[y * CANVAS_MAX_W + x] = ((u32 *)canvas_buf)[y * CANVAS_MAX_W + x];
+                    ((u32 *)canvas_back)[y * canvas_active->buf_w + x] = ((u32 *)canvas_buf)[y * canvas_active->buf_w + x];
         } else {
             for (int y = 0; y < canvas_h; y++)
                 for (int x = 0; x < canvas_w; x++)
-                    canvas_back[y * CANVAS_MAX_W + x] = canvas_buf[y * CANVAS_MAX_W + x];
+                    canvas_back[y * canvas_active->buf_w + x] = canvas_buf[y * canvas_active->buf_w + x];
         }
         cs->unpublished.count = 0;
     }
@@ -3795,15 +3829,15 @@ void gui_canvas_present(void) {
                 int span = r.x1 - r.x0;
                 int same = 1;
                 if (vbe_bpp == 32) {
-                    u32 *src = (u32 *)canvas_back + y * CANVAS_MAX_W + r.x0;
-                    u32 *dst = (u32 *)canvas_buf + y * CANVAS_MAX_W + r.x0;
+                    u32 *src = (u32 *)canvas_back + y * canvas_active->buf_w + r.x0;
+                    u32 *dst = (u32 *)canvas_buf + y * canvas_active->buf_w + r.x0;
                     for (int x = 0; x < span; x++)
                         if (src[x] != dst[x]) { same = 0; break; }
                     if (same) continue;
                     for (int x = 0; x < span; x++) dst[x] = src[x];
                 } else {
-                    u8 *src = canvas_back + y * CANVAS_MAX_W + r.x0;
-                    u8 *dst = canvas_buf + y * CANVAS_MAX_W + r.x0;
+                    u8 *src = canvas_back + y * canvas_active->buf_w + r.x0;
+                    u8 *dst = canvas_buf + y * canvas_active->buf_w + r.x0;
                     for (int x = 0; x < span; x++)
                         if (src[x] != dst[x]) { same = 0; break; }
                     if (same) continue;
@@ -3833,12 +3867,12 @@ int gui_canvas_cmd(const struct gui_canvas_cmd *cmd) {
             u32 c32 = canvas_col32(cmd->color);
             for (int yy = 0; yy < canvas_h; yy++)
                 for (int xx = 0; xx < canvas_w; xx++)
-                    ((u32 *)canvas_target)[yy * CANVAS_MAX_W + xx] = c32;
+                    ((u32 *)canvas_target)[yy * canvas_active->buf_w + xx] = c32;
         } else {
             u8 c8 = canvas_col8(cmd->color);
             for (int yy = 0; yy < canvas_h; yy++)
                 for (int xx = 0; xx < canvas_w; xx++)
-                    canvas_target[yy * CANVAS_MAX_W + xx] = c8;
+                    canvas_target[yy * canvas_active->buf_w + xx] = c8;
         }
         canvas_damage_rect(cs, 0, 0, canvas_w, canvas_h);
     } else if (cmd->op == 1) {
@@ -4629,6 +4663,10 @@ void gui_toggle_maximize(int id) {
         if (canvas_h < 110) canvas_h = 110;
         if (canvas_w > CANVAS_MAX_W) canvas_w = CANVAS_MAX_W;
         if (canvas_h > CANVAS_MAX_H) canvas_h = CANVAS_MAX_H;
+        if (!canvas_ensure_buf(canvas_active, canvas_w, canvas_h)) {
+            canvas_w = canvas_active->buf_w;
+            canvas_h = canvas_active->buf_h;
+        }
         w->w = canvas_w + 4;
         w->h = canvas_h + TITLE_H + 2;
         canvas_push_event(GUI_EV_RESIZE, 0, 0, 0, 0);
@@ -4738,6 +4776,10 @@ static void resize_move(int x, int y) {
         if (canvas_w > CANVAS_MAX_W) canvas_w = CANVAS_MAX_W;
         if (canvas_h < 110) canvas_h = 110;
         if (canvas_h > CANVAS_MAX_H) canvas_h = CANVAS_MAX_H;
+        if (!canvas_ensure_buf(canvas_active, canvas_w, canvas_h)) {
+            canvas_w = canvas_active->buf_w;
+            canvas_h = canvas_active->buf_h;
+        }
         w->w = canvas_w + 4;
         w->h = canvas_h + TITLE_H + 2;
         canvas_push_event(GUI_EV_RESIZE, 0, 0, 0, 0);
