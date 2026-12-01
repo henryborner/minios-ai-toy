@@ -396,6 +396,7 @@ static void trigger_delete(UiCtx *u) {
 int main(void) {
     if (minios_canvas_open("Files") < 0)
         return 1;
+    minios_canvas_config(580, 380, 360, 220, 0);
     minios_canvas_batch(1);
     minios_canvas_capture(1);
 
@@ -502,7 +503,14 @@ int main(void) {
         int vis_rows = inner_h / ROW_H;
         if (vis_rows < 1) vis_rows = 1;
 
-        /* Keyboard navigation when no modal/popup active */
+        /* Mouse wheel scrolling & keyboard navigation */
+        if (g_modal == MODAL_NONE && ui.open_popup_id == 0 && ui.wheel_dy != 0) {
+            g_scroll -= ui.wheel_dy * 3;
+            int max_sc = g_vis_n - vis_rows;
+            if (max_sc < 0) max_sc = 0;
+            if (g_scroll < 0) g_scroll = 0;
+            if (g_scroll > max_sc) g_scroll = max_sc;
+        }
         if (g_modal == MODAL_NONE && ui.open_popup_id == 0 && ui.key != 0) {
             int k = ui.key;
             if (k == MINIOS_KEY_UP && g_sel > 0) {

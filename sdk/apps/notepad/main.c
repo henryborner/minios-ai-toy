@@ -552,12 +552,14 @@ int main(int argc, char **argv) {
 
     if (minios_canvas_open("Notepad") < 0)
         return 1;
+    minios_canvas_config(560, 380, 360, 220, MINIOS_CANVAS_CLOSE_CONFIRM);
     minios_canvas_batch(1);
     minios_canvas_capture(1);
 
     UiCtx ui;
     ui_ctx_init(&ui);
     int last_theme = minios_get_theme();
+    char last_title[32] = "";
 
     while (!ui.closed) {
         struct minios_canvas_event ev;
@@ -575,6 +577,18 @@ int main(int argc, char **argv) {
             continue;
         }
 
+        if (ui.close_requested)
+            request_action(&ui, PEND_EXIT);
+        {
+            char cur_title[32];
+            strcpy(cur_title, g_name);
+            if (g_mod) strcat(cur_title, " *");
+            strcat(cur_title, " - Notepad");
+            if (strcmp(cur_title, last_title) != 0) {
+                strcpy(last_title, cur_title);
+                minios_canvas_set_title(cur_title);
+            }
+        }
         ui_ctx_begin_frame(&ui);
         int w = ui.w;
         int h = ui.h;
@@ -632,6 +646,13 @@ int main(int argc, char **argv) {
 
         /* Handle editor keyboard input when no modal/popup is open */
         int can_edit = (g_modal == MODAL_NONE && ui.open_popup_id == 0);
+        if (can_edit && ui.wheel_dy != 0) {
+            g_top -= ui.wheel_dy * 3;
+            int max_top = g_nlines - vis_rows;
+            if (max_top < 0) max_top = 0;
+            if (g_top < 0) g_top = 0;
+            if (g_top > max_top) g_top = max_top;
+        }
         if (can_edit && ui.key != 0) {
             int prev_mod = g_mod;
             handle_editor_key(&ui, ui.key, vis_rows, vis_cols);

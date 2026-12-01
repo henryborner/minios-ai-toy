@@ -134,6 +134,8 @@ struct window {
     u8 visible;
     u8 minimized;
     u8 maximized;
+    u32 flags;
+    int min_w, min_h;
     const char *title;
 };
 
@@ -963,9 +965,10 @@ static int canvas_current_slot(void) {
 }
 
 int gui_canvas_keyboard(void) {
-    int s = canvas_current_slot();
-    return canvases[s].open && canvas_key_capture &&
-           focus_win == canvases[s].win_id;
+    int s = canvas_slot_for_window(focus_win);
+    if (s < 0)
+        return 0;
+    return canvases[s].open && canvases[s].key_capture;
 }
 
 int gui_canvas_is_open(void) {
@@ -2775,10 +2778,11 @@ static void window_frame(int id) {
         int hits[3] = { HIT_MIN_BASE + id, HIT_MAX_BASE + id, HIT_CLOSE_BASE + id };
         int kinds[3] = { 1, 0, 2 };
         for (int bi = 0; bi < 3; bi++) {
-            int pr = is_pressed(hits[bi]);
+            int dis = (bi == 1 && (w->flags & GUI_CANVAS_FIXED_SIZE));
+            int pr = dis ? 0 : is_pressed(hits[bi]);
             classic_bevel(xs[bi], by, CAP_BTN_W - 4, bh, pr);
             title_icon_col(kinds[bi], xs[bi] - 2 + (pr ? 1 : 0), w->y + 1 + (pr ? 1 : 0),
-                           bi == 1 ? w->maximized : 0, 0);
+                           bi == 1 ? w->maximized : 0, dis ? 8 : 0);
         }
         return;
     }
@@ -2811,10 +2815,12 @@ static void window_frame(int id) {
             fill_rect(min_x, by, CAP_BTN_W, CAP_BTN_H, hov_bg);
         title_icon_col(1, min_x, by, 0, tfg);
 
-        if (is_pressed(HIT_MAX_BASE + id) ||
-            inside(pointer_x, pointer_y, max_x, by, CAP_BTN_W, CAP_BTN_H))
-            fill_rect(max_x, by, CAP_BTN_W, CAP_BTN_H, hov_bg);
-        title_icon_col(0, max_x, by, w->maximized, tfg);
+        if (!(w->flags & GUI_CANVAS_FIXED_SIZE)) {
+            if (is_pressed(HIT_MAX_BASE + id) ||
+                inside(pointer_x, pointer_y, max_x, by, CAP_BTN_W, CAP_BTN_H))
+                fill_rect(max_x, by, CAP_BTN_W, CAP_BTN_H, hov_bg);
+            title_icon_col(0, max_x, by, w->maximized, tfg);
+        }
 
         int cls_hov = is_pressed(HIT_CLOSE_BASE + id) ||
                       inside(pointer_x, pointer_y, cls_x, by, CAP_BTN_W, CAP_BTN_H);
@@ -3582,7 +3588,7 @@ static void canvas_line(int x0, int y0, int x1, int y1, u32 color) {
                        (ly0 > y1 ? ly0 - y1 : y1 - ly0) + 1);
 }
 
-void gui_canvas_open(const char *title) {
+int gui_canvas_open(const char *title) {
     extern void *kernel_alloc_pages_zero(u32 pages);
     extern u32 kernel_current_pid(void);
     u32 pid = kernel_current_pid();
@@ -3590,14 +3596,14 @@ void gui_canvas_open(const char *title) {
     if (slot < 0)
         slot = canvas_alloc_slot();
     if (slot < 0)
-        return;
+        return -1;
     canvas_active = &canvases[slot];
     if (!canvas_buf) {
         extern u32 kernel_free_frames(void);
         extern void kernel_free_pages_ptr(void *p, u32 pages);
         u32 pages = canvas_buf_pages();
         if (kernel_free_frames() < pages * 2 + 32)
-            return;
+            return -1;
         canvas_buf = (u8 *)kernel_alloc_pages_zero(pages);
         canvas_back = (u8 *)kernel_alloc_pages_zero(pages);
         if (!canvas_buf || !canvas_back) {
@@ -3607,7 +3613,7 @@ void gui_canvas_open(const char *title) {
                 kernel_free_pages_ptr(canvas_back, pages);
             canvas_buf = canvas_back = 0;
             canvas_target = 0;
-            return;
+            return -1;
         }
         canvas_target = canvas_buf;
         canvas_qhead = canvas_qtail = 0;
@@ -3617,6 +3623,10 @@ void gui_canvas_open(const char *title) {
     wins[id].y = UI_HI ? 72 + slot * 26 : ((scr_w >= 640) ? 34 + slot * 22 : 30 + slot * 6);
     wins[id].w = canvas_w + 4;
     wins[id].h = canvas_h + TITLE_H + 2;
+    wins[id].flags = 0;
+    wins[id].min_w = 0;
+    wins[id].min_h = 0;
+    wins[id].maximized = 0;
     int i = 0;
     if (title) {
         while (i < 31 && title[i]) {
@@ -3638,6 +3648,60 @@ void gui_canvas_open(const char *title) {
     mark_taskbar();
     if (list_open)
         mark_rect(LIST_X, list_y(), LIST_W + SHADOW_PX, list_height() + SHADOW_PX);
+    return 0;
+}
+
+int gui_canvas_config(const struct gui_canvas_cfg *cfg) {
+    if (!cfg)
+        return -1;
+    int slot = canvas_current_slot();
+    if (slot < 0 || !canvases[slot].open)
+        return -1;
+    int id = canvas_active->win_id;
+    struct window *w = &wins[id];
+    mark_window(id);
+    w->flags = cfg->flags;
+    w->min_w = (int)cfg->min_w;
+    w->min_h = (int)cfg->min_h;
+    int nw = (cfg->w > 0) ? (int)cfg->w : canvas_w;
+    int nh = (cfg->h > 0) ? (int)cfg->h : canvas_h;
+    if (nw < 160) nw = 160;
+    if (nh < 110) nh = 110;
+    if (nw > CANVAS_MAX_W) nw = CANVAS_MAX_W;
+    if (nh > CANVAS_MAX_H) nh = CANVAS_MAX_H;
+    if (nw + 4 > scr_w) nw = scr_w - 4;
+    if (nh + TITLE_H + 2 > TASKBAR_Y - UI_TOP_Y) nh = TASKBAR_Y - UI_TOP_Y - TITLE_H - 2;
+    if (nw != canvas_w || nh != canvas_h) {
+        canvas_w = nw;
+        canvas_h = nh;
+        w->w = canvas_w + 4;
+        w->h = canvas_h + TITLE_H + 2;
+        if (w->x + w->w > scr_w) w->x = scr_w - w->w;
+        if (w->y + w->h > TASKBAR_Y) w->y = TASKBAR_Y - w->h;
+        if (w->x < 0) w->x = 0;
+        if (w->y < UI_TOP_Y) w->y = UI_TOP_Y;
+        canvas_push_event(GUI_EV_RESIZE, 0, 0, 0, 0);
+        canvas_queue[(u8)((canvas_qhead + 31) & 31)].width = (u32)canvas_w;
+        canvas_queue[(u8)((canvas_qhead + 31) & 31)].height = (u32)canvas_h;
+    }
+    mark_window(id);
+    return 0;
+}
+
+int gui_canvas_set_title(const char *title) {
+    int slot = canvas_current_slot();
+    if (slot < 0 || !canvases[slot].open || !title)
+        return -1;
+    int i = 0;
+    while (i < 31 && title[i]) {
+        canvas_title[i] = title[i];
+        i++;
+    }
+    canvas_title[i] = 0;
+    wins[canvas_active->win_id].title = canvas_title;
+    mark_window(canvas_active->win_id);
+    mark_taskbar();
+    return 0;
 }
 
 void gui_canvas_release_owner(u32 pid) {
@@ -4475,7 +4539,8 @@ static int hit_test(int x, int y) {
             int cap_x0 = w->x + w->w - 1 - CAP_BTN_W * 3;
             if (inside(x, y, cap_x0, w->y + 1, CAP_BTN_W, CAP_BTN_H))
                 return HIT_MIN_BASE + id;
-            if (inside(x, y, cap_x0 + CAP_BTN_W, w->y + 1, CAP_BTN_W, CAP_BTN_H))
+            if (!(w->flags & GUI_CANVAS_FIXED_SIZE) &&
+                inside(x, y, cap_x0 + CAP_BTN_W, w->y + 1, CAP_BTN_W, CAP_BTN_H))
                 return HIT_MAX_BASE + id;
             if (inside(x, y, cap_x0 + CAP_BTN_W * 2, w->y + 1, CAP_BTN_W, CAP_BTN_H))
                 return HIT_CLOSE_BASE + id;
@@ -4483,13 +4548,14 @@ static int hit_test(int x, int y) {
         } else {
             if (inside(x, y, w->x + w->w - 42, w->y + 2, 12, 12))
                 return HIT_MIN_BASE + id;
-            if (inside(x, y, w->x + w->w - 28, w->y + 2, 12, 12))
+            if (!(w->flags & GUI_CANVAS_FIXED_SIZE) &&
+                inside(x, y, w->x + w->w - 28, w->y + 2, 12, 12))
                 return HIT_MAX_BASE + id;
             if (inside(x, y, w->x + w->w - 14, w->y + 2, 12, 12))
                 return HIT_CLOSE_BASE + id;
 
         }
-        if (!w->maximized) {
+        if (!w->maximized && !(w->flags & GUI_CANVAS_FIXED_SIZE)) {
             int edge = UI_HI ? 4 : 2;
             int n = (y >= w->y - edge && y <= w->y + edge);
             int s = (y >= w->y + w->h - edge && y <= w->y + w->h + edge);
@@ -4531,6 +4597,8 @@ static int hit_test(int x, int y) {
 
 void gui_toggle_maximize(int id) {
     struct window *w = &wins[id];
+    if (w->flags & GUI_CANVAS_FIXED_SIZE)
+        return;
     if (!w->maximized) {
         w->saved_x = w->x;
         w->saved_y = w->y;
@@ -4630,6 +4698,8 @@ static void resize_move(int x, int y) {
     int minw = UI_HI ? ((rci >= 0) ? 320 : 280) : ((rci >= 0) ? 208 : 160);
     int minh = UI_HI ? 180 : ((rci >= 0) ? 96 :
                (canvas_slot_for_window(resize_win) >= 0 ? 110 : 90));
+    if (w->min_w > 0 && w->min_w + 4 > minw) minw = w->min_w + 4;
+    if (w->min_h > 0 && w->min_h + TITLE_H + 2 > minh) minh = w->min_h + TITLE_H + 2;
     if (right - left < minw) {
         if (west) left = right - minw;
         else right = left + minw;
@@ -4778,6 +4848,11 @@ static void activate_hit(int hit) {
         int cslot = canvas_slot_for_window(id);
         if (cslot >= 0) {
             canvas_active = &canvases[cslot];
+            if (wins[id].flags & GUI_CANVAS_CLOSE_CONFIRM) {
+                canvas_push_event(GUI_EV_CLOSE, 0, 0, 0, 0);
+                focus_window(id);
+                return;
+            }
             canvas_key_capture = 0;
             canvas_push_event(GUI_EV_CLOSE, 0, 0, 0, 0);
             canvas_queue[(u8)((canvas_qhead + 31) & 31)].closed = 1;
@@ -4845,6 +4920,12 @@ void gui_mouse_wheel(int dz) {
         list_sel -= dz;
         if (list_sel < 0) list_sel = 0;
         if (list_sel >= win_live) list_sel = win_live - 1;
+        return;
+    }
+    int cslot = canvas_slot_for_window(focus_win);
+    if (cslot >= 0 && canvases[cslot].open) {
+        canvas_active = &canvases[cslot];
+        canvas_push_event(GUI_EV_WHEEL, 0, dz, 0, 0);
         return;
     }
     struct console *fcw = console_for_window(focus_win);

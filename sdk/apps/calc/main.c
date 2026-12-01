@@ -332,6 +332,7 @@ static void draw_and_hit(int clicked) {
 int main(void) {
     if (minios_canvas_open("Calculator") < 0)
         return 1;
+    minios_canvas_config(340, 360, 340, 360, MINIOS_CANVAS_FIXED_SIZE);
     minios_canvas_size(&g_w, &g_h);
     minios_canvas_batch(1);
     minios_canvas_capture(1);

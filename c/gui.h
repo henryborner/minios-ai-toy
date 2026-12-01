@@ -53,6 +53,14 @@ struct gui_canvas_cmd {
 #define GUI_EV_KEY        4
 #define GUI_EV_CLOSE      5
 #define GUI_EV_RESIZE     6
+#define GUI_EV_WHEEL      7
+
+#define GUI_CANVAS_FIXED_SIZE    1u
+#define GUI_CANVAS_CLOSE_CONFIRM 2u
+
+struct gui_canvas_cfg {
+    u32 w, h, min_w, min_h, flags;
+};
 
 struct gui_canvas_event {
     u32 type;
@@ -63,7 +71,9 @@ struct gui_canvas_event {
     u32 width, height;
 };
 
-void gui_canvas_open(const char *title);
+int gui_canvas_open(const char *title);
+int gui_canvas_config(const struct gui_canvas_cfg *cfg);
+int gui_canvas_set_title(const char *title);
 void gui_canvas_close(void);
 void gui_canvas_batch(int on);
 void gui_canvas_present(void);

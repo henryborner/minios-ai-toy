@@ -18,6 +18,10 @@
 #define MINIOS_EV_KEY        4
 #define MINIOS_EV_CLOSE      5
 #define MINIOS_EV_RESIZE     6
+#define MINIOS_EV_WHEEL      7
+
+#define MINIOS_CANVAS_FIXED_SIZE    1u
+#define MINIOS_CANVAS_CLOSE_CONFIRM 2u
 
 /* ---- Special key codes (match gui.c special-key encoding) ---- */
 #define MINIOS_KEY_ESC    27
@@ -201,5 +205,7 @@ int minios_canvas_event(struct minios_canvas_event *ev);
 void minios_canvas_size(int *w, int *h);
 void minios_screen_size(int *w, int *h);
 int minios_canvas_capture(int on);
+int minios_canvas_config(int w, int h, int min_w, int min_h, uint32_t flags);
+int minios_canvas_set_title(const char *title);
 
 #endif /* MINIOS_RT_MINIOS_H */

@@ -154,6 +154,8 @@ typedef struct UiCtx {
     int mouse_released;
     int key;
     int closed;
+    int close_requested;
+    int wheel_dy;
     int dirty;
     int hot_id;
     int active_id;
@@ -179,8 +181,13 @@ static inline void ui_ctx_init(UiCtx *u) {
 static inline void ui_ctx_event(UiCtx *u, const struct minios_canvas_event *ev) {
     if (!u || !ev)
         return;
-    if (ev->closed || ev->type == MINIOS_EV_CLOSE) {
+    if (ev->closed) {
         u->closed = 1;
+        return;
+    }
+    if (ev->type == MINIOS_EV_CLOSE) {
+        u->close_requested = 1;
+        u->dirty = 1;
         return;
     }
     if (ev->type == MINIOS_EV_RESIZE) {
@@ -208,6 +215,9 @@ static inline void ui_ctx_event(UiCtx *u, const struct minios_canvas_event *ev) 
     } else if (ev->type == MINIOS_EV_KEY) {
         u->key = (int)ev->key;
         u->dirty = 1;
+    } else if (ev->type == MINIOS_EV_WHEEL) {
+        u->wheel_dy += (int)ev->y;
+        u->dirty = 1;
     }
 }
 
@@ -225,6 +235,8 @@ static inline void ui_ctx_end_frame(UiCtx *u) {
     u->mouse_pressed = 0;
     u->mouse_released = 0;
     u->key = 0;
+    u->wheel_dy = 0;
+    u->close_requested = 0;
     minios_canvas_present();
 }
 

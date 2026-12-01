@@ -54,9 +54,11 @@ int main(void) {
     if (minios_canvas_open("UI Toolkit") < 0)
         return 1;
     minios_canvas_batch(1);
+    minios_canvas_capture(1);
 
     UiCtx ui;
     ui_ctx_init(&ui);
+    int last_theme = minios_get_theme();
 
     int active_tab = 0;
     char name_buf[48] = "MiniOS 2.0";
@@ -80,6 +82,8 @@ int main(void) {
         while (minios_canvas_event(&ev) > 0)
             ui_ctx_event(&ui, &ev);
 
+        int tnow = minios_get_theme();
+        if (tnow != last_theme) { last_theme = tnow; ui.dirty = 1; }
         if (!ui.dirty) {
             minios_sleep_ms(16);
             continue;
@@ -345,6 +349,7 @@ int main(void) {
         ui_ctx_end_frame(&ui);
     }
 
+    minios_canvas_capture(0);
     minios_canvas_batch(0);
     minios_canvas_close();
     return 0;

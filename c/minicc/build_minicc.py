@@ -264,7 +264,7 @@ PUBLIC_FUNCTIONS = [
     "minios_new_console", "minios_console_size", "minios_kdiag",
     "minios_spawn_ex", "minios_stat",
     "minios_readdir", "minios_sysinfo", "minios_task_list", "minios_pipe",
-    "minios_poll_ctrl_c", "minios_canvas_blit", "minios_canvas_blit32", "minios_canvas_capture",
+    "minios_poll_ctrl_c", "minios_canvas_blit", "minios_canvas_blit32", "minios_canvas_capture", "minios_canvas_config", "minios_canvas_set_title",
     "minios_screen_size",
     # rt_math.c - x87 hardware libm subset (M6f)
     "fabs", "fabsf", "copysign", "copysignf",
@@ -386,7 +386,7 @@ SLIM_PUBLIC_FUNCTIONS = [
     "minios_new_console", "minios_console_size", "minios_kdiag",
     "minios_spawn_ex", "minios_stat",
     "minios_readdir", "minios_sysinfo", "minios_task_list", "minios_pipe",
-    "minios_poll_ctrl_c", "minios_canvas_blit", "minios_canvas_blit32", "minios_canvas_capture",
+    "minios_poll_ctrl_c", "minios_canvas_blit", "minios_canvas_blit32", "minios_canvas_capture", "minios_canvas_config", "minios_canvas_set_title",
     "minios_screen_size",
 ]
 

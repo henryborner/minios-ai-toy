@@ -6671,8 +6671,7 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
             SYS_RET(frame) = 0;
         } else if (op == 1) {
             if (user_str_ok(title, 64)) {
-                gui_canvas_open((const char *)title);
-                SYS_RET(frame) = 0;
+                SYS_RET(frame) = (u32)gui_canvas_open((const char *)title);
             } else {
                 SYS_RET(frame) = 0xFFFFFFFFu;
             }
@@ -6694,6 +6693,23 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
         } else if (op == 8) {
             gui_canvas_capture((int)title);
             SYS_RET(frame) = 0;
+        } else if (op == 9) {
+            if (user_ptr_ok(title, sizeof(struct gui_canvas_cfg))) {
+                struct gui_canvas_cfg cfg;
+                const u8 *src = (const u8 *)title;
+                u8 *dst = (u8 *)&cfg;
+                for (u32 i = 0; i < sizeof(cfg); i++)
+                    dst[i] = src[i];
+                SYS_RET(frame) = (u32)gui_canvas_config(&cfg);
+            } else {
+                SYS_RET(frame) = 0xFFFFFFFFu;
+            }
+        } else if (op == 10) {
+            if (user_str_ok(title, 64)) {
+                SYS_RET(frame) = (u32)gui_canvas_set_title((const char *)title);
+            } else {
+                SYS_RET(frame) = 0xFFFFFFFFu;
+            }
         } else {
             SYS_RET(frame) = 0xFFFFFFFFu;
         }
