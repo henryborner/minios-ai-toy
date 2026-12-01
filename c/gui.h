@@ -74,6 +74,8 @@ struct gui_canvas_event {
 int gui_canvas_open(const char *title);
 int gui_canvas_config(const struct gui_canvas_cfg *cfg);
 int gui_canvas_set_title(const char *title);
+int gui_clip_set(const char *buf, u32 len);
+int gui_clip_get(char *buf, u32 max);
 void gui_canvas_close(void);
 void gui_canvas_batch(int on);
 void gui_canvas_present(void);

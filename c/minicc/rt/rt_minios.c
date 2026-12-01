@@ -232,6 +232,24 @@ int minios_canvas_set_title(const char *title) {
     return sys_canvas_ctl(10, title);
 }
 
+int minios_clip_set(const char *buf, uint32_t len) {
+    struct { const char *buf; uint32_t len; } req;
+    if (!buf)
+        return -1;
+    req.buf = buf;
+    req.len = len;
+    return sys_canvas_ctl(11, (const char *)&req);
+}
+
+int minios_clip_get(char *buf, uint32_t max) {
+    struct { char *buf; uint32_t max; } req;
+    if (!buf || max == 0)
+        return -1;
+    req.buf = buf;
+    req.max = max;
+    return sys_canvas_ctl(12, (const char *)&req);
+}
+
 void minios_yield(void) {
     sys_yield();
 }

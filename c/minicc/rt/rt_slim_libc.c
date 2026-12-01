@@ -1086,6 +1086,26 @@ int remove(const char *path) {
     return unlink(path);
 }
 
+int rename(const char *oldpath, const char *newpath) {
+    if (!oldpath || !newpath || strcmp(oldpath, newpath) == 0)
+        return -1;
+    FILE *in = fopen(oldpath, "rb");
+    if (!in)
+        return -1;
+    FILE *out = fopen(newpath, "wb");
+    if (!out) {
+        fclose(in);
+        return -1;
+    }
+    char buf[512];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
+        (void)fwrite(buf, 1, n, out);
+    fclose(in);
+    fclose(out);
+    return unlink(oldpath);
+}
+
 /* ------------------------------------------------------------------------- */
 /* Program lifecycle                                                         */
 /* ------------------------------------------------------------------------- */

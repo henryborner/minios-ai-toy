@@ -373,6 +373,12 @@ static void mouse_init(void) {
     serial_putc((char)('0' + mouse_packet_size));
     serial_puts("\r\n");
 
+    /* Restore high 200 Hz reporting rate (IntelliMouse probe leaves it at 80 Hz). */
+    mouse_send(0xF3);
+    (void)kbc_read();
+    mouse_send(200);
+    (void)kbc_read();
+
     mouse_send(0xF4);       /* enable data reporting */
     (void)kbc_read();
     mouse_cycle = 0;
@@ -6792,6 +6798,34 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
             } else {
                 SYS_RET(frame) = 0xFFFFFFFFu;
             }
+        } else if (op == 11) {
+            struct clip_req { const char *buf; u32 len; };
+            if (user_ptr_ok(title, sizeof(struct clip_req))) {
+                struct clip_req req;
+                const u8 *src = (const u8 *)title;
+                u8 *dst = (u8 *)&req;
+                for (u32 i = 0; i < sizeof(req); i++) dst[i] = src[i];
+                if (req.len <= 4096u && (!req.len || user_ptr_ok((u32)req.buf, req.len)))
+                    SYS_RET(frame) = (u32)gui_clip_set(req.buf, req.len);
+                else
+                    SYS_RET(frame) = 0xFFFFFFFFu;
+            } else {
+                SYS_RET(frame) = 0xFFFFFFFFu;
+            }
+        } else if (op == 12) {
+            struct clip_get_req { char *buf; u32 max; };
+            if (user_ptr_ok(title, sizeof(struct clip_get_req))) {
+                struct clip_get_req req;
+                const u8 *src = (const u8 *)title;
+                u8 *dst = (u8 *)&req;
+                for (u32 i = 0; i < sizeof(req); i++) dst[i] = src[i];
+                if (req.max <= 4096u && (!req.max || user_ptr_ok((u32)req.buf, req.max)))
+                    SYS_RET(frame) = (u32)gui_clip_get(req.buf, req.max);
+                else
+                    SYS_RET(frame) = 0xFFFFFFFFu;
+            } else {
+                SYS_RET(frame) = 0xFFFFFFFFu;
+            }
         } else {
             SYS_RET(frame) = 0xFFFFFFFFu;
         }
@@ -7303,7 +7337,8 @@ void kmain(void) {
         if (next_ready() >= 0)
             sched_yield();
 
-        __asm__ __volatile__("hlt");
+        if (!mouse_event && !gui_dirty_pending() && next_ready() < 0)
+            __asm__ __volatile__("hlt");
     }
 }
 

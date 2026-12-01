@@ -207,5 +207,7 @@ void minios_screen_size(int *w, int *h);
 int minios_canvas_capture(int on);
 int minios_canvas_config(int w, int h, int min_w, int min_h, uint32_t flags);
 int minios_canvas_set_title(const char *title);
+int minios_clip_set(const char *buf, uint32_t len);
+int minios_clip_get(char *buf, uint32_t max);
 
 #endif /* MINIOS_RT_MINIOS_H */

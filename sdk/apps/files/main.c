@@ -80,6 +80,10 @@ static const char *const k_cats[CAT_COUNT] = {
     "All", "User RW", "Code", "Images", "Apps"
 };
 static const char *const k_tcols[3] = { "Name", "Size", "Kind" };
+static const char *const k_ctx_file[6] = {
+    "Open\tEnter", "Edit in Notepad\tE", "Hex View\tX", "---", "Rename...\tR", "Delete...\tDel"
+};
+static int g_ctx_x = 0, g_ctx_y = 0;
 
 static int ends_ci(const char *s, const char *suf) {
     int ls = (int)strlen(s), lf = (int)strlen(suf);
@@ -327,24 +331,10 @@ static void rename_selected(const char *raw_new) {
     char src[16];
     strcpy(src, it->name);
 
-    FILE *in = fopen(src, "rb");
-    if (!in) {
-        strcpy(g_status, "Rename failed (read)");
+    if (rename(src, dst) != 0) {
+        strcpy(g_status, "Rename failed");
         return;
     }
-    FILE *out = fopen(dst, "wb");
-    if (!out) {
-        fclose(in);
-        strcpy(g_status, "Rename failed (write)");
-        return;
-    }
-    char buf[512];
-    size_t n;
-    while ((n = fread(buf, 1, sizeof(buf), in)) > 0)
-        (void)fwrite(buf, 1, n, out);
-    fclose(in);
-    fclose(out);
-    (void)remove(src);
     reload_files(dst);
     strcpy(g_status, "Renamed ");
     strcat(g_status, src);
@@ -582,8 +572,17 @@ int main(void) {
             strcpy(kbuf, file_type_label(it->name));
             if (it->kind == 2u) strcat(kbuf, "*");
             const char *cells[3] = { it->name, szbuf, kbuf };
-            int act = ui_table_row(&ui, 100 + idx, lx + 2,
-                                   body_y + 2 + HDR_H + i * ROW_H,
+            int ry = body_y + 2 + HDR_H + i * ROW_H;
+            if (g_modal == MODAL_NONE && ui.mouse_rpressed &&
+                ui_hit(ui.mx, ui.my, lx + 2, ry, inner_w, ROW_H)) {
+                g_sel = idx;
+                load_preview(0);
+                g_ctx_x = ui.mx;
+                g_ctx_y = ui.my;
+                ui.open_popup_id = 510;
+                ui.dirty = 1;
+            }
+            int act = ui_table_row(&ui, 100 + idx, lx + 2, ry,
                                    inner_w, ROW_H, cells, col_w, 3, idx == g_sel);
             if (act == 1) {
                 g_sel = idx;
@@ -716,6 +715,16 @@ int main(void) {
             else if (mi == 1) { minios_kdiag("theme midnight"); ui.dirty = 1; }
             else if (mi == 2) { minios_kdiag("theme amber"); ui.dirty = 1; }
             else if (mi == 3) { minios_kdiag("theme retro"); ui.dirty = 1; }
+        }
+
+        if (ui.open_popup_id == 510) {
+            int ci = ui_menu_popup(&ui, 510, g_ctx_x, g_ctx_y, 192, k_ctx_file, 6);
+            if (ci == 0) open_selected(0);
+            else if (ci == 1) open_selected(1);
+            else if (ci == 2) open_selected(2);
+            else if (ci == 4) trigger_rename(&ui);
+            else if (ci == 5) trigger_delete(&ui);
+            if (ci >= 0) ui.dirty = 1;
         }
 
         /* 7. Modal Dialogs */

@@ -45,6 +45,14 @@ static char g_lines[MAX_LINES][LINE_CAP];
 static int g_nlines = 1;
 static int g_row = 0;
 static int g_col = 0;
+static int g_sel_on = 0;
+static int g_sel_r = 0;
+static int g_sel_c = 0;
+static int g_drag_sel = 0;
+static uint32_t g_ed_click_ms = 0;
+static int g_ed_clicks = 0;
+static int g_ed_click_r = -1;
+static int g_ed_click_c = -1;
 static int g_top = 0;
 static int g_left = 0;
 static int g_mod = 0;
@@ -68,7 +76,12 @@ static const char *const k_menu_file[9] = {
     "---",
     "Exit\tCtrl+Q"
 };
-static const char *const k_menu_edit[6] = {
+static const char *const k_menu_edit[11] = {
+    "Copy Line\tCtrl+C",
+    "Cut Line\tCtrl+X",
+    "Paste\tCtrl+V",
+    "Select All\tCtrl+A",
+    "---",
     "Delete Line\tCtrl+D",
     "Duplicate Line\tCtrl+K",
     "Insert Tab\tTab",
@@ -76,6 +89,16 @@ static const char *const k_menu_edit[6] = {
     "Go to Top",
     "Go to Bottom"
 };
+static const char *const k_ctx_edit[7] = {
+    "Copy Line\tCtrl+C",
+    "Cut Line\tCtrl+X",
+    "Paste\tCtrl+V",
+    "Select All\tCtrl+A",
+    "---",
+    "Delete Line\tCtrl+D",
+    "Save\tCtrl+S"
+};
+static int g_ctx_x = 0, g_ctx_y = 0;
 
 static int ends_ci(const char *s, const char *suf) {
     int ls = (int)strlen(s), lf = (int)strlen(suf);
@@ -124,6 +147,8 @@ static void reset_buffer(const char *name) {
     g_lines[0][0] = '\0';
     g_row = 0;
     g_col = 0;
+    g_sel_on = 0;
+    g_drag_sel = 0;
     g_top = 0;
     g_left = 0;
     g_mod = 0;
@@ -142,6 +167,8 @@ static void load_file(const char *raw_name) {
     g_nlines = 0;
     g_row = 0;
     g_col = 0;
+    g_sel_on = 0;
+    g_drag_sel = 0;
     g_top = 0;
     g_left = 0;
     g_mod = 0;
@@ -422,6 +449,130 @@ static void ed_dup_line(void) {
     g_mod = 1;
 }
 
+static int is_word_ch(char c) {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+           (c >= '0' && c <= '9') || c == '_';
+}
+
+static int ed_has_sel(void) {
+    return g_sel_on && (g_sel_r != g_row || g_sel_c != g_col);
+}
+
+static void ed_sel_bounds(int *r0, int *c0, int *r1, int *c1) {
+    if (g_sel_r < g_row || (g_sel_r == g_row && g_sel_c <= g_col)) {
+        *r0 = g_sel_r; *c0 = g_sel_c; *r1 = g_row; *c1 = g_col;
+    } else {
+        *r0 = g_row; *c0 = g_col; *r1 = g_sel_r; *c1 = g_sel_c;
+    }
+}
+
+static void ed_clear_sel(void) {
+    g_sel_on = 0;
+}
+
+static void ed_select_all(void) {
+    g_sel_on = 1;
+    g_sel_r = 0;
+    g_sel_c = 0;
+    g_row = g_nlines - 1;
+    g_col = (int)strlen(g_lines[g_row]);
+}
+
+static void ed_delete_sel(void) {
+    if (!ed_has_sel())
+        return;
+    int r0, c0, r1, c1;
+    ed_sel_bounds(&r0, &c0, &r1, &c1);
+    if (r0 == r1) {
+        char *ln = g_lines[r0];
+        int len = (int)strlen(ln);
+        if (c1 > len) c1 = len;
+        if (c0 < c1)
+            memmove(ln + c0, ln + c1, (size_t)(len - c1 + 1));
+    } else {
+        char tail[LINE_CAP];
+        int l1 = (int)strlen(g_lines[r1]);
+        if (c1 > l1) c1 = l1;
+        strcpy(tail, g_lines[r1] + c1);
+        g_lines[r0][c0] = '\0';
+        int avail = LINE_CAP - 1 - c0;
+        if (avail > 0)
+            strncat(g_lines[r0], tail, (size_t)avail);
+        int rem = r1 - r0;
+        for (int i = r0 + 1; i + rem < g_nlines; i++)
+            memcpy(g_lines[i], g_lines[i + rem], LINE_CAP);
+        g_nlines -= rem;
+        if (g_nlines < 1) { g_nlines = 1; g_lines[0][0] = '\0'; }
+    }
+    g_row = r0;
+    g_col = c0;
+    g_sel_on = 0;
+    g_mod = 1;
+}
+
+static void ed_copy_sel_or_line(void) {
+    if (!ed_has_sel()) {
+        const char *ln = g_lines[g_row];
+        minios_clip_set(ln, (uint32_t)strlen(ln));
+        strcpy(g_status, "Copied line to clipboard");
+        return;
+    }
+    static char out[4096];
+    int p = 0, r0, c0, r1, c1;
+    ed_sel_bounds(&r0, &c0, &r1, &c1);
+    for (int r = r0; r <= r1 && p < (int)sizeof(out) - 2; r++) {
+        const char *ln = g_lines[r];
+        int len = (int)strlen(ln);
+        int a = (r == r0) ? c0 : 0;
+        int b = (r == r1) ? c1 : len;
+        if (a < 0) a = 0;
+        if (b > len) b = len;
+        for (int c = a; c < b && p < (int)sizeof(out) - 2; c++)
+            out[p++] = ln[c];
+        if (r < r1 && p < (int)sizeof(out) - 2)
+            out[p++] = '\n';
+    }
+    out[p] = '\0';
+    minios_clip_set(out, (uint32_t)p);
+    strcpy(g_status, "Copied selection to clipboard");
+}
+
+static void ed_copy_line(void) {
+    ed_copy_sel_or_line();
+}
+
+static void ed_cut_line(void) {
+    if (ed_has_sel()) {
+        ed_copy_sel_or_line();
+        ed_delete_sel();
+        strcpy(g_status, "Cut selection to clipboard");
+    } else {
+        const char *ln = g_lines[g_row];
+        minios_clip_set(ln, (uint32_t)strlen(ln));
+        ed_delete_line();
+        strcpy(g_status, "Cut line to clipboard");
+    }
+}
+
+static void ed_paste(int vis_rows, int vis_cols) {
+    static char cbuf[1024];
+    int n = minios_clip_get(cbuf, sizeof(cbuf));
+    if (n <= 0) {
+        strcpy(g_status, "Clipboard is empty");
+        return;
+    }
+    if (ed_has_sel()) ed_delete_sel();
+    for (int i = 0; i < n; i++) {
+        char ch = cbuf[i];
+        if (ch == '\r') continue;
+        if (ch == '\n') ed_enter();
+        else if (ch == '\t') { for (int s = 0; s < 4; s++) ed_insert_char(' '); }
+        else if ((unsigned char)ch >= 32 && (unsigned char)ch < 127) ed_insert_char(ch);
+    }
+    ensure_cursor_visible(vis_rows, vis_cols);
+    strcpy(g_status, "Pasted from clipboard");
+}
+
 static void request_action(UiCtx *u, int action) {
     if (action == PEND_NEW) {
         if (g_mod) {
@@ -479,6 +630,24 @@ static void handle_editor_key(UiCtx *u, int k, int vis_rows, int vis_cols) {
         request_action(u, PEND_EXIT);
         return;
     }
+    if (k == 1) { /* Ctrl+A */
+        ed_select_all();
+        ensure_cursor_visible(vis_rows, vis_cols);
+        return;
+    }
+    if (k == 3) { /* Ctrl+C */
+        ed_copy_line();
+        return;
+    }
+    if (k == 24) { /* Ctrl+X */
+        ed_cut_line();
+        ensure_cursor_visible(vis_rows, vis_cols);
+        return;
+    }
+    if (k == 22) { /* Ctrl+V */
+        ed_paste(vis_rows, vis_cols);
+        return;
+    }
     if (k == 4) { /* Ctrl+D */
         ed_delete_line();
         ensure_cursor_visible(vis_rows, vis_cols);
@@ -491,13 +660,18 @@ static void handle_editor_key(UiCtx *u, int k, int vis_rows, int vis_cols) {
     }
 
     if (k == MINIOS_KEY_UP) {
+        ed_clear_sel();
         if (g_row > 0) g_row--;
         ensure_cursor_visible(vis_rows, vis_cols);
     } else if (k == MINIOS_KEY_DOWN) {
+        ed_clear_sel();
         if (g_row + 1 < g_nlines) g_row++;
         ensure_cursor_visible(vis_rows, vis_cols);
     } else if (k == MINIOS_KEY_LEFT) {
-        if (g_col > 0) {
+        if (ed_has_sel()) {
+            int r0, c0, r1, c1; ed_sel_bounds(&r0, &c0, &r1, &c1);
+            g_row = r0; g_col = c0; ed_clear_sel();
+        } else if (g_col > 0) {
             g_col--;
         } else if (g_row > 0) {
             g_row--;
@@ -505,42 +679,56 @@ static void handle_editor_key(UiCtx *u, int k, int vis_rows, int vis_cols) {
         }
         ensure_cursor_visible(vis_rows, vis_cols);
     } else if (k == MINIOS_KEY_RIGHT) {
-        int len = (int)strlen(g_lines[g_row]);
-        if (g_col < len) {
-            g_col++;
-        } else if (g_row + 1 < g_nlines) {
-            g_row++;
-            g_col = 0;
+        if (ed_has_sel()) {
+            int r0, c0, r1, c1; ed_sel_bounds(&r0, &c0, &r1, &c1);
+            g_row = r1; g_col = c1; ed_clear_sel();
+        } else {
+            int len = (int)strlen(g_lines[g_row]);
+            if (g_col < len) {
+                g_col++;
+            } else if (g_row + 1 < g_nlines) {
+                g_row++;
+                g_col = 0;
+            }
         }
         ensure_cursor_visible(vis_rows, vis_cols);
     } else if (k == MINIOS_KEY_HOME) {
+        ed_clear_sel();
         g_col = 0;
         ensure_cursor_visible(vis_rows, vis_cols);
     } else if (k == MINIOS_KEY_END) {
+        ed_clear_sel();
         g_col = (int)strlen(g_lines[g_row]);
         ensure_cursor_visible(vis_rows, vis_cols);
     } else if (k == MINIOS_KEY_PGUP) {
+        ed_clear_sel();
         g_row -= (vis_rows > 1 ? vis_rows - 1 : 1);
         if (g_row < 0) g_row = 0;
         ensure_cursor_visible(vis_rows, vis_cols);
     } else if (k == MINIOS_KEY_PGDN) {
+        ed_clear_sel();
         g_row += (vis_rows > 1 ? vis_rows - 1 : 1);
         if (g_row >= g_nlines) g_row = g_nlines - 1;
         ensure_cursor_visible(vis_rows, vis_cols);
     } else if (k == '\r' || k == '\n') {
+        if (ed_has_sel()) ed_delete_sel();
         ed_enter();
         ensure_cursor_visible(vis_rows, vis_cols);
     } else if (k == '\b' || k == 127) {
-        ed_backspace();
+        if (ed_has_sel()) ed_delete_sel();
+        else ed_backspace();
         ensure_cursor_visible(vis_rows, vis_cols);
     } else if (k == MINIOS_KEY_DEL) {
-        ed_delete();
+        if (ed_has_sel()) ed_delete_sel();
+        else ed_delete();
         ensure_cursor_visible(vis_rows, vis_cols);
     } else if (k == '\t') {
+        if (ed_has_sel()) ed_delete_sel();
         for (int s = 0; s < 4; s++)
             ed_insert_char(' ');
         ensure_cursor_visible(vis_rows, vis_cols);
     } else if (k >= 32 && k < 127) {
+        if (ed_has_sel()) ed_delete_sel();
         ed_insert_char((char)k);
         ensure_cursor_visible(vis_rows, vis_cols);
     }
@@ -660,7 +848,15 @@ int main(int argc, char **argv) {
                 ui.dirty = 1;
         }
 
-        /* Handle mouse click inside editor area to position cursor */
+        /* Handle right-click inside editor to open context menu */
+        if (g_modal == MODAL_NONE && ui.mouse_rpressed &&
+            ui_hit(ui.mx, ui.my, ed_x + 2, ed_y + 2, ed_w - 4, ed_h - 4)) {
+            g_ctx_x = ui.mx;
+            g_ctx_y = ui.my;
+            ui.open_popup_id = 510;
+            ui.dirty = 1;
+        }
+        /* Handle mouse press / drag-select / double-click word / triple-click line */
         if (can_edit && ui.mouse_pressed &&
             ui_hit(ui.mx, ui.my, ed_x + 2 + gut_w, ed_y + 2, ed_w - 4 - gut_w, ed_h - 4)) {
             int r = g_top + (ui.my - text_y) / LINE_H;
@@ -670,9 +866,59 @@ int main(int argc, char **argv) {
             if (c < 0) c = 0;
             int llen = (int)strlen(g_lines[r]);
             if (c > llen) c = llen;
+            if (r == g_ed_click_r && (c >= g_ed_click_c - 1 && c <= g_ed_click_c + 1) &&
+                (ui.frame_ms - g_ed_click_ms) < 420u) {
+                g_ed_clicks++;
+            } else {
+                g_ed_clicks = 1;
+            }
+            g_ed_click_ms = ui.frame_ms;
+            g_ed_click_r = r;
+            g_ed_click_c = c;
+            if (g_ed_clicks == 2) {
+                /* Double-click: select word */
+                const char *ln = g_lines[r];
+                int a = c, b = c;
+                if (a > 0 && a == llen) a--;
+                if (a < llen && is_word_ch(ln[a])) {
+                    while (a > 0 && is_word_ch(ln[a - 1])) a--;
+                    b = a;
+                    while (b < llen && is_word_ch(ln[b])) b++;
+                } else if (a < llen) {
+                    b = a + 1;
+                }
+                g_sel_on = 1; g_sel_r = r; g_sel_c = a;
+                g_row = r; g_col = b;
+                g_drag_sel = 0;
+            } else if (g_ed_clicks >= 3) {
+                /* Triple-click: select entire line */
+                g_sel_on = 1; g_sel_r = r; g_sel_c = 0;
+                g_row = r; g_col = llen;
+                g_drag_sel = 0;
+                g_ed_clicks = 0;
+            } else {
+                g_row = r; g_col = c;
+                g_sel_on = 1; g_sel_r = r; g_sel_c = c;
+                g_drag_sel = 1;
+            }
+            ui.focus_id = 0;
+        }
+        if (g_drag_sel && ui.mouse_down && !ui.mouse_pressed) {
+            int r = g_top + (ui.my - text_y) / LINE_H;
+            int c = g_left + (ui.mx - text_x + UI_CHAR_W / 2) / UI_CHAR_W;
+            if (r < 0) r = 0;
+            if (r >= g_nlines) r = g_nlines - 1;
+            if (c < 0) c = 0;
+            int llen = (int)strlen(g_lines[r]);
+            if (c > llen) c = llen;
             g_row = r;
             g_col = c;
-            ui.focus_id = 0;
+            ensure_cursor_visible(vis_rows, vis_cols);
+        }
+        if (ui.mouse_released) {
+            g_drag_sel = 0;
+            if (g_sel_on && g_sel_r == g_row && g_sel_c == g_col)
+                g_sel_on = 0;
         }
 
         /* 4. Draw Editor Well, Gutter, Lines, and Cursor */
@@ -704,6 +950,20 @@ int main(int argc, char **argv) {
             }
             const char *ln = g_lines[ln_idx];
             int llen = (int)strlen(ln);
+            int hl_a = -1, hl_b = -1;
+            if (ed_has_sel()) {
+                int r0, c0, r1, c1;
+                ed_sel_bounds(&r0, &c0, &r1, &c1);
+                if (ln_idx >= r0 && ln_idx <= r1) {
+                    hl_a = (ln_idx == r0) ? c0 : 0;
+                    hl_b = (ln_idx == r1) ? c1 : (llen + 1);
+                    int va = hl_a - g_left, vb = hl_b - g_left;
+                    if (va < 0) va = 0;
+                    if (vb > vis_cols) vb = vis_cols;
+                    if (vb > va)
+                        minios_canvas_rect(text_x + va * UI_CHAR_W, ry, (vb - va) * UI_CHAR_W, LINE_H, ui_sel_bg());
+                }
+            }
             if (llen > g_left) {
                 char tmp[128];
                 int n = llen - g_left;
@@ -712,6 +972,18 @@ int main(int argc, char **argv) {
                 memcpy(tmp, ln + g_left, (size_t)n);
                 tmp[n] = '\0';
                 minios_canvas_text(text_x, ry + 3, tmp, ui_pri());
+                if (hl_b > hl_a && hl_a >= 0) {
+                    int va = hl_a - g_left, vb = hl_b - g_left;
+                    if (va < 0) va = 0;
+                    if (vb > n) vb = n;
+                    if (vb > va) {
+                        char stmp[128];
+                        int sn = vb - va;
+                        memcpy(stmp, tmp + va, (size_t)sn);
+                        stmp[sn] = '\0';
+                        minios_canvas_text(text_x + va * UI_CHAR_W, ry + 3, stmp, ui_sel_fg());
+                    }
+                }
             }
         }
 
@@ -770,22 +1042,26 @@ int main(int argc, char **argv) {
             else if (mi == 6) run_current_file();
             else if (mi == 8) request_action(&ui, PEND_EXIT);
         } else if (open_menu == 1) {
-            int mi = ui_menu_popup(&ui, 501, menu_xs[1], MENU_H, 194, k_menu_edit, 6);
-            if (mi == 0) {
+            int mi = ui_menu_popup(&ui, 501, menu_xs[1], MENU_H, 194, k_menu_edit, 11);
+            if (mi == 0) ed_copy_line();
+            else if (mi == 1) { ed_cut_line(); ensure_cursor_visible(vis_rows, vis_cols); }
+            else if (mi == 2) ed_paste(vis_rows, vis_cols);
+            else if (mi == 3) { ed_select_all(); ensure_cursor_visible(vis_rows, vis_cols); }
+            else if (mi == 5) {
                 ed_delete_line();
                 ensure_cursor_visible(vis_rows, vis_cols);
                 strcpy(g_status, "Deleted line");
-            } else if (mi == 1) {
+            } else if (mi == 6) {
                 ed_dup_line();
                 ensure_cursor_visible(vis_rows, vis_cols);
                 strcpy(g_status, "Duplicated line");
-            } else if (mi == 2) {
+            } else if (mi == 7) {
                 for (int s = 0; s < 4; s++) ed_insert_char(' ');
                 ensure_cursor_visible(vis_rows, vis_cols);
-            } else if (mi == 4) {
-                g_row = 0; g_col = 0;
+            } else if (mi == 9) {
+                ed_clear_sel(); g_row = 0; g_col = 0;
                 ensure_cursor_visible(vis_rows, vis_cols);
-            } else if (mi == 5) {
+            } else if (mi == 10) {
                 g_row = g_nlines - 1;
                 g_col = (int)strlen(g_lines[g_row]);
                 ensure_cursor_visible(vis_rows, vis_cols);
@@ -817,6 +1093,17 @@ int main(int argc, char **argv) {
             } else if (mi == 6) {
                 minios_kdiag("theme retro"); ui.dirty = 1;
             }
+        }
+
+        if (ui.open_popup_id == 510) {
+            int ci = ui_menu_popup(&ui, 510, g_ctx_x, g_ctx_y, 184, k_ctx_edit, 7);
+            if (ci == 0) ed_copy_line();
+            else if (ci == 1) { ed_cut_line(); ensure_cursor_visible(vis_rows, vis_cols); }
+            else if (ci == 2) ed_paste(vis_rows, vis_cols);
+            else if (ci == 3) { ed_select_all(); ensure_cursor_visible(vis_rows, vis_cols); }
+            else if (ci == 5) { ed_delete_line(); ensure_cursor_visible(vis_rows, vis_cols); strcpy(g_status, "Deleted line"); }
+            else if (ci == 6) save_file(g_name);
+            if (ci >= 0) ui.dirty = 1;
         }
 
         /* 8. Modal Dialogs (Open / Save As / Unsaved Changes Confirm) */

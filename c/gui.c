@@ -227,7 +227,7 @@ void gui_desktop_theme(int t);
 static int icon_sel = -1;
 static int desktop_theme;
 static int canvas_slot_for_window(int id);
-static char clipboard[256];
+static char clipboard[4096];
 static int clipboard_len;
 static int sel_id = -1;
 static int sel_active;
@@ -3736,6 +3736,30 @@ int gui_canvas_set_title(const char *title) {
     return 0;
 }
 
+int gui_clip_set(const char *buf, u32 len) {
+    if (!buf)
+        return -1;
+    if (len >= sizeof(clipboard))
+        len = (u32)sizeof(clipboard) - 1u;
+    for (u32 i = 0; i < len; i++)
+        clipboard[i] = buf[i];
+    clipboard[len] = 0;
+    clipboard_len = (int)len;
+    return (int)len;
+}
+
+int gui_clip_get(char *buf, u32 max) {
+    if (!buf || max == 0)
+        return clipboard_len;
+    u32 n = (u32)clipboard_len;
+    if (n >= max)
+        n = max - 1u;
+    for (u32 i = 0; i < n; i++)
+        buf[i] = clipboard[i];
+    buf[n] = 0;
+    return (int)n;
+}
+
 void gui_canvas_release_owner(u32 pid) {
     extern void kernel_free_pages_ptr(void *p, u32 pages);
     for (int i = 0; i < canvas_live; i++) {
@@ -5009,6 +5033,19 @@ void gui_mouse_event(int x, int y, int buttons) {
     }
 
     if (rpress) {
+        if (hit >= HIT_BODY_BASE && hit < HIT_BODY_BASE + win_live) {
+            int wid = hit - HIT_BODY_BASE;
+            int cslot = canvas_slot_for_window(wid);
+            if (cslot >= 0 && canvases[cslot].open) {
+                focus_window(wid);
+                canvas_active = &canvases[cslot];
+                int cx = x - (wins[wid].x + 2);
+                int cy = y - (wins[wid].y + TITLE_H);
+                canvas_push_event(GUI_EV_MOUSE_DOWN, cx, cy, (u32)buttons, 0);
+                last_buttons = buttons;
+                return;
+            }
+        }
         open_context(x, y);
         last_buttons = buttons;
         return;
@@ -5053,21 +5090,57 @@ void gui_mouse_event(int x, int y, int buttons) {
         return;
     }
 
-    for (int ci = 0; ci < canvas_live; ci++) {
-        int cid = canvases[ci].win_id;
-        if (cid < 0 || !wins[cid].visible)
-            continue;
-        canvas_active = &canvases[ci];
-        if (inside(x, y, wins[cid].x + 2, wins[cid].y + TITLE_H,
-                   canvas_w, canvas_h)) {
+    {
+        static int canvas_drag_slot = -1;
+        int mpress = (buttons & 4) && !(last_buttons & 4);
+        if (mpress && hit >= HIT_TB_WINDOW_BASE && hit < HIT_TB_WINDOW_BASE + win_live) {
+            int wid = hit - HIT_TB_WINDOW_BASE;
+            int cslot = canvas_slot_for_window(wid);
+            if (cslot >= 0 && canvases[cslot].open) {
+                canvas_active = &canvases[cslot];
+                if (wins[wid].flags & GUI_CANVAS_CLOSE_CONFIRM) {
+                    canvas_push_event(GUI_EV_CLOSE, 0, 0, 0, 0);
+                    focus_window(wid);
+                } else {
+                    canvas_key_capture = 0;
+                    canvas_push_event(GUI_EV_CLOSE, 0, 0, 0, 0);
+                    canvas_queue[(u8)((canvas_qhead + 31) & 31)].closed = 1;
+                    hide_window(wid);
+                }
+                last_buttons = buttons;
+                return;
+            }
+        }
+        if (canvas_drag_slot >= 0 &&
+            (canvas_drag_slot >= canvas_live || !canvases[canvas_drag_slot].open ||
+             canvases[canvas_drag_slot].win_id < 0 ||
+             !wins[canvases[canvas_drag_slot].win_id].visible))
+            canvas_drag_slot = -1;
+
+        int target_slot = -1;
+        if (canvas_drag_slot >= 0) {
+            target_slot = canvas_drag_slot;
+        } else if (hit >= HIT_BODY_BASE && hit < HIT_BODY_BASE + win_live) {
+            int cslot = canvas_slot_for_window(hit - HIT_BODY_BASE);
+            if (cslot >= 0 && canvases[cslot].open)
+                target_slot = cslot;
+        }
+        if (target_slot >= 0) {
+            int cid = canvases[target_slot].win_id;
+            canvas_active = &canvases[target_slot];
             int evx = x - (wins[cid].x + 2);
             int evy = y - (wins[cid].y + TITLE_H);
-            if (press)
+            if (press) {
+                canvas_drag_slot = target_slot;
                 canvas_push_event(GUI_EV_MOUSE_DOWN, evx, evy, (u32)buttons, 0);
-            else if (release)
+            } else if (release) {
+                canvas_drag_slot = -1;
                 canvas_push_event(GUI_EV_MOUSE_UP, evx, evy, (u32)buttons, 0);
-            else
+            } else {
                 canvas_push_event(GUI_EV_MOUSE_MOVE, evx, evy, (u32)buttons, 0);
+            }
+        } else if (release) {
+            canvas_drag_slot = -1;
         }
     }
 

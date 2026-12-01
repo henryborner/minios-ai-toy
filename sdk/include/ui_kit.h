@@ -151,6 +151,7 @@ typedef struct UiCtx {
     int mx, my;
     int mouse_down;
     int mouse_pressed;
+    int mouse_rpressed;
     int mouse_released;
     int key;
     int closed;
@@ -161,6 +162,7 @@ typedef struct UiCtx {
     int active_id;
     int focus_id;
     int cursor_pos;
+    int sel_anchor;
     int scroll_x;
     int open_popup_id;
     int modal_active;
@@ -203,8 +205,12 @@ static inline void ui_ctx_event(UiCtx *u, const struct minios_canvas_event *ev) 
     } else if (ev->type == MINIOS_EV_MOUSE_DOWN) {
         u->mx = (int)ev->x;
         u->my = (int)ev->y;
-        u->mouse_down = 1;
-        u->mouse_pressed = 1;
+        if (ev->buttons & 2u) {
+            u->mouse_rpressed = 1;
+        } else {
+            u->mouse_down = 1;
+            u->mouse_pressed = 1;
+        }
         u->dirty = 1;
     } else if (ev->type == MINIOS_EV_MOUSE_UP) {
         u->mx = (int)ev->x;
@@ -233,6 +239,7 @@ static inline void ui_ctx_end_frame(UiCtx *u) {
     if (u->mouse_released)
         u->active_id = 0;
     u->mouse_pressed = 0;
+    u->mouse_rpressed = 0;
     u->mouse_released = 0;
     u->key = 0;
     u->wheel_dy = 0;
@@ -610,53 +617,122 @@ static inline int ui_textbox(UiCtx *u, int id, int x, int y, int w, int h,
     if (can && u->mouse_pressed) {
         if (hov) {
             u->focus_id = id;
+            u->active_id = id;
             int click_col = (u->mx - (x + 6)) / UI_CHAR_W + u->scroll_x;
             if (click_col < 0) click_col = 0;
             if (click_col > len) click_col = len;
-            u->cursor_pos = click_col;
+            if (u->last_click_id == id && (u->frame_ms - u->last_click_ms) < 400u) {
+                u->sel_anchor = 0;
+                u->cursor_pos = len;
+                u->last_click_id = 0;
+            } else {
+                u->cursor_pos = click_col;
+                u->sel_anchor = click_col;
+                u->last_click_id = id;
+                u->last_click_ms = u->frame_ms;
+            }
         } else if (u->focus_id == id) {
             u->focus_id = 0;
         }
+    }
+    if (can && u->active_id == id && u->mouse_down && !u->mouse_pressed) {
+        int drag_col = (u->mx - (x + 6)) / UI_CHAR_W + u->scroll_x;
+        if (drag_col < 0) drag_col = 0;
+        if (drag_col > len) drag_col = len;
+        u->cursor_pos = drag_col;
     }
 
     int focused = (u->focus_id == id);
     if (focused) {
         if (u->cursor_pos > len) u->cursor_pos = len;
         if (u->cursor_pos < 0) u->cursor_pos = 0;
+        if (u->sel_anchor > len) u->sel_anchor = len;
+        if (u->sel_anchor < 0) u->sel_anchor = 0;
+        int s0 = (u->sel_anchor < u->cursor_pos) ? u->sel_anchor : u->cursor_pos;
+        int s1 = (u->sel_anchor > u->cursor_pos) ? u->sel_anchor : u->cursor_pos;
         if (can && u->key != 0) {
             int k = u->key;
             if (k == '\r' || k == '\n') {
                 res = 1;
+            } else if (k == 1) {
+                u->sel_anchor = 0;
+                u->cursor_pos = len;
+            } else if (k == 3) {
+                if (s1 > s0) minios_clip_set(buf + s0, (uint32_t)(s1 - s0));
+                else minios_clip_set(buf, (uint32_t)len);
             } else if (k == '\b' || k == 127) {
-                if (u->cursor_pos > 0) {
+                if (s1 > s0) {
+                    memmove(buf + s0, buf + s1, (size_t)(len - s1 + 1));
+                    len -= (s1 - s0);
+                    u->cursor_pos = u->sel_anchor = s0;
+                    res = 2;
+                } else if (u->cursor_pos > 0) {
                     memmove(buf + u->cursor_pos - 1, buf + u->cursor_pos,
                             (size_t)(len - u->cursor_pos + 1));
                     u->cursor_pos--;
+                    u->sel_anchor = u->cursor_pos;
                     len--;
                     res = 2;
                 }
             } else if (k == MINIOS_KEY_DEL) {
-                if (u->cursor_pos < len) {
+                if (s1 > s0) {
+                    memmove(buf + s0, buf + s1, (size_t)(len - s1 + 1));
+                    len -= (s1 - s0);
+                    u->cursor_pos = u->sel_anchor = s0;
+                    res = 2;
+                } else if (u->cursor_pos < len) {
                     memmove(buf + u->cursor_pos, buf + u->cursor_pos + 1,
                             (size_t)(len - u->cursor_pos));
                     len--;
                     res = 2;
                 }
             } else if (k == MINIOS_KEY_LEFT) {
-                if (u->cursor_pos > 0) u->cursor_pos--;
+                if (s1 > s0) u->cursor_pos = s0;
+                else if (u->cursor_pos > 0) u->cursor_pos--;
+                u->sel_anchor = u->cursor_pos;
             } else if (k == MINIOS_KEY_RIGHT) {
-                if (u->cursor_pos < len) u->cursor_pos++;
+                if (s1 > s0) u->cursor_pos = s1;
+                else if (u->cursor_pos < len) u->cursor_pos++;
+                u->sel_anchor = u->cursor_pos;
             } else if (k == MINIOS_KEY_HOME) {
-                u->cursor_pos = 0;
+                u->cursor_pos = u->sel_anchor = 0;
             } else if (k == MINIOS_KEY_END) {
-                u->cursor_pos = len;
-            } else if (k >= 32 && k < 127 && len + 1 < cap) {
-                memmove(buf + u->cursor_pos + 1, buf + u->cursor_pos,
-                        (size_t)(len - u->cursor_pos + 1));
-                buf[u->cursor_pos] = (char)k;
-                u->cursor_pos++;
-                len++;
-                res = 2;
+                u->cursor_pos = u->sel_anchor = len;
+            } else if (k == 22) {
+                if (s1 > s0) {
+                    memmove(buf + s0, buf + s1, (size_t)(len - s1 + 1));
+                    len -= (s1 - s0);
+                    u->cursor_pos = u->sel_anchor = s0;
+                    res = 2;
+                }
+                char cbuf[96];
+                int cn = minios_clip_get(cbuf, sizeof(cbuf));
+                for (int ci = 0; ci < cn && len + 1 < cap; ci++) {
+                    char ch = cbuf[ci];
+                    if (ch >= 32 && ch < 127) {
+                        memmove(buf + u->cursor_pos + 1, buf + u->cursor_pos,
+                                (size_t)(len - u->cursor_pos + 1));
+                        buf[u->cursor_pos++] = ch;
+                        u->sel_anchor = u->cursor_pos;
+                        len++;
+                        res = 2;
+                    }
+                }
+            } else if (k >= 32 && k < 127) {
+                if (s1 > s0) {
+                    memmove(buf + s0, buf + s1, (size_t)(len - s1 + 1));
+                    len -= (s1 - s0);
+                    u->cursor_pos = u->sel_anchor = s0;
+                }
+                if (len + 1 < cap) {
+                    memmove(buf + u->cursor_pos + 1, buf + u->cursor_pos,
+                            (size_t)(len - u->cursor_pos + 1));
+                    buf[u->cursor_pos] = (char)k;
+                    u->cursor_pos++;
+                    u->sel_anchor = u->cursor_pos;
+                    len++;
+                    res = 2;
+                }
             }
         }
     }
@@ -683,6 +759,15 @@ static inline int ui_textbox(UiCtx *u, int id, int x, int y, int w, int h,
     }
 
     int ty = y + (h - UI_CHAR_H) / 2;
+    if (focused && u->sel_anchor != u->cursor_pos) {
+        int s0 = (u->sel_anchor < u->cursor_pos) ? u->sel_anchor : u->cursor_pos;
+        int s1 = (u->sel_anchor > u->cursor_pos) ? u->sel_anchor : u->cursor_pos;
+        int vs0 = s0 - sx, vs1 = s1 - sx;
+        if (vs0 < 0) vs0 = 0;
+        if (vs1 > vis_chars) vs1 = vis_chars;
+        if (vs1 > vs0)
+            minios_canvas_rect(x + 6 + vs0 * UI_CHAR_W, y + 3, (vs1 - vs0) * UI_CHAR_W, h - 6, ui_sel_bg());
+    }
     if (len == 0 && !focused && placeholder) {
         ui_text_clip(x + 6, ty, placeholder, w - 12, ui_sec());
     } else if (len > sx) {
@@ -1297,6 +1382,7 @@ static inline int ui_modal_prompt(UiCtx *u, int id, const char *title,
     if (u->focus_id != tb_id) {
         u->focus_id = tb_id;
         u->cursor_pos = (int)strlen(buf);
+        u->sel_anchor = 0;
     }
     /* Temporarily allow textbox to receive input inside modal */
     u->modal_active = 0;
