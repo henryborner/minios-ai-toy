@@ -552,14 +552,28 @@ static void tab_complete(char *buf, int *len_p, int *pos_p) {
     int len = *len_p;
     int pos = *pos_p;
     int start = pos;
-    while (start > 0 && buf[start - 1] != ' ' && buf[start - 1] != '|' &&
-           buf[start - 1] != ';')
-        start--;
-    int tok_len = pos - start;
-    char prefix[32];
+    int quoted = 0;
+    int qcount = 0;
+    for (int i = 0; i < pos; i++)
+        if (buf[i] == '"')
+            qcount++;
+    if (qcount & 1) {
+        quoted = 1;
+        while (start > 0 && buf[start - 1] != '"')
+            start--;
+        if (start > 0)
+            start--;
+    } else {
+        while (start > 0 && buf[start - 1] != ' ' && buf[start - 1] != '|' &&
+               buf[start - 1] != ';')
+            start--;
+    }
+    const char *tok_src = buf + start + (quoted ? 1 : 0);
+    int tok_len = pos - start - (quoted ? 1 : 0);
+    char prefix[128];
     if (tok_len >= (int)sizeof(prefix))
         return;
-    memcpy(prefix, buf + start, (size_t)tok_len);
+    memcpy(prefix, tok_src, (size_t)tok_len);
     prefix[tok_len] = 0;
 
     int is_first = 1;
@@ -570,14 +584,14 @@ static void tab_complete(char *buf, int *len_p, int *pos_p) {
         }
     }
 
-    char matches[24][20];
+    static char matches[24][128];
     int nmatch = 0;
 
     if (is_first) {
         for (int i = 0; k_builtin_names[i] && nmatch < 24; i++) {
             if (ci_prefix(k_builtin_names[i], prefix)) {
-                strncpy(matches[nmatch], k_builtin_names[i], 19);
-                matches[nmatch][19] = 0;
+                strncpy(matches[nmatch], k_builtin_names[i], 127);
+                matches[nmatch][127] = 0;
                 nmatch++;
             }
         }
@@ -594,8 +608,8 @@ static void tab_complete(char *buf, int *len_p, int *pos_p) {
                 }
             }
             if (!dup) {
-                strncpy(matches[nmatch], de.name, 19);
-                matches[nmatch][19] = 0;
+                strncpy(matches[nmatch], de.name, 127);
+                matches[nmatch][127] = 0;
                 nmatch++;
             }
         }
@@ -616,16 +630,28 @@ static void tab_complete(char *buf, int *len_p, int *pos_p) {
     }
 
     if (nmatch == 1 || lcp > tok_len) {
-        int add = lcp - tok_len;
-        int want_space = (nmatch == 1 && pos == len) ? 1 : 0;
-        if (len + add + want_space < LINE_MAX - 1) {
+        char repl[144];
+        int lcp_has_space = 0;
+        for (int i = 0; i < lcp; i++)
+            if (matches[0][i] == ' ') { lcp_has_space = 1; break; }
+        int need_quote = quoted || lcp_has_space;
+        int rep_len = 0;
+        if (need_quote)
+            repl[rep_len++] = '"';
+        for (int i = 0; i < lcp && rep_len < 138; i++)
+            repl[rep_len++] = matches[0][i];
+        if (nmatch == 1 && need_quote && buf[pos] != '"')
+            repl[rep_len++] = '"';
+        if (nmatch == 1 && pos == len)
+            repl[rep_len++] = ' ';
+        int old_span = pos - start;
+        int delta = rep_len - old_span;
+        if (len + delta < LINE_MAX - 1) {
             int old_len = len, old_pos = pos;
-            memmove(buf + pos + add + want_space, buf + pos, (size_t)(len - pos + 1));
-            memcpy(buf + start, matches[0], (size_t)lcp);
-            if (want_space)
-                buf[start + lcp] = ' ';
-            len += add + want_space;
-            pos += add + want_space;
+            memmove(buf + start + rep_len, buf + pos, (size_t)(len - pos + 1));
+            memcpy(buf + start, repl, (size_t)rep_len);
+            len += delta;
+            pos = start + rep_len;
             *len_p = len;
             *pos_p = pos;
             redraw_prompt_line(buf, len, pos, old_len, old_pos);
@@ -634,7 +660,7 @@ static void tab_complete(char *buf, int *len_p, int *pos_p) {
     }
 
     /* Show candidate list on next line, then restore prompt. */
-    char prompt[136];
+    char prompt[264];
     shell_format_prompt(prompt, (int)sizeof(prompt));
     int plen = (int)strlen(prompt);
     printf("\n");
@@ -1091,7 +1117,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
                 if (!out->is_tty) {
                     sink_printf(out, "%s\n", shell_path_base(target));
                 } else {
-                    sink_printf(out, "  [\x1b[33mFAT\x1b[0m] \x1b[97m%-15s\x1b[0m %8u B\n",
+                    sink_printf(out, "  [\x1b[33mFAT\x1b[0m] \x1b[97m%-20s\x1b[0m %8u B\n",
                                 shell_path_base(target), (unsigned)st_f.size);
                 }
                 return 0;
@@ -1127,9 +1153,9 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
                 rom_n++;
             }
             if (de.kind == MINIOS_FS_FAT32_DIR)
-                sink_printf(out, "  [%s] %s%-15s\x1b[0m    <DIR>\n", tag, col, de.name);
+                sink_printf(out, "  [%s] %s%-20s\x1b[0m    <DIR>\n", tag, col, de.name);
             else
-                sink_printf(out, "  [%s] %s%-15s\x1b[0m %8u B\n",
+                sink_printf(out, "  [%s] %s%-20s\x1b[0m %8u B\n",
                             tag, col, de.name, (unsigned)de.size);
             count++;
         }

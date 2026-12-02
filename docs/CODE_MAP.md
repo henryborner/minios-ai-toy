@@ -324,7 +324,7 @@ Refresh with `python tools/codemap.py map`.
 - `L32:ci_ext()` | `L43:load_file()` | `L91:save_file()` | `L106:render()` | `L175:insert_char()`
 - `L185:handle_enter()` | `L198:handle_backspace()` | `L220:handle_delete()` | `L238:run_current_file()` | `L275:main()`
 
-## `sdk/apps/files/main.c` (2046 lines)
+## `sdk/apps/files/main.c` (2085 lines)
 - `L42:struct file_item` | `L99:ends_ci()` | `L112:ci_eq_str()` | `L123:normalize_name_ex()` | `L157:normalize_name()`
 - `L161:is_text_file()` | `L168:is_rw_kind()` | `L172:make_full_path()` | `L189:file_matches_cat()` | `L199:file_type_label()`
 - `L211:fmt_u32()` | `L223:fmt_size()` | `L240:load_preview()` | `L291:rebuild_filter()` | `L304:update_win_title()`
@@ -334,7 +334,7 @@ Refresh with `python tools/codemap.py map`.
 - `L708:desk_find_slot()` | `L716:desk_set_slot()` | `L732:desk_load_layout()` | `L793:desk_save_layout()` | `L821:desk_prune_slots()`
 - `L841:desk_assign_slots()` | `L904:desk_sync_slots_from_grid()` | `L914:desk_scan_dir()` | `L953:desk_tile_rect()` | `L958:desk_hit_tile()`
 - `L969:desk_cell_from_xy()` | `L980:desk_draw_wallpaper()` | `L1000:desk_draw_glyph()` | `L1056:desk_launch_tile()` | `L1086:run_desktop()`
-- `L1517:main()`
+- `L1556:main()`
 
 ## `sdk/apps/games/main.c` (291 lines)
 - `L18:rnd()` | `L34:load_hs()` | `L45:save_hs()` | `L54:snake_has()` | `L61:run_snake()`
@@ -362,17 +362,17 @@ Refresh with `python tools/codemap.py map`.
 - `L109:draw_appearance()` | `L173:draw_system()` | `L221:draw_keyboard()` | `L243:draw_storage()` | `L280:render()`
 - `L299:handle_click()` | `L367:main()`
 
-## `sdk/apps/shell/main.c` (2418 lines)
+## `sdk/apps/shell/main.c` (2444 lines)
 - `L30:struct bg_job` | `L36:struct stage` | `L48:enum sink_kind` | `L55:struct out_sink` | `L65:enum src_kind`
 - `L72:struct in_src` | `L104:ci_eq()` | `L114:ci_prefix()` | `L124:ci_has_ext()` | `L132:upper_name()`
 - `L141:copy_lfn_comp()` | `L150:shell_path_base()` | `L161:shell_format_prompt()` | `L174:shell_resolve_path()` | `L285:shell_fopen()`
 - `L291:shell_is_dir_path()` | `L307:shell_join_dir_base()` | `L323:trim_inplace()` | `L337:sink_write()` | `L365:sink_puts()`
 - `L370:sink_printf()` | `L383:sink_flush()` | `L390:src_read()` | `L412:src_readline()` | `L434:jobs_add()`
 - `L448:jobs_reap()` | `L466:jobs_remove_pid()` | `L491:hist_push()` | `L506:hist_get_back()` | `L513:get_console_cols()`
-- `L551:tab_complete()` | `L656:read_interactive_line()` | `L832:is_builtin_cmd()` | `L849:ci_strstr()` | `L872:builtin_cat_src()`
-- `L895:builtin_head_src()` | `L906:builtin_wc_src()` | `L1586:struct resolved_exec` | `L1594:resolve_external()` | `L1783:expand_vars()`
-- `L1812:parse_stage()` | `L1895:run_single_external()` | `L1982:run_pipeline()` | `L2316:run_line_sink()` | `L2348:run_line()`
-- `L2352:run_script()` | `L2378:main()`
+- `L551:tab_complete()` | `L682:read_interactive_line()` | `L858:is_builtin_cmd()` | `L875:ci_strstr()` | `L898:builtin_cat_src()`
+- `L921:builtin_head_src()` | `L932:builtin_wc_src()` | `L1612:struct resolved_exec` | `L1620:resolve_external()` | `L1809:expand_vars()`
+- `L1838:parse_stage()` | `L1921:run_single_external()` | `L2008:run_pipeline()` | `L2342:run_line_sink()` | `L2374:run_line()`
+- `L2378:run_script()` | `L2404:main()`
 
 ## `sdk/apps/top/main.c` (511 lines)
 - `L22:state_str()` | `L30:state_color()` | `L37:print_snapshot()` | `L74:run_watch()` | `L91:struct top_gui_state`

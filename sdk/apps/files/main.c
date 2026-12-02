@@ -1294,17 +1294,56 @@ static int run_desktop(void) {
             const char *lbl = (i < DESK_SYS_COUNT)
                                   ? k_sys_names[i]
                                   : g_desk[i - DESK_SYS_COUNT].name;
-            char short_lbl[12];
             int ll = (int)strlen(lbl);
-            if (ll > 10) {
-                memcpy(short_lbl, lbl, 9);
-                short_lbl[9] = '~';
-                short_lbl[10] = '\0';
-                lbl = short_lbl;
-                ll = 10;
+            if (ll <= 10) {
+                int lx = tx + (DESK_TILE_W - ll * UI_CHAR_W) / 2;
+                minios_canvas_text(lx, ty + 52, lbl, label_fg);
+            } else {
+                char line1[12], line2[12];
+                int brk = 10;
+                for (int k = 10; k >= 4; k--)
+                    if (lbl[k] == ' ') { brk = k; break; }
+                memcpy(line1, lbl, (size_t)brk);
+                line1[brk] = '\0';
+                const char *rest = lbl + brk;
+                while (*rest == ' ') rest++;
+                int rl = (int)strlen(rest);
+                if (rl <= 10) {
+                    memcpy(line2, rest, (size_t)rl);
+                    line2[rl] = '\0';
+                } else {
+                    memcpy(line2, rest, 8);
+                    line2[8] = '.';
+                    line2[9] = '.';
+                    line2[10] = '\0';
+                }
+                int l1 = (int)strlen(line1);
+                int l2 = (int)strlen(line2);
+                int lx1 = tx + (DESK_TILE_W - l1 * UI_CHAR_W) / 2;
+                int lx2 = tx + (DESK_TILE_W - l2 * UI_CHAR_W) / 2;
+                minios_canvas_text(lx1, ty + 49, line1, label_fg);
+                minios_canvas_text(lx2, ty + 60, line2, label_fg);
             }
-            int lx = tx + (DESK_TILE_W - ll * UI_CHAR_W) / 2;
-            minios_canvas_text(lx, ty + 52, lbl, label_fg);
+        }
+
+        /* Full-name hover tooltip */
+        if (d_hov >= DESK_SYS_COUNT && d_hov < total && !d_drag_active &&
+            d_modal == MODAL_NONE && ui.open_popup_id == 0) {
+            const char *fn = g_desk[d_hov - DESK_SYS_COUNT].name;
+            int fnl = (int)strlen(fn);
+            if (fnl > 10) {
+                int tx, ty;
+                desk_tile_rect(d_hov, &tx, &ty);
+                int tw = fnl * UI_CHAR_W + 12;
+                if (tw > w - 16) tw = w - 16;
+                int px = tx;
+                if (px + tw > w - 8) px = w - 8 - tw;
+                if (px < 8) px = 8;
+                int py = ty + DESK_TILE_H + 2;
+                if (py + 18 > h - 4) py = ty - 20;
+                ui_card(px, py, tw, 18, ui_surf(), ui_accent());
+                ui_text_clip(px + 6, py + 5, fn, tw - 12, ui_pri());
+            }
         }
 
         /* Drag target cell indicator */
@@ -1430,7 +1469,7 @@ static int run_desktop(void) {
             if (mres == 1 && di >= 0 && di < g_desk_n) {
                 char clean[128], src[256], dst[256];
                 normalize_name_ex(clean, sizeof(clean), g_prompt_buf, 1);
-                if (clean[0] && !ci_eq_str(clean, g_desk[di].name) &&
+                if (clean[0] && strcmp(clean, g_desk[di].name) != 0 &&
                     !ci_eq_str(clean, "LAYOUT.CFG")) {
                     int oc = g_item_col[d_ctx_idx];
                     int orow = g_item_row[d_ctx_idx];
