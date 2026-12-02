@@ -116,6 +116,7 @@ static int pipe_block_op(int id, int write, u8 *buf, u32 len);
 static int pipe_read(int id, u8 *buf, u32 max);
 static void wake_fdc_tasks(void);
 static void sched_yield(void);
+static int next_ready(void);
 static int sched_block_current(void);
 static volatile u8 scheduler_active;
 u32 heap_used;
@@ -1943,6 +1944,7 @@ struct task {
     u8 wait_fdc;
     u8 wait_fdc_lock;
     u8 wait_ata_lock;
+    u8 wait_net_lock;
     u8 wait_pipe_write;
     u8 pipe_w_id;
     u8 pipe_r_id;
@@ -2217,6 +2219,86 @@ static void kernel_ata_release_owner(int slot) {
         ata_lock_owner = -1;
         ata_lock_depth = 0;
         wake_ata_lock_waiter();
+    }
+    irq_restore_flags(flags);
+}
+
+static int net_lock_owner = -1;
+static int net_lock_depth;
+
+static void wake_net_lock_waiter(void) {
+    for (int t = 1; t < task_cap; t++) {
+        if (tasks[t].state == TASK_BLOCKED && tasks[t].wait_net_lock) {
+            tasks[t].wait_net_lock = 0;
+            tasks[t].state = TASK_READY;
+            return;
+        }
+    }
+}
+
+static int kernel_net_lock(void) {
+    if (current_task < 0 || current_task >= task_cap)
+        return 0;
+    for (;;) {
+        u32 flags = irq_save_flags();
+        if (net_lock_owner < 0 || net_lock_owner == current_task) {
+            net_lock_owner = current_task;
+            net_lock_depth++;
+            irq_restore_flags(flags);
+            return 1;
+        }
+        tasks[current_task].wait_net_lock = 1;
+        tasks[current_task].state = TASK_BLOCKED;
+        if (!sched_block_current()) {
+            tasks[current_task].wait_net_lock = 0;
+            tasks[current_task].state = TASK_READY;
+            irq_restore_flags(flags);
+            if (current_task == 0) {
+                __asm__ __volatile__("sti");
+                __asm__ __volatile__("pause");
+                continue;
+            }
+            return 0;
+        }
+        irq_restore_flags(flags);
+    }
+}
+
+static void kernel_net_unlock(void) {
+    u32 flags = irq_save_flags();
+    if (net_lock_owner == current_task) {
+        if (net_lock_depth > 0)
+            net_lock_depth--;
+        if (net_lock_depth == 0) {
+            net_lock_owner = -1;
+            wake_net_lock_waiter();
+        }
+    }
+    irq_restore_flags(flags);
+}
+
+static void kernel_net_release_owner(int slot) {
+    u32 flags = irq_save_flags();
+    if (net_lock_owner == slot) {
+        net_lock_owner = -1;
+        net_lock_depth = 0;
+        wake_net_lock_waiter();
+    }
+    irq_restore_flags(flags);
+}
+
+void kernel_net_idle(void) {
+    u32 flags = irq_save_flags();
+    if (next_ready() >= 0) {
+        sched_yield();
+        irq_restore_flags(flags);
+        return;
+    }
+    if (flags & 0x200u) {
+        __asm__ __volatile__("sti");
+        __asm__ __volatile__("hlt");
+    } else {
+        __asm__ __volatile__("pause");
     }
     irq_restore_flags(flags);
 }
@@ -2924,6 +3006,7 @@ static void __attribute__((unused)) task_clear_all(void) {
         tasks[t].wait_fdc = 0;
         tasks[t].wait_fdc_lock = 0;
         tasks[t].wait_ata_lock = 0;
+        tasks[t].wait_net_lock = 0;
         tasks[t].kesp = 0;
         tasks[t].tf = 0;
         tasks[t].shared_ro = 0;
@@ -3335,6 +3418,7 @@ static int task_create(const char *name, const u8 *src, const u8 *end) {
     tasks[slot].wait_fdc = 0;
     tasks[slot].wait_fdc_lock = 0;
     tasks[slot].wait_ata_lock = 0;
+    tasks[slot].wait_net_lock = 0;
     fpu_task_default(tasks[slot].fpu);
     task_set_name(slot, name);
     last_created_slot = slot;
@@ -3537,6 +3621,7 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
     tasks[slot].wait_fdc = 0;
     tasks[slot].wait_fdc_lock = 0;
     tasks[slot].wait_ata_lock = 0;
+    tasks[slot].wait_net_lock = 0;
     fpu_task_default(tasks[slot].fpu);
     for (int f = 0; f < MAX_FDS; f++)
         tasks[slot].fds[f].used = 0;
@@ -3716,6 +3801,7 @@ static void task_free_frames(int slot) {
     }
     kernel_fdc_release_owner(slot);
     kernel_ata_release_owner(slot);
+    kernel_net_release_owner(slot);
     if (ata_lock_owner < 0 && fat32_mounted() && tasks[slot].fds) {
         for (int f = 0; f < MAX_FDS; f++) {
             if (tasks[slot].fds[f].used && tasks[slot].fds[f].kind == 2 &&
@@ -7390,6 +7476,7 @@ struct user_netinfo {
     u32 rx_pkts;
     u8  mac[6];
     u8  pad[2];
+    u32 reserved;
 };
 
 struct user_udp_req {
@@ -7401,6 +7488,7 @@ struct user_udp_req {
     u32 rx_ptr;
     u32 rx_cap;
     u32 timeout_ms;
+    u32 pad;
 };
 
 static u8 k_net_tx[1408];
@@ -7672,7 +7760,7 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
                 const u8 *src = (const u8 *)title;
                 u8 *dst = (u8 *)&req;
                 for (u32 i = 0; i < sizeof(req); i++) dst[i] = src[i];
-                if (req.max <= 4096u && (!req.max || user_ptr_ok((u32)req.buf, req.max)))
+                if (req.max <= 4096u && (!req.max || user_ptr_writable((u32)req.buf, req.max)))
                     SYS_RET(frame) = (u32)gui_clip_get(req.buf, req.max);
                 else
                     SYS_RET(frame) = 0xFFFFFFFFu;
@@ -8167,6 +8255,7 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
                     ui.mac[i] = ni.mac[i];
                 ui.pad[0] = 0;
                 ui.pad[1] = 0;
+                ui.reserved = 0u;
                 for (i = 0; i < sizeof(ui); i++)
                     ((u8 *)out)[i] = ((u8 *)&ui)[i];
                 SYS_RET(frame) = 0;
@@ -8179,10 +8268,19 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
             u32 timeout_ms = SYS_ARG3(frame);
             unsigned int rtt = 0;
             int ok;
-            __asm__ __volatile__("sti");
-            ok = net_ping(dst_ip, timeout_ms, &rtt);
-            __asm__ __volatile__("cli");
-            SYS_RET(frame) = ok ? rtt : 0xFFFFFFFFu;
+            if (timeout_ms == 0u)
+                timeout_ms = 2000u;
+            if (timeout_ms > 10000u)
+                timeout_ms = 10000u;
+            if (!kernel_net_lock()) {
+                SYS_RET(frame) = 0xFFFFFFFFu;
+            } else {
+                __asm__ __volatile__("sti");
+                ok = net_ping(dst_ip, timeout_ms, &rtt);
+                __asm__ __volatile__("cli");
+                kernel_net_unlock();
+                SYS_RET(frame) = ok ? rtt : 0xFFFFFFFFu;
+            }
         } else if (op == 2) {
             /* NET_OP_SET_CFG: ECX = const u32 cfg[3] = {ip, gateway, netmask}. */
             u32 cfg = SYS_ARG2(frame);
@@ -8190,8 +8288,14 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
                 u32 c0 = ((const u32 *)cfg)[0];
                 u32 c1 = ((const u32 *)cfg)[1];
                 u32 c2 = ((const u32 *)cfg)[2];
-                int r = net_set_cfg(c0, c1, c2);
-                SYS_RET(frame) = (r == 0) ? 0u : 0xFFFFFFFFu;
+                int r;
+                if (!kernel_net_lock()) {
+                    SYS_RET(frame) = 0xFFFFFFFFu;
+                } else {
+                    r = net_set_cfg(c0, c1, c2);
+                    kernel_net_unlock();
+                    SYS_RET(frame) = (r == 0) ? 0u : 0xFFFFFFFFu;
+                }
             } else {
                 SYS_RET(frame) = 0xFFFFFFFFu;
             }
@@ -8204,26 +8308,36 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
                 for (i = 0; i < sizeof(req); i++)
                     ((u8 *)&req)[i] = ((u8 *)reqp)[i];
                 if (req.tx_len <= 1400u &&
-                    user_ptr_ok(req.tx_ptr, req.tx_len) &&
-                    user_ptr_writable(req.rx_ptr, req.rx_cap)) {
-                    int n;
-                    for (i = 0; i < req.tx_len; i++)
-                        k_net_tx[i] = ((u8 *)req.tx_ptr)[i];
-                    __asm__ __volatile__("sti");
-                    n = net_udp_exchange(req.dst_ip, req.src_port, req.dst_port,
-                                         k_net_tx, req.tx_len,
-                                         k_net_rx, sizeof(k_net_rx),
-                                         req.timeout_ms);
-                    __asm__ __volatile__("cli");
-                    if (n < 0) {
+                    (!req.tx_len || user_ptr_ok(req.tx_ptr, req.tx_len)) &&
+                    (!req.rx_cap || user_ptr_writable(req.rx_ptr, req.rx_cap))) {
+                    u32 tmo = req.timeout_ms;
+                    if (tmo == 0u)
+                        tmo = 2000u;
+                    if (tmo > 10000u)
+                        tmo = 10000u;
+                    if (!kernel_net_lock()) {
                         SYS_RET(frame) = 0xFFFFFFFFu;
                     } else {
-                        u32 m = (u32)n;
-                        if (m > req.rx_cap)
-                            m = req.rx_cap;
-                        for (i = 0; i < m; i++)
-                            ((u8 *)req.rx_ptr)[i] = k_net_rx[i];
-                        SYS_RET(frame) = m;
+                        int n;
+                        for (i = 0; i < req.tx_len; i++)
+                            k_net_tx[i] = ((u8 *)req.tx_ptr)[i];
+                        __asm__ __volatile__("sti");
+                        n = net_udp_exchange(req.dst_ip, req.src_port, req.dst_port,
+                                             k_net_tx, req.tx_len,
+                                             k_net_rx, sizeof(k_net_rx),
+                                             tmo);
+                        __asm__ __volatile__("cli");
+                        if (n < 0) {
+                            SYS_RET(frame) = 0xFFFFFFFFu;
+                        } else {
+                            u32 m = (u32)n;
+                            if (m > req.rx_cap)
+                                m = req.rx_cap;
+                            for (i = 0; i < m; i++)
+                                ((u8 *)req.rx_ptr)[i] = k_net_rx[i];
+                            SYS_RET(frame) = m;
+                        }
+                        kernel_net_unlock();
                     }
                 } else {
                     SYS_RET(frame) = 0xFFFFFFFFu;
@@ -8350,6 +8464,8 @@ void kmain(void) {
         task_reap_done();
         gui_shell_poll();
         kernel_keyboard_led_poll();
+        if (net_lock_owner < 0)
+            net_poll_once(16u);
         if (autoexec_pending && (int)(ticks - autoexec_at) >= 0) {
             autoexec_pending = 0;
             if (ctrl_seen || ctrl_down)

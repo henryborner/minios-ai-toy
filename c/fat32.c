@@ -713,13 +713,22 @@ int fat32_flush(void) {
     return blk_flush();
 }
 
+static u32 fat32_clus_to_kb(u32 clus, u32 spc) {
+    if (spc >= 2u) {
+        u32 kb_per_clus = spc >> 1u;
+        if (clus > 0xFFFFFFFFu / kb_per_clus)
+            return 0xFFFFFFFFu;
+        return clus * kb_per_clus;
+    }
+    return clus >> 1u;
+}
+
 int fat32_statfs(struct fat32_statfs *out) {
     if (!f32.mounted || !out)
         return -1;
-    u32 sec_per_kb_shift = 1u; /* 512 B = 1/2 KB */
-    out->total_kb = (f32.total_clus * f32.spc) >> sec_per_kb_shift;
+    out->total_kb = fat32_clus_to_kb(f32.total_clus, f32.spc);
     out->free_kb = (f32.free_clus != 0xFFFFFFFFu)
-                       ? ((f32.free_clus * f32.spc) >> sec_per_kb_shift)
+                       ? fat32_clus_to_kb(f32.free_clus, f32.spc)
                        : 0u;
     out->cluster_bytes = f32.clus_bytes;
     copy_bytes(out->label, f32.label, 16u);
@@ -1611,26 +1620,39 @@ int fat32_rename(const char *old_path, const char *new_path) {
     u8 exist_de[32];
     u32 exist_lba = 0u;
     u16 exist_off = 0u;
+    int has_other_exist = 0;
     if (dir_find(dst_parent, s_dst_comp, exist_de, &exist_lba, &exist_off, 0, 0)) {
         if (exist_lba != old_loc.dir_lba || exist_off != old_loc.dir_off) {
             if ((exist_de[11] & 0x10u) || old_loc.is_dir)
                 return -1;
-            u32 eclus = de_first_clus(exist_de);
-            if (eclus >= 2u && !fat_free_chain(eclus))
-                return -1;
-            if (!dir_delete_slot(dst_parent, exist_lba, exist_off, exist_de))
-                return -1;
+            has_other_exist = 1;
         }
     }
 
-    if (!dir_delete_slot(old_loc.parent_clus, old_loc.dir_lba, old_loc.dir_off,
-                         old_name11))
-        return -1;
-
+    /* Write new directory entry FIRST so disk-full / write error never loses source. */
     u32 nlba = 0u;
     u16 noff = 0u;
     if (!dir_write_entry(dst_parent, s_dst_comp, old_de, &nlba, &noff))
         return -1;
+
+    if (!dir_delete_slot(old_loc.parent_clus, old_loc.dir_lba, old_loc.dir_off,
+                         old_name11)) {
+        const u8 *nsec = sec_read(nlba);
+        if (nsec) {
+            u8 new_name11[11];
+            copy_bytes(new_name11, nsec + noff, 11u);
+            (void)dir_delete_slot(dst_parent, nlba, noff, new_name11);
+        }
+        return -1;
+    }
+
+    if (has_other_exist) {
+        u32 eclus = de_first_clus(exist_de);
+        if (!dir_delete_slot(dst_parent, exist_lba, exist_off, exist_de))
+            return -1;
+        if (eclus >= 2u && !fat_free_chain(eclus))
+            return -1;
+    }
 
     int cross = (old_loc.parent_clus != dst_parent);
     if (cross && old_loc.is_dir && fat_valid_clus(old_loc.first_clus)) {

@@ -3,6 +3,9 @@
 #include "e1000.h"
 #include "pci.h"
 
+extern unsigned int kernel_ticks(void);
+extern void kernel_net_idle(void);
+
 #define NET_ETH_ARP 0x0806u
 #define NET_ETH_IP  0x0800u
 #define NET_IP_ICMP 1u
@@ -192,18 +195,36 @@ static int net_emit_ip(const unsigned char *dst_mac, unsigned int src_ip,
     return e1000_send(o, 34u + dlen);
 }
 
+static unsigned int net_ms_to_ticks(unsigned int ms)
+{
+    unsigned int t;
+    if (ms == 0u) return 1u;
+    if (ms > 10000u) ms = 10000u;
+    t = (ms + 9u) / 10u;
+    return t ? t : 1u;
+}
+
 static int net_arp_resolve(unsigned int ip, unsigned int timeout_ms, unsigned char *out_mac)
 {
     unsigned int t0;
     unsigned int len;
+    unsigned int wait_ticks = net_ms_to_ticks(timeout_ms);
+    unsigned int idle_spins = 0u;
     if (net_arp_lookup(ip, out_mac)) return 1;
     net_arp_send_req(ip);
     t0 = kernel_ticks();
-    while ((kernel_ticks() - t0) < timeout_ms) {
+    while ((kernel_ticks() - t0) < wait_ticks) {
         len = (unsigned int)e1000_recv(net_rx_buf, NET_FRAME_MAX);
         if (len != 0u) {
+            idle_spins = 0u;
             net_dispatch(net_rx_buf, len);
             if (net_arp_lookup(ip, out_mac)) return 1;
+        } else {
+            idle_spins++;
+            if (idle_spins >= 64u) {
+                idle_spins = 0u;
+                kernel_net_idle();
+            }
         }
     }
     return 0;
@@ -327,10 +348,14 @@ int net_ping(unsigned int dst_ip, unsigned int timeout_ms, unsigned int *out_rtt
     unsigned int t0;
     unsigned int len;
     unsigned int i;
+    unsigned int arp_ms;
+    unsigned int wait_ticks;
+    unsigned int idle_spins;
 
     if (net_present == 0u) return 0;
     nh = net_next_hop(dst_ip);
-    if (!net_arp_resolve(nh, 1000u, mac)) return 0;
+    arp_ms = (timeout_ms > 0u && timeout_ms < 1000u) ? timeout_ms : 1000u;
+    if (!net_arp_resolve(nh, arp_ms, mac)) return 0;
 
     id = kernel_ticks() & 0xFFFFu;
     net_ping_seq++;
@@ -347,10 +372,20 @@ int net_ping(unsigned int dst_ip, unsigned int timeout_ms, unsigned int *out_rtt
 
     (void)net_emit_ip(mac, net_ip, dst_ip, NET_IP_ICMP, net_scratch, 24u);
     t0 = kernel_ticks();
+    wait_ticks = net_ms_to_ticks(timeout_ms);
+    idle_spins = 0u;
 
-    while ((kernel_ticks() - t0) < timeout_ms) {
+    while ((kernel_ticks() - t0) < wait_ticks) {
         len = (unsigned int)e1000_recv(net_rx_buf, NET_FRAME_MAX);
-        if (len == 0u) continue;
+        if (len == 0u) {
+            idle_spins++;
+            if (idle_spins >= 64u) {
+                idle_spins = 0u;
+                kernel_net_idle();
+            }
+            continue;
+        }
+        idle_spins = 0u;
         net_dispatch(net_rx_buf, len);
         if (net_check_ping_reply(net_rx_buf, len, dst_ip, id, seq)) {
             if (out_rtt_ms != (unsigned int *)0) {
@@ -371,11 +406,15 @@ int net_udp_exchange(unsigned int dst_ip, unsigned short src_port, unsigned shor
     unsigned int t0;
     unsigned int ulen;
     unsigned int i;
+    unsigned int arp_ms;
+    unsigned int wait_ticks;
+    unsigned int idle_spins;
 
     if (net_present == 0u) return -1;
     if (tx_len > 1400u) return -1;
     nh = net_next_hop(dst_ip);
-    if (!net_arp_resolve(nh, 1000u, mac)) return -1;
+    arp_ms = (timeout_ms > 0u && timeout_ms < 1000u) ? timeout_ms : 1000u;
+    if (!net_arp_resolve(nh, arp_ms, mac)) return -1;
 
     ulen = 8u + tx_len;
     net_wr16(net_udp_buf + 0, (unsigned int)src_port);
@@ -386,8 +425,10 @@ int net_udp_exchange(unsigned int dst_ip, unsigned short src_port, unsigned shor
 
     (void)net_emit_ip(mac, net_ip, dst_ip, NET_IP_UDP, net_udp_buf, ulen);
     t0 = kernel_ticks();
+    wait_ticks = net_ms_to_ticks(timeout_ms);
+    idle_spins = 0u;
 
-    while ((kernel_ticks() - t0) < timeout_ms) {
+    while ((kernel_ticks() - t0) < wait_ticks) {
         const unsigned char *ip;
         const unsigned char *udp;
         unsigned int len;
@@ -398,7 +439,15 @@ int net_udp_exchange(unsigned int dst_ip, unsigned short src_port, unsigned shor
         unsigned int dlen;
 
         len = (unsigned int)e1000_recv(net_rx_buf, NET_FRAME_MAX);
-        if (len == 0u) continue;
+        if (len == 0u) {
+            idle_spins++;
+            if (idle_spins >= 64u) {
+                idle_spins = 0u;
+                kernel_net_idle();
+            }
+            continue;
+        }
+        idle_spins = 0u;
         net_dispatch(net_rx_buf, len);
         if (len < 42u) continue;
         if (net_rd16(net_rx_buf + 12) != NET_ETH_IP) continue;
@@ -413,7 +462,9 @@ int net_udp_exchange(unsigned int dst_ip, unsigned short src_port, unsigned shor
         if (tot < ihl + 8u) continue;
         if (ip[9] != NET_IP_UDP) continue;
         if (net_rd32(ip + 12) != dst_ip) continue;
+        if (net_rd32(ip + 16) != net_ip) continue;
         udp = ip + ihl;
+        if (dst_port != 0u && net_rd16(udp + 0) != (unsigned int)dst_port) continue;
         if (net_rd16(udp + 2) != (unsigned int)src_port) continue;
         rlen = net_rd16(udp + 4);
         if (rlen < 8u) continue;
@@ -472,11 +523,15 @@ int net_set_cfg(unsigned int ip, unsigned int gateway, unsigned int netmask)
     return 0;
 }
 
-void net_poll_once(void)
+void net_poll_once(unsigned int max_pkts)
 {
     unsigned int len;
+    unsigned int n;
+
+    if (net_present == 0u) return;
+    if (max_pkts == 0u) max_pkts = 16u;
     net_link = e1000_link_up() ? 1u : 0u;
-    for (;;) {
+    for (n = 0u; n < max_pkts; n++) {
         len = (unsigned int)e1000_recv(net_rx_buf, NET_FRAME_MAX);
         if (len == 0u) break;
         net_dispatch(net_rx_buf, len);

@@ -53,6 +53,7 @@
 #define SYS_RMDIR        42
 #define SYS_READDIR_PATH 43
 #define SYS_DISK_INFO    44
+#define SYS_NET          45
 
 #define MINIOS_PIPE_RESET       0
 #define MINIOS_PIPE_WRITE       1

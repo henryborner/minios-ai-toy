@@ -255,4 +255,39 @@ int minios_canvas_set_title(const char *title);
 int minios_clip_set(const char *buf, uint32_t len);
 int minios_clip_get(char *buf, uint32_t max);
 
+/* ---- Network (SYS_NET) ---- */
+#define MINIOS_SYS_NET 45u
+#define MINIOS_NET_OP_INFO    (0u)
+#define MINIOS_NET_OP_PING    (1u)
+#define MINIOS_NET_OP_SET_CFG (2u)
+#define MINIOS_NET_OP_UDP     (3u)
+
+#ifndef MINIOS_NET_DEFINED
+#define MINIOS_NET_DEFINED
+struct minios_netinfo {
+    uint32_t present;
+    uint32_t link_up;
+    uint32_t ip;        /* host order: (a<<24)|(b<<16)|(c<<8)|d */
+    uint32_t gateway;
+    uint32_t netmask;
+    uint32_t tx_pkts;
+    uint32_t rx_pkts;
+    uint8_t  mac[6];
+    uint8_t  pad[2];
+    uint32_t reserved;  /* keep sizeof == 40 */
+};
+
+struct minios_udp_req {
+    uint32_t dst_ip;
+    uint16_t src_port;
+    uint16_t dst_port;
+    uint32_t tx_ptr;
+    uint32_t tx_len;
+    uint32_t rx_ptr;
+    uint32_t rx_cap;
+    uint32_t timeout_ms;
+    uint32_t pad;       /* keep sizeof == 32 */
+};
+#endif
+
 #endif /* MINIOS_RT_MINIOS_H */

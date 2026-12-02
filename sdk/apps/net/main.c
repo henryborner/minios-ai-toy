@@ -5,50 +5,21 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <string.h>
+#include <minios.h>
 
-/* SYS_NET = 45: EAX=45, EBX=op, ECX=arg1, EDX=arg2, ret in EAX. */
+/* SYS_NET: EAX=MINIOS_SYS_NET, EBX=op, ECX=arg1, EDX=arg2, ret in EAX. */
 static inline uint32_t sys_net3(uint32_t op, uint32_t a2, uint32_t a3)
 {
     uint32_t ret;
     __asm__ __volatile__("int $0x80"
                          : "=a"(ret)
-                         : "a"(45u), "b"(op), "c"(a2), "d"(a3)
+                         : "a"(MINIOS_SYS_NET), "b"(op), "c"(a2), "d"(a3)
                          : "memory", "cc");
     return ret;
 }
 
-#define NET_OP_INFO    0u
-#define NET_OP_PING    1u
-#define NET_OP_SET_CFG 2u
-#define NET_OP_UDP     3u
-
-struct user_netinfo {
-    uint32_t present;
-    uint32_t link_up;
-    uint32_t ip;        /* host order: (a<<24)|(b<<16)|(c<<8)|d */
-    uint32_t gateway;
-    uint32_t netmask;
-    uint32_t tx_pkts;
-    uint32_t rx_pkts;
-    uint8_t  mac[6];
-    uint8_t  pad[2];
-    uint32_t reserved;  /* keep sizeof == 40 */
-};
-
-struct user_udp_req {
-    uint32_t dst_ip;
-    uint16_t src_port;
-    uint16_t dst_port;
-    uint32_t tx_ptr;
-    uint32_t tx_len;
-    uint32_t rx_ptr;
-    uint32_t rx_cap;
-    uint32_t timeout_ms;
-    uint32_t pad;       /* keep sizeof == 32 */
-};
-
-typedef char netinfo_size_check[(sizeof(struct user_netinfo) == 40u) ? 1 : -1];
-typedef char udp_req_size_check[(sizeof(struct user_udp_req) == 32u) ? 1 : -1];
+typedef char netinfo_size_check[(sizeof(struct minios_netinfo) == 40u) ? 1 : -1];
+typedef char udp_req_size_check[(sizeof(struct minios_udp_req) == 32u) ? 1 : -1];
 
 static int parse_ip(const char *s, uint32_t *out)
 {
@@ -119,11 +90,11 @@ static void print_ip(uint32_t ip)
 
 static int cmd_info(void)
 {
-    struct user_netinfo info;
+    struct minios_netinfo info;
     uint32_t r;
 
     memset(&info, 0, sizeof(info));
-    r = sys_net3(NET_OP_INFO, (uint32_t)&info, 0u);
+    r = sys_net3(MINIOS_NET_OP_INFO, (uint32_t)&info, 0u);
     if (r == 0xFFFFFFFFu) {
         printf("net info: syscall failed\n");
         return 1;
@@ -174,7 +145,7 @@ static int cmd_ping(const char *ip_s, const char *count_s, int have_count)
         count = 3u;
 
     for (i = 0u; i < count; i++) {
-        uint32_t r = sys_net3(NET_OP_PING, dst, 2000u);
+        uint32_t r = sys_net3(MINIOS_NET_OP_PING, dst, 2000u);
         sent++;
         if (r != 0xFFFFFFFFu) {
             recv++;
@@ -193,7 +164,7 @@ static int cmd_ping(const char *ip_s, const char *count_s, int have_count)
 
 static int cmd_udp(const char *ip_s, const char *port_s, const char *msg)
 {
-    struct user_udp_req req;
+    struct minios_udp_req req;
     uint32_t dst;
     uint32_t port;
     char rxbuf[1401];
@@ -223,7 +194,7 @@ static int cmd_udp(const char *ip_s, const char *port_s, const char *msg)
     req.rx_cap = (uint32_t)(sizeof(rxbuf) - 1u);
     req.timeout_ms = 2000u;
 
-    r = sys_net3(NET_OP_UDP, (uint32_t)&req, 0u);
+    r = sys_net3(MINIOS_NET_OP_UDP, (uint32_t)&req, 0u);
     if (r == 0xFFFFFFFFu) {
         printf("UDP timeout\n");
         return 1;
@@ -253,7 +224,7 @@ static int cmd_ip(const char *ip_s, const char *gw_s, const char *mask_s, int ha
         printf("net ip: bad netmask\n");
         return 2;
     }
-    r = sys_net3(NET_OP_SET_CFG, (uint32_t)cfg, 0u);
+    r = sys_net3(MINIOS_NET_OP_SET_CFG, (uint32_t)cfg, 0u);
     if (r == 0xFFFFFFFFu) {
         printf("net ip: configuration failed\n");
         return 1;

@@ -955,7 +955,8 @@ static void paste_clipboard(void) {
             strcpy(g_status, "Folder move requires the same drive");
             return;
         }
-        if (strncmp(g_cwd, g_clip_path, pl) == 0) {
+        if (strncmp(g_cwd, g_clip_path, (size_t)pl) == 0 &&
+            (g_cwd[pl] == '\0' || g_cwd[pl] == '/')) {
             strcpy(g_status, "Cannot move a folder into itself");
             return;
         }
@@ -2014,15 +2015,23 @@ int main(int argc, char **argv) {
         if (minios_disk_info(&di) == 0 && di.mounted) {
             g_drive = 1;
             int pi = 0;
-            const char *sp = argv[1];
-            while (*sp && pi < (int)sizeof(g_cwd) - 1) {
-                char c = *sp++;
-                if (c == '\\') c = '/';
-                if (c >= 'a' && c <= 'z') c = (char)(c - 32);
-                g_cwd[pi++] = c;
+            const char *sp = argv[1] + 2;
+            g_cwd[pi++] = 'D';
+            g_cwd[pi++] = ':';
+            if (*sp == '\0') {
+                g_cwd[pi++] = '/';
+            } else {
+                if (*sp != '/' && *sp != '\\')
+                    g_cwd[pi++] = '/';
+                while (*sp && pi < (int)sizeof(g_cwd) - 1) {
+                    char c = *sp++;
+                    if (c == '\\') c = '/';
+                    g_cwd[pi++] = c;
+                }
             }
+            while (pi > 3 && g_cwd[pi - 1] == '/')
+                pi--;
             g_cwd[pi] = '\0';
-            if (strcmp(g_cwd, "D:") == 0) strcpy(g_cwd, "D:/");
         }
     }
     reload_files(NULL);

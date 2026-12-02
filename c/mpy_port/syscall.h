@@ -47,6 +47,7 @@
 #define SYS_RMDIR        42
 #define SYS_READDIR_PATH 43
 #define SYS_DISK_INFO    44
+#define SYS_NET          45
 
 struct minios_taskinfo {
     uint32_t pid;

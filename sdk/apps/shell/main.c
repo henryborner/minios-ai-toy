@@ -1514,13 +1514,19 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         /* The kernel Files window was replaced by FILES.MEX.  Spawn it
          * directly: calling minios_open_win(0) would shell-exec "files"
          * again and recurse through this builtin. */
-        const char *fargv[1] = { "FILES.MEX" };
+        const char *fargv[MINIOS_SPAWN_ARGS_MAX];
+        int fargc = 0;
+        fargv[fargc++] = "FILES.MEX";
+        for (int i = 1; i < argc && fargc < MINIOS_SPAWN_ARGS_MAX; i++)
+            fargv[fargc++] = argv[i];
         struct minios_spawn_req req;
         memset(&req, 0, sizeof(req));
         req.name = "FILES.MEX";
         req.argv = fargv;
-        req.argc = 1;
+        req.argc = (uint32_t)fargc;
         req.console_id = -1;
+        req.pipe_in = -1;
+        req.pipe_out = -1;
         int pid = minios_spawn_ex(&req);
         sink_puts(out, pid >= 0 ? "Files opened.\n" : "Files failed to start.\n");
         return 0;

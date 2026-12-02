@@ -556,7 +556,7 @@ void xhci_msc_get_info(struct xhci_msc_info *out) {
 
 int xhci_msc_read_sector(unsigned int lba, unsigned char *dst) {
     u8 cdb[10];
-    if (!xhci_msc.present || !dst)
+    if (!xhci_msc.present || !dst || lba >= xhci_msc.sectors)
         return 0;
     xhci_memzero(cdb, 10u);
     cdb[0] = 0x28u;                  /* READ(10) */
@@ -574,7 +574,7 @@ int xhci_msc_read_sector(unsigned int lba, unsigned char *dst) {
 
 int xhci_msc_write_sector(unsigned int lba, const unsigned char *src) {
     u8 cdb[10];
-    if (!xhci_msc.present || !src)
+    if (!xhci_msc.present || !src || lba >= xhci_msc.sectors)
         return 0;
     xhci_memcpy(xhci_core_virt + CORE_OFF_MSC_DATA, src, 512u);
     xhci_memzero(cdb, 10u);

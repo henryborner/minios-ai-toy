@@ -4004,7 +4004,7 @@ int gui_canvas_cmd(const struct gui_canvas_cmd *cmd) {
         canvas_circle((int)cmd->x, (int)cmd->y, (int)cmd->w,
                       cmd->color, (int)cmd->h);
     } else if (cmd->op == 9) {
-        if (!cmd->text || (cmd->len % 20) != 0)
+        if (!cmd->text || cmd->len > 10240u || (cmd->len % 20u) != 0u)
             return -1;
         const u8 *p = (const u8 *)cmd->text;
         for (u32 i = 0; i < cmd->len; i += 20) {
@@ -4013,7 +4013,8 @@ int gui_canvas_cmd(const struct gui_canvas_cmd *cmd) {
             int rr = (int)(p[8] | (p[9] << 8) | (p[10] << 16) | (p[11] << 24));
             u32 col = (u32)p[12] | ((u32)p[13] << 8) | ((u32)p[14] << 16) | ((u32)p[15] << 24);
             int fill = (int)(p[16] | (p[17] << 8) | (p[18] << 16) | (p[19] << 24));
-            canvas_circle(cx, cy, rr, col, fill);
+            if (rr >= 0 && rr <= 2048)
+                canvas_circle(cx, cy, rr, col, fill);
             p += 20;
         }
     } else if (cmd->op == 7) {

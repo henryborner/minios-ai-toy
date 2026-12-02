@@ -23,6 +23,7 @@ static int g_w = 540;
 static int g_h = 360;
 static int g_mx = -1;
 static int g_my = -1;
+static int g_hover = -1;
 static int g_tab = 0;        /* 0=Appearance 1=System 2=Keyboard 3=Storage */
 static int g_desk_theme = 0; /* 0=Slate 1=Dark 2=Light 3=Classic */
 static int g_term_dark = 1;
@@ -77,6 +78,17 @@ static void fmt_mem_kb(char *buf, uint32_t kb) {
         strcpy(buf, nbuf); strcat(buf, " MB");
     } else {
         fmt_u32(nbuf, kb);
+        strcpy(buf, nbuf); strcat(buf, " KB");
+    }
+}
+
+static void fmt_mem_frames(char *buf, uint32_t frames) {
+    char nbuf[16];
+    if (frames >= 2560u) {
+        fmt_u32(nbuf, frames >> 8);
+        strcpy(buf, nbuf); strcat(buf, " MB");
+    } else {
+        fmt_u32(nbuf, frames << 2);
         strcpy(buf, nbuf); strcat(buf, " KB");
     }
 }
@@ -221,7 +233,7 @@ static void draw_system(int cx, int cy, int cw) {
 
     uint32_t used_fr = si.total_frames > si.free_frames
                            ? (si.total_frames - si.free_frames) : 0;
-    fmt_mem_kb(n1, used_fr * 4u); fmt_mem_kb(n2, si.total_frames * 4u);
+    fmt_mem_frames(n1, used_fr); fmt_mem_frames(n2, si.total_frames);
     strcpy(line, n1); strcat(line, " / "); strcat(line, n2); strcat(line, " used");
     ui_text_clip(cx + 12, c2_y + 32, line, cw - 24, ui_pri());
     ui_progress_bar(cx + 12, c2_y + 48, cw - 24, 14, used_fr,
@@ -264,7 +276,7 @@ static void draw_storage(int cx, int cy, int cw) {
     }
 
     /* Card 1: C: MiniFS & SaveFS (cy .. cy+96) */
-    int c1_h = 96;
+    int c1_h = 100;
     ui_panel(cx, cy, cw, c1_h);
     ui_panel_header(cx, cy, cw, "C: MiniFS & SaveFS");
 
@@ -285,7 +297,7 @@ static void draw_storage(int cx, int cy, int cw) {
 
     /* Card 2: D: FAT32 Volume (c2_y .. c2_y+110) */
     int c2_y = cy + 106;
-    int c2_h = 110;
+    int c2_h = 108;
     struct minios_diskinfo di;
     memset(&di, 0, sizeof(di));
     minios_disk_info(&di);
@@ -309,24 +321,24 @@ static void draw_storage(int cx, int cy, int cw) {
                         di.total_kb ? di.total_kb : 1u, ui_accent());
 
         int b2x = cx + 12, b2y = c2_y + 78;
-        ui_button(b2x, b2y, 136, 24, "Open D: in Files", 0,
-                  ui_hit(g_mx, g_my, b2x, b2y, 136, 24));
+        ui_button(b2x, b2y, 136, 22, "Open D: in Files", 0,
+                  ui_hit(g_mx, g_my, b2x, b2y, 136, 22));
     } else {
-        ui_text_clip(cx + 12, c2_y + 32, "No FAT32 drive mounted (IDE/AHCI/NVMe)",
+        ui_text_clip(cx + 12, c2_y + 32, "No FAT32 drive mounted (IDE/AHCI/NVMe/USB)",
                      cw - 24, ui_sec());
     }
 
     /* Card 3: About MiniOS 2.0 (c3_y .. c3_y+92) */
-    int c3_y = c2_y + 116;
-    int c3_h = 92;
+    int c3_y = c2_y + 114;
+    int c3_h = 98;
     ui_panel(cx, c3_y, cw, c3_h);
     ui_panel_header(cx, c3_y, cw, "About MiniOS 2.0");
-    draw_m_logo(cx + 14, c3_y + 34, ui_accent());
-    ui_text_clip(cx + 36, c3_y + 32, "MiniOS 2.0 (32-bit Ring 3)", cw - 48, ui_pri());
-    ui_text_clip(cx + 36, c3_y + 48, "Floppy / Hybrid ISO / 64-bit UEFI |",
+    draw_m_logo(cx + 14, c3_y + 32, ui_accent());
+    ui_text_clip(cx + 36, c3_y + 30, "MiniOS 2.0 (32-bit Ring 3)", cw - 48, ui_pri());
+    ui_text_clip(cx + 36, c3_y + 46, "Floppy / Hybrid ISO / 64-bit UEFI",
                  cw - 48, ui_sec());
-    ui_text_clip(cx + 36, c3_y + 62, "IDE/AHCI/NVMe/xHCI", cw - 48, ui_sec());
-    ui_text_clip(cx + 14, c3_y + 76, "1.44 MB Floppy | MIT | (c) 2026",
+    ui_text_clip(cx + 36, c3_y + 62, "IDE / AHCI / NVMe / USB xHCI / e1000", cw - 48, ui_sec());
+    ui_text_clip(cx + 14, c3_y + 78, "1.44 MB Floppy | MIT | (c) 2026",
                  cw - 28, ui_sec());
 }
 
@@ -347,6 +359,45 @@ static void render(void) {
 
     ui_statusbar(NAV_W, g_h - 24, g_w - NAV_W, 24, g_status);
     minios_canvas_present();
+}
+
+static int calc_hover(int mx, int my) {
+    for (int i = 0; i < NAV_COUNT; i++) {
+        int ny = 46 + i * 32;
+        if (ui_hit(mx, my, 6, ny, NAV_W - 13, 28)) return i;
+    }
+
+    int cx = NAV_W + 14, cy = 10;
+    int cw = g_w - NAV_W - 28;
+    if (cw < 160) cw = 160;
+
+    if (g_tab == 0) {
+        int gap = 6;
+        int tw = (cw - 24 - gap * 3) / 4;
+        int ty = cy + 32;
+        for (int i = 0; i < 4; i++) {
+            int tx = cx + 12 + i * (tw + gap);
+            if (ui_hit(mx, my, tx, ty, tw, 84)) return 10 + i;
+        }
+        int by = cy + 128 + 10 + 48;
+        if (ui_hit(mx, my, cx + 12, by, 112, 28)) return 14;
+        if (ui_hit(mx, my, cx + 12 + 122, by, 112, 28)) return 15;
+    } else if (g_tab == 1) {
+        int by = cy + 132 + 10 + 70;
+        if (ui_hit(mx, my, cx + 12, by, 148, 28)) return 20;
+    } else if (g_tab == 2) {
+        int bw = (cw - 34) / 2;
+        for (int i = 0; i < 4; i++) {
+            int bx = cx + 12 + (i & 1) * (bw + 10);
+            int by = cy + 34 + (i >> 1) * 40;
+            if (ui_hit(mx, my, bx, by, bw, 30)) return 30 + i;
+        }
+    } else if (g_tab == 3) {
+        if (ui_hit(mx, my, cx + 12, cy + 74, 116, 20)) return 40;
+        int c2_y = cy + 106;
+        if (ui_hit(mx, my, cx + 12, c2_y + 78, 136, 22)) return 41;
+    }
+    return -1;
 }
 
 static void handle_click(int mx, int my) {
@@ -418,7 +469,7 @@ static void handle_click(int mx, int my) {
             return;
         }
         int c2_y = cy + 106;
-        if (ui_hit(mx, my, cx + 12, c2_y + 78, 136, 24)) {
+        if (ui_hit(mx, my, cx + 12, c2_y + 78, 136, 22)) {
             struct minios_diskinfo di;
             memset(&di, 0, sizeof(di));
             if (minios_disk_info(&di) == 0 && di.mounted) {
@@ -466,14 +517,30 @@ int main(int argc, char **argv) {
         while (minios_canvas_event(&ev) > 0) {
             if (ev.closed || ev.type == 6) { running = 0; break; }
             if (ev.type == 5) { minios_canvas_size(&g_w, &g_h); dirty = 1; }
-            else if (ev.type == 3) { g_mx = ev.x; g_my = ev.y; dirty = 1; }
-            else if (ev.type == 1) { g_mx = ev.x; g_my = ev.y; handle_click(ev.x, ev.y); dirty = 1; }
+            else if (ev.type == 3) {
+                g_mx = ev.x; g_my = ev.y;
+                int nh = calc_hover(ev.x, ev.y);
+                if (nh != g_hover) { g_hover = nh; dirty = 1; }
+            }
+            else if (ev.type == 1) {
+                g_mx = ev.x; g_my = ev.y;
+                if (ev.buttons & 1u) {
+                    handle_click(ev.x, ev.y);
+                    g_hover = calc_hover(ev.x, ev.y);
+                    dirty = 1;
+                }
+            }
             else if (ev.type == 4) {
                 uint32_t k = ev.key;
                 if (k == 27 || k == 'q' || k == 'Q') { running = 0; break; }
                 else if (k == 'c' || k == 'C') { g_tab = 0; minios_kdiag("theme retro"); g_term_dark = 0; strcpy(g_status, "Theme: Classic"); dirty = 1; }
                 else if (k == 'd' || k == 'D') { g_tab = 0; minios_kdiag("theme midnight"); g_term_dark = 1; strcpy(g_status, "Theme: Dark"); dirty = 1; }
-                else if (k >= '1' && k <= '4') { g_tab = (int)(k - '1'); dirty = 1; }
+                else if (k >= '1' && k <= '4') {
+                    g_tab = (int)(k - '1');
+                    strcpy(g_status, k_nav[g_tab]);
+                    g_hover = calc_hover(g_mx, g_my);
+                    dirty = 1;
+                }
             }
         }
         uint32_t now = minios_ticks_ms();

@@ -10,7 +10,7 @@ struct net_info {
 void net_init(void);
 void net_get_info(struct net_info *out);
 int  net_set_cfg(unsigned int ip, unsigned int gateway, unsigned int netmask);
-void net_poll_once(void);
+void net_poll_once(unsigned int max_pkts);
 int  net_ping(unsigned int dst_ip, unsigned int timeout_ms, unsigned int *out_rtt_ms);
 int  net_udp_exchange(unsigned int dst_ip, unsigned short src_port, unsigned short dst_port,
                       const unsigned char *tx, unsigned int tx_len,

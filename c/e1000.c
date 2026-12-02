@@ -144,7 +144,7 @@ static void e1000_log_mac(void)
 {
     const char *hx = "0123456789ABCDEF";
     u32 i;
-    char t[3];
+    char t[4];
     int link = 0;
 
     link = (int)((e1000_rd(E1000_STATUS) & 0x2u) != 0u);
@@ -152,13 +152,36 @@ static void e1000_log_mac(void)
     for (i = 0u; i < 6u; i++) {
         t[0] = hx[(e1000_mac[i] >> 4) & 0x0Fu];
         t[1] = hx[e1000_mac[i] & 0x0Fu];
-        t[2] = (i == 5u) ? '\0' : ':';
+        if (i == 5u) {
+            t[2] = '\0';
+        } else {
+            t[2] = ':';
+            t[3] = '\0';
+        }
         serial_puts(t);
     }
     if (link)
         serial_puts(" link=1\r\n");
     else
         serial_puts(" link=0\r\n");
+}
+
+static int e1000_dev_supported(u16 did)
+{
+    switch (did) {
+    case 0x1000u: case 0x1001u: case 0x1004u: case 0x1008u:
+    case 0x1009u: case 0x100Cu: case 0x100Du: case 0x100Eu:
+    case 0x100Fu: case 0x1010u: case 0x1011u: case 0x1012u:
+    case 0x1013u: case 0x1014u: case 0x1015u: case 0x1016u:
+    case 0x1017u: case 0x1018u: case 0x1019u: case 0x101Au:
+    case 0x101Du: case 0x101Eu: case 0x1026u: case 0x1027u:
+    case 0x1028u: case 0x1075u: case 0x1076u: case 0x1077u:
+    case 0x1078u: case 0x1079u: case 0x107Au: case 0x107Bu:
+    case 0x107Cu:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 int e1000_init(void)
@@ -181,7 +204,7 @@ int e1000_init(void)
     for (idx = 0; idx < 8; idx++) {
         if (!pci_find_class_nth(0x02u, 0x00u, -1, idx, &dev))
             break;
-        if (dev.vendor_id != 0x8086u)
+        if (dev.vendor_id != 0x8086u || !e1000_dev_supported(dev.device_id))
             continue;
         is_io = 0;
         bar = pci_read_bar(&dev, 0, &is_io);
@@ -234,14 +257,13 @@ int e1000_init(void)
     (void)e1000_rd(E1000_ICR);
 
     /* EEPROM fallback, then program the receive address registers. */
-    if (!have_mac) {
+    if (!have_mac)
         e1000_mac_from_eeprom();
-        ral = ((u32)e1000_mac[0]) | ((u32)e1000_mac[1] << 8) |
-              ((u32)e1000_mac[2] << 16) | ((u32)e1000_mac[3] << 24);
-        rah = ((u32)e1000_mac[4]) | ((u32)e1000_mac[5] << 8) | (1u << 31);
-        e1000_wr(E1000_RAL0, ral);
-        e1000_wr(E1000_RAH0, rah);
-    }
+    ral = ((u32)e1000_mac[0]) | ((u32)e1000_mac[1] << 8) |
+          ((u32)e1000_mac[2] << 16) | ((u32)e1000_mac[3] << 24);
+    rah = ((u32)e1000_mac[4]) | ((u32)e1000_mac[5] << 8) | (1u << 31);
+    e1000_wr(E1000_RAL0, ral);
+    e1000_wr(E1000_RAH0, rah);
 
     /* Set Link Up, clear ISOLATE / PHY reset / VLAN modes. */
     ctrl = e1000_rd(E1000_CTRL);
@@ -360,6 +382,8 @@ int e1000_send(const unsigned char *frame, unsigned int len)
         if (spin > 2000000u)
             break;
     }
+    if ((d[3] & 1u) == 0u)
+        return 0;
     e1000_tx_pkts++;
     return 1;
 }
