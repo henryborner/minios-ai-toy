@@ -39,19 +39,19 @@ Refresh with `python tools/codemap.py map`.
 - `L52:ata_wait_not_bsy()` | `L63:ata_wait_ready()` | `L78:ata_probe_one()` | `L148:ata_init()` | `L169:ata_present()`
 - `L173:ata_get_info()` | `L179:ata_setup_lba28()` | `L199:ata_read_sector()` | `L214:ata_write_sector()` | `L228:ata_flush()`
 
-## `c/fat32.c` (1735 lines)
-- `L48:rd16()` | `L52:rd32()` | `L56:wr16()` | `L61:wr32()` | `L68:zero_bytes()`
-- `L74:copy_bytes()` | `L81:eq_bytes()` | `L91:sec_pick_slot()` | `L113:sec_read()` | `L132:sec_prep_zero()`
-- `L145:sec_commit()` | `L155:sec_write_zero()` | `L162:fat_valid_clus()` | `L166:clus_to_lba()` | `L170:fat_get()`
-- `L180:fat_set()` | `L197:fat_alloc()` | `L220:fat_free_chain()` | `L240:dos_datetime()` | `L256:lfn_checksum()`
-- `L263:valid_83_char()` | `L274:up_ascii()` | `L280:str_len_u32()` | `L287:copy_str_cap()` | `L298:valid_lfn_name()`
-- `L329:lfn_name_eq()` | `L341:str_eq_exact()` | `L353:name_is_pure_83()` | `L399:dir_short83_exists()` | `L426:make_unique_short83()`
-- `L497:name_from_83()` | `L515:extract_label11()` | `L524:try_mount_vbr()` | `L621:fat32_mount()` | `L668:fat32_mounted()`
-- `L672:fat32_flush()` | `L688:fat32_statfs()` | `L701:struct dir_loc` | `L712:de_first_clus()` | `L716:de_set_clus()`
-- `L721:de_set_mtime()` | `L1004:dir_is_empty()` | `L1032:strip_hd_prefix()` | `L1042:next_comp()` | `L1141:resolve_path()`
-- `L1206:sync_dirent()` | `L1219:file_clus_at()` | `L1253:fat32_stat()` | `L1264:fat32_open()` | `L1326:fat32_read()`
-- `L1358:fat32_write()` | `L1407:fat32_seek()` | `L1426:fat32_close()` | `L1439:fat32_unlink()` | `L1460:fat32_mkdir()`
-- `L1529:fat32_rmdir()` | `L1552:fat32_rename()`
+## `c/fat32.c` (1763 lines)
+- `L49:rd16()` | `L53:rd32()` | `L57:wr16()` | `L62:wr32()` | `L69:zero_bytes()`
+- `L75:copy_bytes()` | `L82:eq_bytes()` | `L92:sec_pick_slot()` | `L114:sec_flush_slot()` | `L123:sec_flush_all()`
+- `L131:sec_read()` | `L153:sec_prep_zero()` | `L169:sec_commit()` | `L180:sec_write_zero()` | `L187:fat_valid_clus()`
+- `L191:clus_to_lba()` | `L195:fat_get()` | `L205:fat_set()` | `L222:fat_alloc()` | `L245:fat_free_chain()`
+- `L265:dos_datetime()` | `L281:lfn_checksum()` | `L288:valid_83_char()` | `L299:up_ascii()` | `L305:str_len_u32()`
+- `L312:copy_str_cap()` | `L323:valid_lfn_name()` | `L354:lfn_name_eq()` | `L366:str_eq_exact()` | `L378:name_is_pure_83()`
+- `L424:dir_short83_exists()` | `L451:make_unique_short83()` | `L522:name_from_83()` | `L540:extract_label11()` | `L549:try_mount_vbr()`
+- `L646:fat32_mount()` | `L694:fat32_mounted()` | `L698:fat32_flush()` | `L716:fat32_statfs()` | `L729:struct dir_loc`
+- `L740:de_first_clus()` | `L744:de_set_clus()` | `L749:de_set_mtime()` | `L1032:dir_is_empty()` | `L1060:strip_hd_prefix()`
+- `L1070:next_comp()` | `L1169:resolve_path()` | `L1234:sync_dirent()` | `L1247:file_clus_at()` | `L1281:fat32_stat()`
+- `L1292:fat32_open()` | `L1354:fat32_read()` | `L1386:fat32_write()` | `L1435:fat32_seek()` | `L1454:fat32_close()`
+- `L1467:fat32_unlink()` | `L1488:fat32_mkdir()` | `L1557:fat32_rmdir()` | `L1580:fat32_rename()`
 
 ## `c/fdc.c` (367 lines)
 - `L30:inb()` | `L36:outb()` | `L40:fdc_on_irq()` | `L46:fdc_set_hold()` | `L52:fdc_release_hold()`

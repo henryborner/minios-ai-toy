@@ -7,7 +7,7 @@
 
 extern void *kernel_alloc_pages_zero(unsigned int pages);
 
-#define CACHE_SLOTS 16u
+#define CACHE_SLOTS 32u
 
 static struct fat32_state {
     u8 mounted;
@@ -30,6 +30,7 @@ static struct fat32_state {
     u32 cache_lba[CACHE_SLOTS];
     u32 cache_age[CACHE_SLOTS];
     u8 cache_valid[CACHE_SLOTS];
+    u8 cache_dirty[CACHE_SLOTS];
     u32 cache_tick;
 } f32;
 
@@ -110,6 +111,23 @@ static u32 sec_pick_slot(u32 lba, int *out_hit) {
     return victim;
 }
 
+static int sec_flush_slot(u32 idx) {
+    if (idx < CACHE_SLOTS && f32.cache_valid[idx] && f32.cache_dirty[idx]) {
+        if (!ata_write_sector(f32.cache_lba[idx], f32.cache + idx * 512u))
+            return 0;
+        f32.cache_dirty[idx] = 0u;
+    }
+    return 1;
+}
+
+static int sec_flush_all(void) {
+    for (u32 i = 0; i < CACHE_SLOTS; i++) {
+        if (!sec_flush_slot(i))
+            return 0;
+    }
+    return 1;
+}
+
 static u8 *sec_read(u32 lba) {
     if (!f32.cache || lba >= f32.disk_secs)
         return 0;
@@ -119,11 +137,14 @@ static u8 *sec_read(u32 lba) {
         f32.cache_age[s] = ++f32.cache_tick;
         return f32.cache + s * 512u;
     }
+    if (!sec_flush_slot(s))
+        return 0;
     f32.cache_valid[s] = 0u;
     u8 *buf = f32.cache + s * 512u;
     if (!ata_read_sector(lba, buf))
         return 0;
     f32.cache_valid[s] = 1u;
+    f32.cache_dirty[s] = 0u;
     f32.cache_lba[s] = lba;
     f32.cache_age[s] = ++f32.cache_tick;
     return buf;
@@ -134,7 +155,10 @@ static u8 *sec_prep_zero(u32 lba) {
         return 0;
     int hit = 0;
     u32 s = sec_pick_slot(lba, &hit);
+    if (!hit && !sec_flush_slot(s))
+        return 0;
     f32.cache_valid[s] = 1u;
+    f32.cache_dirty[s] = 0u;
     f32.cache_lba[s] = lba;
     f32.cache_age[s] = ++f32.cache_tick;
     u8 *buf = f32.cache + s * 512u;
@@ -149,7 +173,8 @@ static int sec_commit(const u8 *slot_ptr) {
     if (idx >= CACHE_SLOTS || !f32.cache_valid[idx])
         return 0;
     f32.cache_age[idx] = ++f32.cache_tick;
-    return ata_write_sector(f32.cache_lba[idx], f32.cache + idx * 512u);
+    f32.cache_dirty[idx] = 1u;
+    return 1;
 }
 
 static int sec_write_zero(u32 lba) {
@@ -626,12 +651,13 @@ int fat32_mount(void) {
         return 0;
 
     if (!f32.cache) {
-        f32.cache = (u8 *)kernel_alloc_pages_zero(2u);
+        f32.cache = (u8 *)kernel_alloc_pages_zero(4u);
         if (!f32.cache)
             return 0;
     }
     for (u32 i = 0; i < CACHE_SLOTS; i++) {
         f32.cache_valid[i] = 0u;
+        f32.cache_dirty[i] = 0u;
         f32.cache_age[i] = 0u;
     }
     f32.cache_tick = 0u;
@@ -682,6 +708,8 @@ int fat32_flush(void) {
             return 0;
         f32.fsinfo_dirty = 0u;
     }
+    if (!sec_flush_all())
+        return 0;
     return ata_flush();
 }
 
