@@ -581,8 +581,10 @@ static void copy_selected_to_desktop(void) {
     if (ok) {
         strcpy(g_status, "Copied to D:/DESKTOP/");
         strcat(g_status, it->name);
-        if (g_drive == 1 && strcmp(g_cwd, "D:/DESKTOP") == 0)
-            reload_files(it->name);
+        /* No listing refresh is needed: when the current directory *is*
+         * D:/DESKTOP the src==dst guard above has already returned, so the
+         * destination is never the directory being browsed. The desktop
+         * shell picks the new file up through its own 2 s directory poll. */
     } else {
         strcpy(g_status, "Copy to Desktop failed");
     }
@@ -729,19 +731,25 @@ static int desk_load_layout(int *out_theme) {
                 }
             }
         } else if (p[0] == 'F' && p[1] == ' ') {
+            /* "F <name> <col> <row>" - split from the RIGHT so a D:/DESKTOP
+             * entry whose name contains spaces still round-trips. */
             char *q = p + 2;
-            char *sp1 = strchr(q, ' ');
-            if (sp1) {
-                int nlen = (int)(sp1 - q);
-                if (nlen > 0 && nlen < 16) {
-                    char key[16];
-                    memcpy(key, q, (size_t)nlen);
-                    key[nlen] = '\0';
-                    int col = atoi(sp1 + 1);
-                    char *sp2 = strchr(sp1 + 1, ' ');
-                    if (sp2) {
-                        int row = atoi(sp2 + 1);
-                        desk_set_slot(key, col, row);
+            int qn = (int)strlen(q);
+            while (qn > 0 && (q[qn - 1] == '\n' || q[qn - 1] == '\r' ||
+                              q[qn - 1] == ' ' || q[qn - 1] == '\t'))
+                q[--qn] = '\0';
+            char *sp_row = strrchr(q, ' ');
+            if (sp_row) {
+                *sp_row = '\0';
+                char *sp_col = strrchr(q, ' ');
+                if (sp_col) {
+                    *sp_col = '\0';
+                    int nlen = (int)strlen(q);
+                    if (nlen > 0 && nlen < 16) {
+                        char key[16];
+                        memcpy(key, q, (size_t)nlen);
+                        key[nlen] = '\0';
+                        desk_set_slot(key, atoi(sp_col + 1), atoi(sp_row + 1));
                     }
                 }
             }
@@ -776,6 +784,29 @@ static void desk_save_layout(int theme) {
     fclose(fp);
 }
 
+/* Drop saved slots whose key no longer exists on the desktop. Without this
+ * the fixed-size slot table fills up with stale names after enough
+ * create/delete churn and new positions stop being remembered. */
+static void desk_prune_slots(void) {
+    int total = DESK_SYS_COUNT + g_desk_n;
+    int keep = 0;
+    for (int i = 0; i < g_slots_n; i++) {
+        int alive = 0;
+        for (int k = 0; k < total && !alive; k++) {
+            char key[16];
+            desk_item_key(k, key);
+            if (key[0] && strcmp(key, g_slots[i].key) == 0)
+                alive = 1;
+        }
+        if (alive) {
+            if (keep != i)
+                g_slots[keep] = g_slots[i];
+            keep++;
+        }
+    }
+    g_slots_n = keep;
+}
+
 static void desk_assign_slots(int w, int h) {
     int cols = (w - 24) / DESK_STEP_X;
     int rows = (h - 24) / DESK_STEP_Y;
@@ -785,6 +816,8 @@ static void desk_assign_slots(int w, int h) {
     if (rows > 10) rows = 10;
     g_grid_cols = cols;
     g_grid_rows = rows;
+
+    desk_prune_slots();
 
     uint8_t occ[12][10];
     memset(occ, 0, sizeof(occ));
@@ -1103,6 +1136,10 @@ static int run_desktop(void) {
         int tnow = minios_get_theme();
         if (tnow != last_theme) {
             last_theme = tnow;
+            /* Theme changed from anywhere (desktop menu or Settings), so
+             * persist it - otherwise the next desktop start would restore
+             * an older LAYOUT.CFG theme and silently override the choice. */
+            desk_save_layout(tnow);
             need_draw = 1;
         }
 
@@ -1279,7 +1316,8 @@ static int run_desktop(void) {
                 else if (nt == 1) minios_kdiag("theme midnight");
                 else if (nt == 2) minios_kdiag("theme amber");
                 else minios_kdiag("theme retro");
-                desk_save_layout(nt);
+                /* persisted by the theme-change detector in the main loop so
+                 * a theme picked in Settings is saved the same way */
             }
             if (ci >= 0) ui.dirty = 1;
         } else if (ui.open_popup_id == 611) {

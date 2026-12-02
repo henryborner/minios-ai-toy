@@ -344,6 +344,7 @@ static int load_ppm(int report_err) {
     int skip_bytes = (w - copy_w) * 3;
     uint8_t row[MAX_W * 3];
     uint8_t trash[192];
+    int rows_ok = 0;
     for (int y = 0; y < copy_h; y++) {
         if (fread(row, 1, (size_t)(copy_w * 3), fp) != (size_t)(copy_w * 3))
             break;
@@ -360,8 +361,17 @@ static int load_ppm(int report_err) {
                 break;
             rem -= chunk;
         }
+        /* a short row means the pixel data is truncated, not just cropped */
+        if (rem > 0)
+            break;
+        rows_ok++;
     }
     fclose(fp);
+    if (rows_ok == 0) {
+        clear_canvas_buf();
+        if (report_err) strcpy(g_status, "Truncated PPM");
+        return 0;
+    }
     snprintf(g_status, sizeof(g_status), "Loaded %dx%d", w, h);
     update_title();
     return 1;
