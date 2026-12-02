@@ -291,6 +291,9 @@ def create_seeded_fat32_disk(img_path: Path) -> dict[str, int]:
         "    assert len(f)>150",
         '    wr(f,b"deep-12-levels-ok")',
         '    assert rd(f)==b"deep-12-levels-ok"',
+        '    os.mkdir("D:/My Project")',
+        "    wr('D:/My Project/my header.h', b'#define LFN_GREET \"LFN-CC-EXEC-OK\"\\n')",
+        "    wr('D:/My Project/Hello World.c', b'#include <stdio.h>\\n#include \"my header.h\"\\nint main(void){printf(\"%s\\\\n\",LFN_GREET);return 0;}\\n')",
         '    print("LFN_ALL_PASS")',
         "except Exception as e:",
         '    print("LFN_ERR", repr(e))',
@@ -603,6 +606,14 @@ def audit_fat32_disk(img_path: Path, info: dict[str, int]) -> None:
     drec = cur["Deep Document Final.txt"]
     assert read_chain(drec[1], drec[2]) == b"deep-12-levels-ok"
 
+    assert "My Project" in root, f"missing D:/My Project: {list(root.keys())}"
+    proj = walked[root["My Project"][1]]
+    assert "my header.h" in proj, f"missing my header.h: {list(proj.keys())}"
+    assert "Hello World.c" in proj, f"missing Hello World.c: {list(proj.keys())}"
+    assert "Hello World.mex" in proj and proj["Hello World.mex"][2] > 4096, (
+        f"Hello World.mex missing/too small: {proj.get('Hello World.mex')}"
+    )
+
     print("[PASS] 6. Host FAT32 audit: FAT1==FAT2, 140 KB chain exact, 2026 RTC date, "
           "LFN zero-orphan all dirs, deep path, device names")
 
@@ -779,10 +790,23 @@ def main() -> int:
             )
             print("[PASS] 5b. VFAT LFN, 12-level deep path, illegal chars, device names")
 
+            # 5c. CC.MEX self-hosted compile with #include on a D: path that
+            # contains spaces, then execute the resulting .MEX from D:.
+            off = log_size(log1)
+            h.type('cc -O1 --slim --mex "D:/My Project/Hello World.c" -o "D:/My Project/Hello World.mex"\n')
+            wait_for(log1, b"[minicc] OK D:/My Project/Hello World.mex", off, 180.0)
+            time.sleep(0.3)
+
+            off = log_size(log1)
+            h.type('"D:/My Project/Hello World.mex" > C:O5C.TXT ; download O5C.TXT\n')
+            d5c = wait_for(log1, b"<<<END>>>", off, 20.0)
+            assert b"LFN-CC-EXEC-OK" in d5c, f"CC.MEX self-hosted LFN exec failed: {d5c!r}"
+            print("[PASS] 5c. CC.MEX self-hosted compile + #include + exec on D: LFN/space path")
+
             # Clean temp C: files, then verify warmed 0-frame-leak across a full
             # FAT32 + MPY + MEX cycle.  Download a sentinel file so the sample
             # is only taken after the shell finished `rm` and `sync`.
-            h.type("C: ; rm O1.TXT O2.TXT O2LS.TXT O2R.TXT O3.TXT O4.TXT O5.TXT O5B.TXT FROMHD.TXT BIGTEST.C BIGTEST.MEX T5.PY\n")
+            h.type("C: ; rm O1.TXT O2.TXT O2LS.TXT O2R.TXT O3.TXT O4.TXT O5.TXT O5B.TXT O5C.TXT FROMHD.TXT BIGTEST.C BIGTEST.MEX T5.PY\n")
             h.type("sync\n")
             off = log_size(log1)
             h.type("echo S1 > C:OS1.TXT ; download OS1.TXT ; rm OS1.TXT\n")
@@ -820,10 +844,11 @@ def main() -> int:
         p2, h2 = boot_qemu(td_path, disk_img, log2, "MiniOS-fat32-s2")
         try:
             off = log_size(log2)
-            h2.type("cat D:/PYOUT.TXT > C:P.TXT ; cat \"D:/My Notes v2.tar.gz\" >> C:P.TXT ; ls D:/DESKTOP >> C:P.TXT ; ls D:/ >> C:P.TXT ; D:/BIN/CLK.MEX --selftest >> C:P.TXT ; download P.TXT\n")
+            h2.type("cat D:/PYOUT.TXT > C:P.TXT ; cat \"D:/My Notes v2.tar.gz\" >> C:P.TXT ; ls D:/DESKTOP >> C:P.TXT ; ls D:/ >> C:P.TXT ; D:/BIN/CLK.MEX --selftest >> C:P.TXT ; \"D:/My Project/Hello World.mex\" >> C:P.TXT ; download P.TXT\n")
             s2 = wait_for(log2, b"<<<END>>>", off, 20.0)
             assert b"mpy-fat32-ok" in s2, f"Session 2 PYOUT.TXT lost: {s2!r}"
             assert b"lfn-notes-ok" in s2, f"Session 2 LFN file lost: {s2!r}"
+            assert b"LFN-CC-EXEC-OK" in s2, f"Session 2 LFN .MEX exec failed: {s2!r}"
             assert b"WELCOME.TXT" in s2, f"Session 2 D:/DESKTOP bad: {s2!r}"
             assert b"BIG140K.BIN" in s2, f"Session 2 BIG140K.BIN missing: {s2!r}"
             assert b"[clock-mex] PASS" in s2, f"Session 2 CLK.MEX failed: {s2!r}"

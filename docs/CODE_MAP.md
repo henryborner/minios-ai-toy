@@ -609,13 +609,13 @@ Refresh with `python tools/codemap.py map`.
 ## `c/minicc/src/lexer.c` (2135 lines)
 - `L729:struct Lexer`
 
-## `c/minicc/src/main.c` (493 lines)
+## `c/minicc/src/main.c` (498 lines)
 - (no top-level definitions parsed)
 
 ## `c/minicc/src/parser.c` (8227 lines)
 - `L21:struct Scope` | `L27:struct ParamDecl` | `L38:enum DeclKind` | `L46:struct Decl` | `L62:struct Parser`
 - `L83:struct Attrs` | `L96:struct DeclSpec` | `L1725:struct MemberNameEnt` | `L2256:struct EnumRec` | `L4486:struct InitLevel`
 
-## `c/minicc/src/preproc.c` (4187 lines)
-- `L32:struct Cond` | `L456:struct IfEval` | `L488:struct IfVal` | `L1760:struct EmbedParams` | `L2647:struct MacroSave`
-- `L3137:struct AsmMacro` | `L3538:struct AsmEval`
+## `c/minicc/src/preproc.c` (4191 lines)
+- `L32:struct Cond` | `L460:struct IfEval` | `L492:struct IfVal` | `L1764:struct EmbedParams` | `L2651:struct MacroSave`
+- `L3141:struct AsmMacro` | `L3542:struct AsmEval`
