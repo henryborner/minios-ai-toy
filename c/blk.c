@@ -14,6 +14,8 @@
 #define BLK_USB  4
 
 static int blk_backend = BLK_NONE;
+static int blk_devs[4];
+static int blk_dev_count = 0;
 
 static void blk_copy_str(const char *src, char *dst, unsigned int cap) {
     unsigned int i = 0;
@@ -26,23 +28,28 @@ static void blk_copy_str(const char *src, char *dst, unsigned int cap) {
 
 int blk_init(void) {
     blk_backend = BLK_NONE;
-    if (ata_init()) {
-        blk_backend = BLK_ATA;
-        return 1;
-    }
-    if (nvme_init()) {
-        blk_backend = BLK_NVME;
-        return 1;
-    }
-    if (ahci_init()) {
-        blk_backend = BLK_AHCI;
-        return 1;
-    }
-    if (xhci_msc_present()) {
-        blk_backend = BLK_USB;
-        return 1;
-    }
-    return 0;
+    blk_dev_count = 0;
+    if (ata_init())
+        blk_devs[blk_dev_count++] = BLK_ATA;
+    if (nvme_init())
+        blk_devs[blk_dev_count++] = BLK_NVME;
+    if (ahci_init())
+        blk_devs[blk_dev_count++] = BLK_AHCI;
+    if (xhci_msc_present())
+        blk_devs[blk_dev_count++] = BLK_USB;
+    blk_backend = (blk_dev_count > 0) ? blk_devs[0] : BLK_NONE;
+    return (blk_dev_count > 0) ? 1 : 0;
+}
+
+int blk_device_count(void) {
+    return blk_dev_count;
+}
+
+int blk_select(int index) {
+    if (index < 0 || index >= blk_dev_count)
+        return 0;
+    blk_backend = blk_devs[index];
+    return 1;
 }
 
 int blk_present(void) {

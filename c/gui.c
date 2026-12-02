@@ -2621,13 +2621,26 @@ static int taskbar_label(int id, char *buf) {
     }
     const char *s = wins[id].title;
     int lim = UI_HI ? 12 : 8;
-    int n = 0;
-    while (n < lim && s && s[n])
-        n++;
-    for (int i = 0; i < n; i++)
+    int full = 0;
+    while (s && s[full] && full <= lim)
+        full++;
+    if (full <= lim) {
+        for (int i = 0; i < full; i++)
+            buf[i] = s[i];
+        buf[full] = 0;
+        return full;
+    }
+    int keep = (lim >= 4) ? (lim - 2) : lim;
+    for (int i = 0; i < keep; i++)
         buf[i] = s[i];
-    buf[n] = 0;
-    return n;
+    if (lim >= 4) {
+        buf[keep] = '.';
+        buf[keep + 1] = '.';
+        buf[keep + 2] = 0;
+        return keep + 2;
+    }
+    buf[keep] = 0;
+    return keep;
 }
 
 static void title_icon_col(int kind, int bx, int by, int maximized, u8 col) {

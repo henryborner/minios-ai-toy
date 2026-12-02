@@ -57,8 +57,14 @@ static int  g_save_from_prompt = 0;
 
 static void redraw_all(void);
 
-static const char k_tools[] = { 'P', 'L', 'R', 'C', 'F', 'E', 'B', 'U', 'X', 'S' };
-#define N_TOOLS 10
+static const char k_tools[] = { 'P', 'L', 'R', 'C', 'F', 'E', 'B', 'U', 'X', 'O', 'S' };
+#define N_TOOLS 11
+
+static const char *const k_tool_tips[N_TOOLS] = {
+    "Pencil (P)", "Line (L)", "Rect (R)", "Circle (C)",
+    "Fill (F)", "Picker (E)", "Brush (B)", "Undo (U)",
+    "Clear (X)", "Open (O)", "Save (S/RClk)"
+};
 
 static const uint32_t k_swatches[N_SWATCH] = {
     0x1D232Au, 0x5C6672u, 0xCFD6DFu, 0xFFFFFFu,
@@ -497,6 +503,11 @@ static void draw_tool_icon(char t, int cx, int cy, uint32_t fg, uint32_t bg) {
         minios_canvas_box(cx - 4, cy - 2, 9, 8, fg);
         minios_canvas_line(cx - 1, cy, cx - 1, cy + 3, fg);
         minios_canvas_line(cx + 1, cy, cx + 1, cy + 3, fg);
+    } else if (t == 'O') {
+        /* Mini folder outline (open) */
+        minios_canvas_rect(cx - 5, cy - 5, 4, 2, fg);
+        minios_canvas_box(cx - 5, cy - 4, 11, 9, fg);
+        minios_canvas_line(cx - 4, cy - 2, cx + 4, cy - 2, fg);
     } else if (t == 'S') {
         /* 3.5-inch floppy disk (save) */
         minios_canvas_box(cx - 5, cy - 5, 11, 11, fg);
@@ -586,7 +597,9 @@ static void redraw_all(void) {
         snprintf(hex, sizeof(hex), "#%06X", (unsigned)(g_color & 0xFFFFFFu));
         ui_text_clip(info_x, g_dock_y + 6, hex, info_w, UI_COL_PRI);
         char sub[48];
-        if (g_status[0])
+        if (g_hover_tool >= 0 && g_hover_tool < N_TOOLS && !g_status[0])
+            snprintf(sub, sizeof(sub), "%s", k_tool_tips[g_hover_tool]);
+        else if (g_status[0])
             snprintf(sub, sizeof(sub), "%s", g_status);
         else
             snprintf(sub, sizeof(sub), "%c %dpx %s", g_tool, g_brush, path_basename(g_path));
@@ -811,6 +824,7 @@ int main(int argc, char **argv) {
                         if (ui_hit(ev.x, ev.y, 3, tool_btn_y(i), TOOL_W - 6, bh)) {
                             char t = k_tools[i];
                             if (t == 'U') { do_undo(); redraw_all(); }
+                            else if (t == 'O') { start_prompt(1); redraw_all(); }
                             else if (t == 'S') {
                                 if (ev.buttons & 2u) start_prompt(2);
                                 else start_save_ppm(0);

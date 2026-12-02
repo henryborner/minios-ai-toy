@@ -11,6 +11,8 @@ struct blk_info {
 
 int  blk_init(void);
 int  blk_present(void);
+int  blk_device_count(void);
+int  blk_select(int index);
 void blk_get_info(struct blk_info *out);
 int  blk_read_sector(unsigned int lba, unsigned char *dst);
 int  blk_write_sector(unsigned int lba, const unsigned char *src);

@@ -72,6 +72,16 @@ static int g_auto_indent = 1;
 static int g_syntax = 1;
 static char g_status[256] = "Ready";
 
+#define UNDO_MAX 16
+#define UNDO_MEM_CAP (256 * 1024)
+struct undo_snap { char *data; int bytes; int row; int col; };
+static struct undo_snap g_undo[UNDO_MAX];
+static int g_undo_cnt = 0;
+static int g_undo_bytes = 0;
+static int g_undo_typing = 0;
+
+static void ed_undo_clear(void);
+
 static const char *const k_menus[3] = { "File", "Edit", "View" };
 static const char *const k_menu_file[9] = {
     "New\tCtrl+N",
@@ -84,7 +94,8 @@ static const char *const k_menu_file[9] = {
     "---",
     "Exit\tCtrl+Q"
 };
-static const char *const k_menu_edit[16] = {
+static const char *const k_menu_edit[17] = {
+    "Undo\tCtrl+Z",
     "Copy Line\tCtrl+C",
     "Cut Line\tCtrl+X",
     "Paste\tCtrl+V",
@@ -98,8 +109,8 @@ static const char *const k_menu_edit[16] = {
     "Go to Bottom",
     "---",
     "Find...\tCtrl+F",
-    "Find Next\tCtrl+G",
-    "Replace...\tCtrl+U",
+    "Find Next\tF3",
+    "Replace...\tCtrl+H",
     "Go to Line...\tCtrl+L"
 };
 static const char *const k_ctx_edit[7] = {
@@ -136,16 +147,17 @@ static int syn_kw(const char *s, int n, const char *const *tbl) {
     return 0;
 }
 
-static void draw_syntax_line(int x, int y, const char *ln, int llen,
-                             int left, int vis_cols, int lang, int cur_theme) {
+static int draw_syntax_line(int x, int y, const char *ln, int llen,
+                            int left, int vis_cols, int lang, int cur_theme,
+                            int in_blk) {
     uint32_t c_com, c_str, c_num, c_kw, c_pre;
-    int light = (cur_theme == 2 || cur_theme == 3);
+    int light = (cur_theme != 1);
     if (light) {
         c_com = minios_rgb32(80, 120, 80);
         c_str = minios_rgb32(163, 21, 21);
         c_num = minios_rgb32(9, 134, 88);
         c_kw  = minios_rgb32(175, 0, 175);
-        c_pre = minios_rgb32(128, 96, 0);
+        c_pre = minios_rgb32(122, 62, 0);
     } else {
         c_com = minios_rgb32(106, 153, 120);
         c_str = minios_rgb32(206, 145, 120);
@@ -164,14 +176,32 @@ static void draw_syntax_line(int x, int y, const char *ln, int llen,
         uint32_t col = ui_pri();
         char ch = ln[i];
 
-        if (ch == ' ' || ch == '\t') { i++; continue; }
+        if (lang == 1 && in_blk) {
+            int p = -1;
+            for (int q = i; q + 1 < llen; q++) {
+                if (ln[q] == '*' && ln[q + 1] == '/') { p = q; break; }
+            }
+            if (p >= 0) { e = p + 2; in_blk = 0; }
+            else { e = llen; }
+            col = c_com;
+        } else if (ch == ' ' || ch == '\t') { i++; continue; }
 
-        if (lang == 1 && ch == '#' && i == first) {
+        else if (lang == 1 && ch == '#' && i == first) {
             e = llen;
             col = c_pre;
         } else if (lang == 2 && ch == '#') {
             e = llen;
             col = c_com;
+        } else if (lang == 1 && ch == '/' && i + 1 < llen && ln[i + 1] == '*') {
+            int q = i + 2;
+            int found = 0;
+            while (q + 1 < llen) {
+                if (ln[q] == '*' && ln[q + 1] == '/') { q += 2; found = 1; break; }
+                q++;
+            }
+            e = found ? q : llen;
+            col = c_com;
+            if (!found) in_blk = 1;
         } else if (lang == 1 && ch == '/' && i + 1 < llen && ln[i + 1] == '/') {
             e = llen;
             col = c_com;
@@ -225,6 +255,43 @@ static void draw_syntax_line(int x, int y, const char *ln, int llen,
         }
         i = e;
     }
+    return in_blk;
+}
+
+static int syn_c_block_before(int target_row) {
+    int in_blk = 0;
+    for (int r = 0; r < target_row && r < g_nlines; r++) {
+        const char *ln = g_lines[r];
+        int llen = (int)strlen(ln);
+        int i = 0;
+        while (i < llen) {
+            char ch = ln[i];
+            if (in_blk) {
+                if (ch == '*' && i + 1 < llen && ln[i + 1] == '/') {
+                    in_blk = 0;
+                    i += 2;
+                } else {
+                    i++;
+                }
+            } else if (ch == '/' && i + 1 < llen && ln[i + 1] == '/') {
+                break;
+            } else if (ch == '/' && i + 1 < llen && ln[i + 1] == '*') {
+                in_blk = 1;
+                i += 2;
+            } else if (ch == '"' || ch == '\'') {
+                char qc = ch;
+                i++;
+                while (i < llen) {
+                    if (ln[i] == '\\' && i + 1 < llen) { i += 2; continue; }
+                    if (ln[i] == qc) { i++; break; }
+                    i++;
+                }
+            } else {
+                i++;
+            }
+        }
+    }
+    return in_blk;
 }
 
 static int ends_ci(const char *s, const char *suf) {
@@ -314,6 +381,7 @@ static void reset_buffer(const char *name) {
     g_top = 0;
     g_left = 0;
     g_mod = 0;
+    ed_undo_clear();
     normalize_name(g_name, sizeof(g_name), name);
     if (g_name[0] == '\0')
         strcpy(g_name, "NEW.TXT");
@@ -334,6 +402,7 @@ static void load_file(const char *raw_name) {
     g_top = 0;
     g_left = 0;
     g_mod = 0;
+    ed_undo_clear();
 
     FILE *fp = fopen(g_name, "rb");
     if (!fp) {
@@ -527,17 +596,134 @@ static void ensure_cursor_visible(int vis_rows, int vis_cols) {
     if (g_left < 0) g_left = 0;
 }
 
+static void ed_undo_clear(void) {
+    for (int i = 0; i < g_undo_cnt; i++)
+        free(g_undo[i].data);
+    for (int i = 0; i < UNDO_MAX; i++) {
+        g_undo[i].data = NULL;
+        g_undo[i].bytes = 0;
+    }
+    g_undo_cnt = 0;
+    g_undo_bytes = 0;
+    g_undo_typing = 0;
+}
+
+static void ed_undo_push(void) {
+    int need = 0;
+    for (int r = 0; r < g_nlines; r++)
+        need += (int)strlen(g_lines[r]) + 1;
+    if (need <= 0)
+        return;
+    while (g_undo_cnt >= UNDO_MAX ||
+           (g_undo_cnt > 0 && g_undo_bytes + need > UNDO_MEM_CAP)) {
+        if (g_undo_cnt <= 0)
+            break;
+        g_undo_bytes -= g_undo[0].bytes;
+        free(g_undo[0].data);
+        for (int i = 0; i + 1 < g_undo_cnt; i++)
+            g_undo[i] = g_undo[i + 1];
+        g_undo_cnt--;
+    }
+    if (g_undo_cnt >= UNDO_MAX || g_undo_bytes + need > UNDO_MEM_CAP)
+        return;
+    char *buf = (char *)malloc((size_t)need);
+    if (!buf)
+        return;
+    int p = 0;
+    for (int r = 0; r < g_nlines; r++) {
+        const char *ln = g_lines[r];
+        int l = (int)strlen(ln);
+        memcpy(buf + p, ln, (size_t)l);
+        p += l;
+        if (r + 1 < g_nlines)
+            buf[p++] = '\n';
+    }
+    buf[p] = '\0';
+    g_undo[g_undo_cnt].data = buf;
+    g_undo[g_undo_cnt].bytes = need;
+    g_undo[g_undo_cnt].row = g_row;
+    g_undo[g_undo_cnt].col = g_col;
+    g_undo_cnt++;
+    g_undo_bytes += need;
+}
+
+static void ed_undo_pop(int vis_rows, int vis_cols) {
+    if (g_undo_cnt <= 0) {
+        strcpy(g_status, "Nothing to undo");
+        g_undo_typing = 0;
+        return;
+    }
+    g_undo_cnt--;
+    g_undo_bytes -= g_undo[g_undo_cnt].bytes;
+    char *data = g_undo[g_undo_cnt].data;
+    int row = g_undo[g_undo_cnt].row;
+    int col = g_undo[g_undo_cnt].col;
+    g_undo[g_undo_cnt].data = NULL;
+    g_undo[g_undo_cnt].bytes = 0;
+    if (!data) {
+        strcpy(g_status, "Nothing to undo");
+        g_undo_typing = 0;
+        return;
+    }
+
+    g_nlines = 0;
+    int p = 0;
+    int len = (int)strlen(data);
+    while (1) {
+        if (g_nlines >= MAX_LINES)
+            break;
+        char *dst = g_lines[g_nlines];
+        int q = 0;
+        while (p < len && data[p] != '\n') {
+            if (q < LINE_CAP - 1)
+                dst[q++] = data[p];
+            p++;
+        }
+        dst[q] = '\0';
+        g_nlines++;
+        if (p >= len)
+            break;
+        p++;
+    }
+    if (g_nlines < 1) {
+        g_nlines = 1;
+        g_lines[0][0] = '\0';
+    }
+    free(data);
+    g_row = row;
+    if (g_row < 0) g_row = 0;
+    if (g_row >= g_nlines) g_row = g_nlines - 1;
+    g_col = col;
+    {
+        int rl = (int)strlen(g_lines[g_row]);
+        if (g_col > rl) g_col = rl;
+        if (g_col < 0) g_col = 0;
+    }
+    g_sel_on = 0;
+    g_drag_sel = 0;
+    g_mod = 1;
+    g_undo_typing = 0;
+    ensure_cursor_visible(vis_rows, vis_cols);
+    strcpy(g_status, "Undo");
+}
+
 static void ed_insert_char(char ch) {
     char *ln = g_lines[g_row];
     int len = (int)strlen(ln);
     if (len >= LINE_CAP - 1)
         return;
+    if (!g_undo_typing || ch == ' ') {
+        ed_undo_push();
+        g_undo_typing = (ch != ' ');
+    }
     memmove(ln + g_col + 1, ln + g_col, (size_t)(len - g_col + 1));
     ln[g_col++] = ch;
     g_mod = 1;
 }
 
 static void ed_enter(void) {
+    g_undo_typing = 0;
+    ed_undo_push();
     int indent = 0;
     if (g_auto_indent) {
         char *cur = g_lines[g_row];
@@ -575,6 +761,8 @@ static void ed_enter(void) {
 }
 
 static void ed_backspace(void) {
+    g_undo_typing = 0;
+    ed_undo_push();
     if (g_col > 0) {
         char *ln = g_lines[g_row];
         int len = (int)strlen(ln);
@@ -597,6 +785,8 @@ static void ed_backspace(void) {
 }
 
 static void ed_delete(void) {
+    g_undo_typing = 0;
+    ed_undo_push();
     char *ln = g_lines[g_row];
     int len = (int)strlen(ln);
     if (g_col < len) {
@@ -615,6 +805,8 @@ static void ed_delete(void) {
 }
 
 static void ed_delete_line(void) {
+    g_undo_typing = 0;
+    ed_undo_push();
     if (g_nlines == 1) {
         g_lines[0][0] = '\0';
         g_col = 0;
@@ -632,6 +824,8 @@ static void ed_delete_line(void) {
 static void ed_dup_line(void) {
     if (g_nlines >= MAX_LINES)
         return;
+    g_undo_typing = 0;
+    ed_undo_push();
     for (int i = g_nlines; i > g_row + 1; i--)
         memcpy(g_lines[i], g_lines[i - 1], LINE_CAP);
     g_nlines++;
@@ -672,6 +866,8 @@ static void ed_select_all(void) {
 static void ed_delete_sel(void) {
     if (!ed_has_sel())
         return;
+    g_undo_typing = 0;
+    ed_undo_push();
     int r0, c0, r1, c1;
     ed_sel_bounds(&r0, &c0, &r1, &c1);
     if (r0 == r1) {
@@ -883,9 +1079,32 @@ static void ed_replace_all(const char *find, const char *repl) {
     int fl = (int)strlen(find);
     int rl = (int)strlen(repl);
     int count = 0;
+    int truncated = 0;
     if (fl <= 0) {
         strcpy(g_status, "Replace: type a search string first");
         return;
+    }
+    {
+        int any = 0;
+        for (int r = 0; r < g_nlines && !any; r++) {
+            const char *s = g_lines[r];
+            int sl = (int)strlen(s);
+            for (int i = 0; i + fl <= sl; i++) {
+                int m = 1;
+                for (int j = 0; j < fl; j++) {
+                    if (ci_lower_ch((unsigned char)s[i + j]) !=
+                        ci_lower_ch((unsigned char)find[j])) {
+                        m = 0;
+                        break;
+                    }
+                }
+                if (m) { any = 1; break; }
+            }
+        }
+        if (any) {
+            g_undo_typing = 0;
+            ed_undo_push();
+        }
     }
     for (int r = 0; r < g_nlines; r++) {
         char out[LINE_CAP];
@@ -905,6 +1124,8 @@ static void ed_replace_all(const char *find, const char *repl) {
                 }
             }
             if (m) {
+                if (p + rl > LINE_CAP - 1)
+                    truncated = 1;
                 for (int j = 0; j < rl && p < LINE_CAP - 1; j++)
                     out[p++] = repl[j];
                 i += fl;
@@ -912,6 +1133,8 @@ static void ed_replace_all(const char *find, const char *repl) {
             } else {
                 if (p < LINE_CAP - 1)
                     out[p++] = src[i];
+                else
+                    truncated = 1;
                 i++;
             }
         }
@@ -928,6 +1151,8 @@ static void ed_replace_all(const char *find, const char *repl) {
         strcpy(g_status, "Replaced ");
         strcat(g_status, num);
         strcat(g_status, " occurrence(s)");
+        if (truncated)
+            strcat(g_status, " (truncated)");
     }
 }
 
@@ -945,6 +1170,8 @@ static void ed_goto_line(int ln1, int vis_rows, int vis_cols) {
 }
 
 static void handle_editor_key(UiCtx *u, int k, int vis_rows, int vis_cols) {
+    int shift = (u->key_mods & MINIOS_MOD_SHIFT) != 0;
+    int ctrl = (u->key_mods & MINIOS_MOD_CTRL) != 0;
     if (k == 14) { /* Ctrl+N */
         request_action(u, PEND_NEW);
         return;
@@ -1020,33 +1247,89 @@ static void handle_editor_key(UiCtx *u, int k, int vis_rows, int vis_cols) {
         u->dirty = 1;
         return;
     }
+    if (k == 26) { /* Ctrl+Z undo */
+        ed_undo_pop(vis_rows, vis_cols);
+        u->dirty = 1;
+        return;
+    }
+    if (k == 8 && ctrl) { /* Ctrl+H replace */
+        strcpy(g_prompt_buf, g_find_buf);
+        g_modal = MODAL_REPL_FIND;
+        u->dirty = 1;
+        return;
+    }
+    if (k == MINIOS_KEY_F3) { /* Find next */
+        ed_find_next(vis_rows, vis_cols);
+        u->dirty = 1;
+        return;
+    }
+
+    if (k == MINIOS_KEY_UP || k == MINIOS_KEY_DOWN || k == MINIOS_KEY_LEFT ||
+        k == MINIOS_KEY_RIGHT || k == MINIOS_KEY_HOME || k == MINIOS_KEY_END ||
+        k == MINIOS_KEY_PGUP || k == MINIOS_KEY_PGDN)
+        g_undo_typing = 0;
 
     if (k == MINIOS_KEY_UP) {
-        ed_clear_sel();
+        if (shift) {
+            if (!g_sel_on) { g_sel_on = 1; g_sel_r = g_row; g_sel_c = g_col; }
+        } else {
+            ed_clear_sel();
+        }
         if (g_row > 0) g_row--;
         ensure_cursor_visible(vis_rows, vis_cols);
     } else if (k == MINIOS_KEY_DOWN) {
-        ed_clear_sel();
+        if (shift) {
+            if (!g_sel_on) { g_sel_on = 1; g_sel_r = g_row; g_sel_c = g_col; }
+        } else {
+            ed_clear_sel();
+        }
         if (g_row + 1 < g_nlines) g_row++;
         ensure_cursor_visible(vis_rows, vis_cols);
     } else if (k == MINIOS_KEY_LEFT) {
-        if (ed_has_sel()) {
-            int r0, c0, r1, c1; ed_sel_bounds(&r0, &c0, &r1, &c1);
+        if (!shift && ed_has_sel()) {
+            int r0, c0, r1, c1;
+            ed_sel_bounds(&r0, &c0, &r1, &c1);
             g_row = r0; g_col = c0; ed_clear_sel();
-        } else if (g_col > 0) {
-            g_col--;
-        } else if (g_row > 0) {
-            g_row--;
-            g_col = (int)strlen(g_lines[g_row]);
+        } else {
+            int ln_len = (int)strlen(g_lines[g_row]);
+            if (g_col > ln_len) g_col = ln_len;
+            if (shift) {
+                if (!g_sel_on) { g_sel_on = 1; g_sel_r = g_row; g_sel_c = g_col; }
+            } else {
+                ed_clear_sel();
+            }
+            if (ctrl && g_col > 0) {
+                while (g_col > 0 && !is_word_ch(g_lines[g_row][g_col - 1]))
+                    g_col--;
+                while (g_col > 0 && is_word_ch(g_lines[g_row][g_col - 1]))
+                    g_col--;
+            } else if (g_col > 0) {
+                g_col--;
+            } else if (g_row > 0) {
+                g_row--;
+                g_col = (int)strlen(g_lines[g_row]);
+            }
         }
         ensure_cursor_visible(vis_rows, vis_cols);
     } else if (k == MINIOS_KEY_RIGHT) {
-        if (ed_has_sel()) {
-            int r0, c0, r1, c1; ed_sel_bounds(&r0, &c0, &r1, &c1);
+        if (!shift && ed_has_sel()) {
+            int r0, c0, r1, c1;
+            ed_sel_bounds(&r0, &c0, &r1, &c1);
             g_row = r1; g_col = c1; ed_clear_sel();
         } else {
-            int len = (int)strlen(g_lines[g_row]);
-            if (g_col < len) {
+            int ln_len = (int)strlen(g_lines[g_row]);
+            if (g_col > ln_len) g_col = ln_len;
+            if (shift) {
+                if (!g_sel_on) { g_sel_on = 1; g_sel_r = g_row; g_sel_c = g_col; }
+            } else {
+                ed_clear_sel();
+            }
+            if (ctrl && g_col < ln_len) {
+                while (g_col < ln_len && is_word_ch(g_lines[g_row][g_col]))
+                    g_col++;
+                while (g_col < ln_len && !is_word_ch(g_lines[g_row][g_col]))
+                    g_col++;
+            } else if (g_col < ln_len) {
                 g_col++;
             } else if (g_row + 1 < g_nlines) {
                 g_row++;
@@ -1055,20 +1338,36 @@ static void handle_editor_key(UiCtx *u, int k, int vis_rows, int vis_cols) {
         }
         ensure_cursor_visible(vis_rows, vis_cols);
     } else if (k == MINIOS_KEY_HOME) {
-        ed_clear_sel();
+        if (shift) {
+            if (!g_sel_on) { g_sel_on = 1; g_sel_r = g_row; g_sel_c = g_col; }
+        } else {
+            ed_clear_sel();
+        }
         g_col = 0;
         ensure_cursor_visible(vis_rows, vis_cols);
     } else if (k == MINIOS_KEY_END) {
-        ed_clear_sel();
+        if (shift) {
+            if (!g_sel_on) { g_sel_on = 1; g_sel_r = g_row; g_sel_c = g_col; }
+        } else {
+            ed_clear_sel();
+        }
         g_col = (int)strlen(g_lines[g_row]);
         ensure_cursor_visible(vis_rows, vis_cols);
     } else if (k == MINIOS_KEY_PGUP) {
-        ed_clear_sel();
+        if (shift) {
+            if (!g_sel_on) { g_sel_on = 1; g_sel_r = g_row; g_sel_c = g_col; }
+        } else {
+            ed_clear_sel();
+        }
         g_row -= (vis_rows > 1 ? vis_rows - 1 : 1);
         if (g_row < 0) g_row = 0;
         ensure_cursor_visible(vis_rows, vis_cols);
     } else if (k == MINIOS_KEY_PGDN) {
-        ed_clear_sel();
+        if (shift) {
+            if (!g_sel_on) { g_sel_on = 1; g_sel_r = g_row; g_sel_c = g_col; }
+        } else {
+            ed_clear_sel();
+        }
         g_row += (vis_rows > 1 ? vis_rows - 1 : 1);
         if (g_row >= g_nlines) g_row = g_nlines - 1;
         ensure_cursor_visible(vis_rows, vis_cols);
@@ -1297,6 +1596,7 @@ int main(int argc, char **argv) {
             minios_canvas_rect(ed_x + 2 + gut_w - 1, ed_y + 2, 1, ed_h - 4, ui_div());
         }
 
+        int c_blk = (g_syntax && lang == 1) ? syn_c_block_before(g_top) : 0;
         for (int i = 0; i < vis_rows; i++) {
             int ln_idx = g_top + i;
             int ry = text_y + i * LINE_H;
@@ -1332,29 +1632,31 @@ int main(int argc, char **argv) {
                         minios_canvas_rect(text_x + va * UI_CHAR_W, ry, (vb - va) * UI_CHAR_W, LINE_H, ui_sel_bg());
                 }
             }
-            if (llen > g_left) {
+            if (g_syntax && lang != 0) {
+                c_blk = draw_syntax_line(text_x, ry + 3, ln, llen, g_left,
+                                         vis_cols, lang, cur_theme, c_blk);
+            } else if (llen > g_left) {
                 char tmp[256];
                 int n = llen - g_left;
                 if (n > vis_cols) n = vis_cols;
                 if (n > 127) n = 127;
                 memcpy(tmp, ln + g_left, (size_t)n);
                 tmp[n] = '\0';
-                if (g_syntax && lang != 0)
-                    draw_syntax_line(text_x, ry + 3, ln, llen, g_left,
-                                     vis_cols, lang, cur_theme);
-                else
-                    minios_canvas_text(text_x, ry + 3, tmp, ui_pri());
-                if (hl_b > hl_a && hl_a >= 0) {
-                    int va = hl_a - g_left, vb = hl_b - g_left;
-                    if (va < 0) va = 0;
-                    if (vb > n) vb = n;
-                    if (vb > va) {
-                        char stmp[256];
-                        int sn = vb - va;
-                        memcpy(stmp, tmp + va, (size_t)sn);
-                        stmp[sn] = '\0';
-                        minios_canvas_text(text_x + va * UI_CHAR_W, ry + 3, stmp, ui_sel_fg());
-                    }
+                minios_canvas_text(text_x, ry + 3, tmp, ui_pri());
+            }
+            if (llen > g_left && hl_b > hl_a && hl_a >= 0) {
+                int n = llen - g_left;
+                if (n > vis_cols) n = vis_cols;
+                if (n > 127) n = 127;
+                int va = hl_a - g_left, vb = hl_b - g_left;
+                if (va < 0) va = 0;
+                if (vb > n) vb = n;
+                if (vb > va) {
+                    char stmp[256];
+                    int sn = vb - va;
+                    memcpy(stmp, ln + g_left + va, (size_t)sn);
+                    stmp[sn] = '\0';
+                    minios_canvas_text(text_x + va * UI_CHAR_W, ry + 3, stmp, ui_sel_fg());
                 }
             }
         }
@@ -1414,41 +1716,42 @@ int main(int argc, char **argv) {
             else if (mi == 6) run_current_file();
             else if (mi == 8) request_action(&ui, PEND_EXIT);
         } else if (open_menu == 1) {
-            int mi = ui_menu_popup(&ui, 501, menu_xs[1], MENU_H, 194, k_menu_edit, 16);
-            if (mi == 0) ed_copy_line();
-            else if (mi == 1) { ed_cut_line(); ensure_cursor_visible(vis_rows, vis_cols); }
-            else if (mi == 2) ed_paste(vis_rows, vis_cols);
-            else if (mi == 3) { ed_select_all(); ensure_cursor_visible(vis_rows, vis_cols); }
-            else if (mi == 5) {
+            int mi = ui_menu_popup(&ui, 501, menu_xs[1], MENU_H, 194, k_menu_edit, 17);
+            if (mi == 0) { ed_undo_pop(vis_rows, vis_cols); ui.dirty = 1; }
+            else if (mi == 1) ed_copy_line();
+            else if (mi == 2) { ed_cut_line(); ensure_cursor_visible(vis_rows, vis_cols); }
+            else if (mi == 3) ed_paste(vis_rows, vis_cols);
+            else if (mi == 4) { ed_select_all(); ensure_cursor_visible(vis_rows, vis_cols); }
+            else if (mi == 6) {
                 ed_delete_line();
                 ensure_cursor_visible(vis_rows, vis_cols);
                 strcpy(g_status, "Deleted line");
-            } else if (mi == 6) {
+            } else if (mi == 7) {
                 ed_dup_line();
                 ensure_cursor_visible(vis_rows, vis_cols);
                 strcpy(g_status, "Duplicated line");
-            } else if (mi == 7) {
+            } else if (mi == 8) {
                 for (int s = 0; s < 4; s++) ed_insert_char(' ');
                 ensure_cursor_visible(vis_rows, vis_cols);
-            } else if (mi == 9) {
+            } else if (mi == 10) {
                 ed_clear_sel(); g_row = 0; g_col = 0;
                 ensure_cursor_visible(vis_rows, vis_cols);
-            } else if (mi == 10) {
+            } else if (mi == 11) {
                 g_row = g_nlines - 1;
                 g_col = (int)strlen(g_lines[g_row]);
                 ensure_cursor_visible(vis_rows, vis_cols);
-            } else if (mi == 12) {
+            } else if (mi == 13) {
                 strcpy(g_prompt_buf, g_find_buf);
                 g_modal = MODAL_FIND;
                 ui.dirty = 1;
-            } else if (mi == 13) {
+            } else if (mi == 14) {
                 ed_find_next(vis_rows, vis_cols);
                 ui.dirty = 1;
-            } else if (mi == 14) {
+            } else if (mi == 15) {
                 strcpy(g_prompt_buf, g_find_buf);
                 g_modal = MODAL_REPL_FIND;
                 ui.dirty = 1;
-            } else if (mi == 15) {
+            } else if (mi == 16) {
                 fmt_int(g_prompt_buf, g_row + 1);
                 g_modal = MODAL_GOTO;
                 ui.dirty = 1;
@@ -1662,6 +1965,7 @@ int main(int argc, char **argv) {
         ui_ctx_end_frame(&ui);
     }
 
+    ed_undo_clear();
     minios_canvas_capture(0);
     minios_canvas_batch(0);
     minios_canvas_close();

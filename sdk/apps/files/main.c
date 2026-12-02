@@ -374,9 +374,9 @@ static int load_ppm_thumb(const char *full_path) {
     return 1;
 }
 
-/* First 128 bytes as an 8-bytes-per-line hex + ASCII dump (16 lines max). */
+/* First 64 bytes as a compact 4-bytes-per-line hex + ASCII dump (16 lines max). */
 static void load_hex_preview(const char *full_path) {
-    uint8_t tmp[128];
+    uint8_t tmp[64];
     int n = 0, rows, r, k;
     FILE *fp = fopen(full_path, "rb");
     g_prev_nlines = 0;
@@ -384,18 +384,18 @@ static void load_hex_preview(const char *full_path) {
         n = (int)fread(tmp, 1, sizeof(tmp), fp);
         fclose(fp);
     }
-    rows = (n + 7) / 8;
+    rows = (n + 3) / 4;
     if (rows > 16) rows = 16;
     for (r = 0; r < rows; r++) {
         char *ln = g_prev_lines[r];
-        int p = 0, off = r * 8;
+        int p = 0, off = r * 4;
         ln[p++] = k_hexd[(off >> 12) & 15];
         ln[p++] = k_hexd[(off >> 8) & 15];
         ln[p++] = k_hexd[(off >> 4) & 15];
         ln[p++] = k_hexd[off & 15];
         ln[p++] = ':';
         ln[p++] = ' ';
-        for (k = 0; k < 8; k++) {
+        for (k = 0; k < 4; k++) {
             int o = off + k;
             if (o < n) {
                 uint32_t v = tmp[o];
@@ -408,13 +408,12 @@ static void load_hex_preview(const char *full_path) {
             ln[p++] = ' ';
         }
         ln[p++] = '|';
-        for (k = 0; k < 8; k++) {
+        for (k = 0; k < 4; k++) {
             int o = off + k;
             char ch = '.';
             if (o < n && tmp[o] >= 32 && tmp[o] < 127) ch = (char)tmp[o];
             ln[p++] = ch;
         }
-        ln[p++] = '|';
         ln[p] = '\0';
     }
     g_prev_nlines = rows;
@@ -1745,9 +1744,21 @@ static int run_desktop(void) {
                 minios_canvas_text(lx, ty + 52, lbl, label_fg);
             } else {
                 char line1[12], line2[12];
-                int brk = 10;
+                int brk = -1;
                 for (int k = 10; k >= 4; k--)
                     if (lbl[k] == ' ') { brk = k; break; }
+                if (brk < 0) {
+                    for (int k = 9; k >= 3; k--) {
+                        if (lbl[k] == '.' || lbl[k] == '_' || lbl[k] == '-') {
+                            brk = k;
+                            break;
+                        }
+                    }
+                }
+                if (brk < 0) {
+                    brk = (ll + 1) / 2;
+                    if (brk > 10) brk = 10;
+                }
                 memcpy(line1, lbl, (size_t)brk);
                 line1[brk] = '\0';
                 const char *rest = lbl + brk;
@@ -2251,8 +2262,37 @@ int main(int argc, char **argv) {
             } else if (k == 'v' || k == 'V') {
                 paste_clipboard();
                 ui.dirty = 1;
-            } else if (k == MINIOS_KEY_ESC) {
+            } else if (k == 17) { /* Ctrl+Q */
                 ui.closed = 1;
+            } else if (k == 3) { /* Ctrl+C */
+                trigger_copy(0);
+                ui.dirty = 1;
+            } else if (k == 24) { /* Ctrl+X */
+                trigger_copy(1);
+                ui.dirty = 1;
+            } else if (k == 22) { /* Ctrl+V */
+                paste_clipboard();
+                ui.dirty = 1;
+            } else if (k == MINIOS_KEY_F2) {
+                trigger_rename(&ui);
+                ui.key = 0;
+            } else if (k == MINIOS_KEY_F5) {
+                reload_files(NULL);
+                strcpy(g_status, "Reloaded directory");
+            } else if (k == MINIOS_KEY_ESC) {
+                if (g_search_buf[0]) {
+                    g_search_buf[0] = '\0';
+                    rebuild_filter();
+                    strcpy(g_status, "Cleared filter");
+                    ui.dirty = 1;
+                } else if (g_clip_mode != CLIP_NONE) {
+                    g_clip_mode = CLIP_NONE;
+                    strcpy(g_status, "Cleared clipboard");
+                    ui.dirty = 1;
+                } else {
+                    strcpy(g_status, "Press Ctrl+Q or X to close");
+                    ui.dirty = 1;
+                }
             }
         }
 
@@ -2373,31 +2413,55 @@ int main(int argc, char **argv) {
                             }
                         }
                     } else if (g_prev_mode == PREV_PPM) {
-                        /* Strictly bounds-checked: only blit when the whole
-                         * thumbnail fits inside the well, never over borders. */
+                        /* Strictly bounds-checked; aspect-fit when the source
+                         * exceeds the well so thumbnails never clip borders. */
                         int avail_w = pw - 8;
                         int avail_h = prev_h - 22;
-                        int fits = (g_ppm_w > 0 && g_ppm_h > 0 &&
-                                    g_ppm_w <= avail_w && g_ppm_h <= avail_h);
                         char dim[48], nb[16];
-                        if (g_ppm_pix && fits) {
-                            minios_canvas_blit32(px + (pw - g_ppm_w) / 2, py + 6,
-                                                 g_ppm_w, g_ppm_h, g_ppm_pix);
-                            strcpy(dim, "PPM ");
-                            fmt_u32(nb, (uint32_t)g_ppm_src_w);
-                            strcat(dim, nb);
-                            strcat(dim, "x");
-                            fmt_u32(nb, (uint32_t)g_ppm_src_h);
-                            strcat(dim, nb);
-                            ui_text_clip(px + 6, py + 6 + g_ppm_h + 4, dim,
+                        int drawn_h = 0;
+                        if (g_ppm_pix && g_ppm_w > 0 && g_ppm_h > 0 &&
+                            avail_w >= 24 && avail_h >= 24) {
+                            if (g_ppm_w <= avail_w && g_ppm_h <= avail_h) {
+                                minios_canvas_blit32(px + (pw - g_ppm_w) / 2, py + 6,
+                                                     g_ppm_w, g_ppm_h, g_ppm_pix);
+                                drawn_h = g_ppm_h;
+                            } else {
+                                int dw, dh;
+                                if (g_ppm_w * avail_h >= g_ppm_h * avail_w) {
+                                    dw = avail_w;
+                                    dh = (g_ppm_h * avail_w) / g_ppm_w;
+                                } else {
+                                    dh = avail_h;
+                                    dw = (g_ppm_w * avail_h) / g_ppm_h;
+                                }
+                                if (dw < 1) dw = 1;
+                                if (dh < 1) dh = 1;
+                                uint32_t *scaled = (uint32_t *)malloc((size_t)dw * (size_t)dh * 4u);
+                                if (scaled) {
+                                    for (int sy = 0; sy < dh; sy++) {
+                                        int src_y = (sy * g_ppm_h) / dh;
+                                        for (int sx = 0; sx < dw; sx++) {
+                                            int src_x = (sx * g_ppm_w) / dw;
+                                            scaled[sy * dw + sx] = g_ppm_pix[src_y * g_ppm_w + src_x];
+                                        }
+                                    }
+                                    minios_canvas_blit32(px + (pw - dw) / 2, py + 6,
+                                                         dw, dh, scaled);
+                                    free(scaled);
+                                    drawn_h = dh;
+                                }
+                            }
+                        }
+                        strcpy(dim, "PPM ");
+                        fmt_u32(nb, (uint32_t)g_ppm_src_w);
+                        strcat(dim, nb);
+                        strcat(dim, "x");
+                        fmt_u32(nb, (uint32_t)g_ppm_src_h);
+                        strcat(dim, nb);
+                        if (drawn_h > 0) {
+                            ui_text_clip(px + 6, py + 6 + drawn_h + 4, dim,
                                          pw - 12, ui_sec());
                         } else {
-                            strcpy(dim, "PPM ");
-                            fmt_u32(nb, (uint32_t)g_ppm_src_w);
-                            strcat(dim, nb);
-                            strcat(dim, "x");
-                            fmt_u32(nb, (uint32_t)g_ppm_src_h);
-                            strcat(dim, nb);
                             strcat(dim, " (widen pane)");
                             ui_text_clip(px + 6, py + 8, dim, pw - 12, ui_sec());
                         }

@@ -192,7 +192,12 @@ def main() -> int:
         h = None
         try:
             boot_data = wait_for(log1, b"[ahci] port=", 0, 25.0)
-            m = re.search(rb"\[ahci\] port=(\d+) sectors=(\d+) model=(.*)", boot_data)
+            t_line = time.time() + 5.0
+            m = re.search(rb"\[ahci\] port=(\d+) sectors=(\d+) model=([^\r\n]*)\r?\n", boot_data)
+            while not m and time.time() < t_line:
+                time.sleep(0.05)
+                boot_data = log1.read_bytes()
+                m = re.search(rb"\[ahci\] port=(\d+) sectors=(\d+) model=([^\r\n]*)\r?\n", boot_data)
             assert m, f"malformed [ahci] log: {boot_data!r}"
             print(
                 f"[PASS] 1. q35 + OVMF UEFI detected SATA AHCI: port={int(m.group(1))} "

@@ -156,9 +156,20 @@ static void nvme_queue_reset(struct nvme_queue *q, u16 qid,
     q->pad = 0;
 }
 
+static u8 nvme_faulted = 0u;
+
+static int nvme_fault(void) {
+    nvme_wr32(NVME_REG_CC, 0u);
+    nvme_faulted = 1u;
+    nvme_dev.present = 0u;
+    return 0;
+}
+
 /* Submit one 64-byte command and synchronously poll its completion entry. */
 static int nvme_submit(struct nvme_queue *q, u8 opcode, u32 nsid,
                        u32 prp1, u32 cdw10, u32 cdw11, u32 cdw12) {
+    if (nvme_faulted)
+        return 0;
     u16 cid = ++nvme_next_cid;
     if (cid == 0u)
         cid = ++nvme_next_cid;
@@ -197,11 +208,11 @@ static int nvme_submit(struct nvme_queue *q, u8 opcode, u32 nsid,
         }
         if ((spin & 0x3FFu) == 0u) {
             if ((u32)(kernel_ticks() - start) >= 500u)
-                return 0;
+                return nvme_fault();
             __asm__ __volatile__("pause");
         }
     }
-    return 0;
+    return nvme_fault();
 }
 
 static void nvme_parse_model(const u8 *id_ctrl, char *out) {
@@ -389,6 +400,7 @@ static int nvme_probe_controller(const struct pci_dev *dev) {
 }
 
 int nvme_init(void) {
+    nvme_faulted = 0u;
     nvme_dev.present = 0u;
     nvme_dev.sectors = 0u;
     nvme_dev.nsid = 0u;
@@ -406,7 +418,7 @@ int nvme_init(void) {
 }
 
 int nvme_present(void) {
-    return nvme_dev.present != 0u;
+    return (nvme_dev.present && !nvme_faulted) ? 1 : 0;
 }
 
 void nvme_get_info(struct nvme_info *out) {

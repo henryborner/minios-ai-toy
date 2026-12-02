@@ -7575,7 +7575,7 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
     if (!cpl_reported) {
         cpl_reported = 1;
         if ((cs & 3) == 3)
-            gui_sys_print("[kernel] syscall from CPL=3 (CS=0x1B)\n");
+            serial_puts("[kernel] syscall from CPL=3 (CS=0x1B)\r\n");
         else
             gui_sys_print("[kernel] syscall from non-user CS!\n");
     }
@@ -8526,8 +8526,18 @@ void kmain(void) {
     (void)xhci_init();
     if (e1000_init())
         net_init();
-    if (blk_init())
-        (void)fat32_mount();
+    if (blk_init()) {
+        int nblk = blk_device_count();
+        int mounted = 0;
+        for (int bi = 0; bi < nblk; bi++) {
+            if (blk_select(bi) && fat32_mount()) {
+                mounted = 1;
+                break;
+            }
+        }
+        if (!mounted && nblk > 0)
+            (void)blk_select(0);
+    }
     gui_shell_boot(ctrl_seen || ctrl_down);
     int autoexec_pending = ramfile_find("AUTOEXEC.PY") >= 0;
     u32 autoexec_at = ticks + 300;
