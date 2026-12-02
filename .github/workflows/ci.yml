@@ -80,6 +80,9 @@ jobs:
       - name: Run 64-bit UEFI OVMF (CD-ROM + USB-HDD + Raw ESP) boot suite
         run: python3 c/tests/uefi_boot_test.py
 
+      - name: Run q35 + OVMF UEFI + SATA AHCI FAT32 disk suite
+        run: python3 c/tests/ahci_test.py
+
       - name: Convert QEMU screenshots to PNG
         if: always()
         run: |

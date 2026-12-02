@@ -13,7 +13,8 @@
 #define SYS_ARG3(f) (((u32 *)(f))[5]) /* EDX */
 #define SYS_RET(f)  (((u32 *)(f))[7]) /* EAX */
 #include "fdc.h"
-#include "ata.h"
+#include "pci.h"
+#include "blk.h"
 #include "fat32.h"
 #include "umpz.h"
 
@@ -1341,13 +1342,18 @@ static void gdt_install(void) {
 #define KMAP_BASE           0xF8000000u
 #define KMAP_PD3_IDX        ((KMAP_BASE - 0xC0000000u) >> 21)
 #define KMAP_SLOTS          32u
+#define MMIO_BASE           0xE2000000u
+#define MMIO_PD3_IDX        ((MMIO_BASE - 0xC0000000u) >> 21)
+#define MMIO_MAX_PAGES      512u
 
 static u64 kern_pd1[512] __attribute__((aligned(4096)));
 static u64 kern_pd2[512] __attribute__((aligned(4096)));
 static u64 kern_pd3[512] __attribute__((aligned(4096)));
 static u64 direct_pt[LOW_DIRECT_PT_COUNT][512] __attribute__((aligned(4096)));
 static u64 kmap_pt[512] __attribute__((aligned(4096)));
+static u64 mmio_pt[512] __attribute__((aligned(4096)));
 static u32 kmap_used_mask;
+static u32 mmio_next_slot;
 
 static u64 boot_pdpt[4] __attribute__((aligned(32)));
 static u64 boot_pd0[512] __attribute__((aligned(4096)));
@@ -1360,13 +1366,16 @@ static void init_shared_pae_pds(void) {
         kern_pd2[i] = (0x40000000ULL + ((u64)i << 21)) | 0x083ULL;
         kern_pd3[i] = 0;
         kmap_pt[i] = 0;
+        mmio_pt[i] = 0;
     }
     for (u32 i = 0; i < 256; i++)
         kern_pd3[i] = (0x80000000ULL + ((u64)i << 21)) | 0x083ULL;
     for (u32 i = 0; i < LOW_DIRECT_PT_COUNT; i++)
         kern_pd3[LOW_DIRECT_PD3_IDX + i] = (u64)(u32)direct_pt[i] | 0x003ULL;
     kern_pd3[KMAP_PD3_IDX] = (u64)(u32)kmap_pt | 0x003ULL;
+    kern_pd3[MMIO_PD3_IDX] = (u64)(u32)mmio_pt | 0x003ULL;
     kmap_used_mask = 0;
+    mmio_next_slot = 0;
 }
 
 static void enable_pae(void) {
@@ -2603,6 +2612,45 @@ u32 kernel_free_frames(void) {
 
 u32 kernel_total_frames(void) {
     return frame_total;
+}
+
+/* Map a 64-bit physical PCI MMIO BAR region into the shared uncacheable
+ * 2 MiB PAE MMIO window (0xE2000000..0xE21FFFFF). */
+void *kernel_mmio_map(u64 phys, u32 bytes) {
+    if (bytes == 0u || phys >= 0x0008000000000000ULL)
+        return 0;
+    u64 page_base = phys & PAE_ADDR_MASK;
+    u32 page_off = (u32)(phys & 0xFFFULL);
+    u32 pages = (page_off + bytes + 0xFFFu) >> 12;
+    if (pages == 0u || mmio_next_slot + pages > MMIO_MAX_PAGES)
+        return 0;
+    u32 slot = mmio_next_slot;
+    mmio_next_slot += pages;
+    for (u32 i = 0; i < pages; i++) {
+        u64 pa = page_base + ((u64)i << 12);
+        mmio_pt[slot + i] = pa | 0x01BULL; /* Present | RW | PWT | PCD */
+        frame_invlpg(MMIO_BASE + ((slot + i) << 12));
+    }
+    return (void *)(MMIO_BASE + (slot << 12) + page_off);
+}
+
+/* Allocate physically contiguous zeroed 32-bit DMA pages (< LOWMEM_MAX). */
+void *kernel_dma_alloc_low(u32 pages, u32 *out_phys) {
+    if (pages == 0u)
+        return 0;
+    u32 phys = frame_alloc_low_pages(pages);
+    if (!phys)
+        phys = frame_alloc_pages(pages);
+    if (!phys)
+        return 0;
+    frame_zero(phys, pages);
+    if (out_phys)
+        *out_phys = phys;
+    return direct_ptr(phys);
+}
+
+u32 kernel_ticks(void) {
+    return ticks;
 }
 
 static int task_guard_pte(u8 *base, int present);
@@ -8017,11 +8065,11 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
             struct user_diskinfo di;
             for (u32 i = 0; i < sizeof(di); i++)
                 ((u8 *)&di)[i] = 0;
-            struct ata_info ai;
-            ata_get_info(&ai);
-            di.present = ai.present;
-            di.total_sectors = ai.sectors;
-            copy_cstr(ai.model, di.model, sizeof(di.model));
+            struct blk_info bi;
+            blk_get_info(&bi);
+            di.present = bi.present;
+            di.total_sectors = bi.sectors;
+            copy_cstr(bi.model, di.model, sizeof(di.model));
             if (fat32_mounted()) {
                 di.mounted = 1u;
                 struct fat32_statfs fs;
@@ -8141,7 +8189,7 @@ void kmain(void) {
     sched_init_task0();
     kernel_protections_on();
     savefs_restore();
-    if (ata_init())
+    if (blk_init())
         (void)fat32_mount();
     gui_shell_boot(ctrl_seen || ctrl_down);
     int autoexec_pending = ramfile_find("AUTOEXEC.PY") >= 0;

@@ -1,0 +1,91 @@
+/* MiniOS 2.0 Unified Block Device Abstraction (ATA IDE -> SATA AHCI -> NVMe).
+ * 100% original MIT code.
+ */
+#include "blk.h"
+#include "ata.h"
+#include "ahci.h"
+
+#define BLK_NONE 0
+#define BLK_ATA  1
+#define BLK_AHCI 2
+
+static int blk_backend = BLK_NONE;
+
+static void blk_copy_str(const char *src, char *dst, unsigned int cap) {
+    unsigned int i = 0;
+    while (i + 1u < cap && src[i]) {
+        dst[i] = src[i];
+        i++;
+    }
+    dst[i] = 0;
+}
+
+int blk_init(void) {
+    blk_backend = BLK_NONE;
+    if (ata_init()) {
+        blk_backend = BLK_ATA;
+        return 1;
+    }
+    if (ahci_init()) {
+        blk_backend = BLK_AHCI;
+        return 1;
+    }
+    return 0;
+}
+
+int blk_present(void) {
+    if (blk_backend == BLK_ATA)
+        return ata_present();
+    if (blk_backend == BLK_AHCI)
+        return ahci_present();
+    return 0;
+}
+
+void blk_get_info(struct blk_info *out) {
+    if (!out)
+        return;
+    out->present = 0;
+    out->sectors = 0;
+    out->backend[0] = 0;
+    out->model[0] = 0;
+
+    if (blk_backend == BLK_ATA) {
+        struct ata_info ai;
+        ata_get_info(&ai);
+        out->present = ai.present;
+        out->sectors = ai.sectors;
+        blk_copy_str("ATA", out->backend, sizeof(out->backend));
+        blk_copy_str(ai.model, out->model, sizeof(out->model));
+    } else if (blk_backend == BLK_AHCI) {
+        struct ahci_info hi;
+        ahci_get_info(&hi);
+        out->present = hi.present;
+        out->sectors = hi.sectors;
+        blk_copy_str("AHCI", out->backend, sizeof(out->backend));
+        blk_copy_str(hi.model, out->model, sizeof(out->model));
+    }
+}
+
+int blk_read_sector(unsigned int lba, unsigned char *dst) {
+    if (blk_backend == BLK_ATA)
+        return ata_read_sector(lba, dst);
+    if (blk_backend == BLK_AHCI)
+        return ahci_read_sector(lba, dst);
+    return 0;
+}
+
+int blk_write_sector(unsigned int lba, const unsigned char *src) {
+    if (blk_backend == BLK_ATA)
+        return ata_write_sector(lba, src);
+    if (blk_backend == BLK_AHCI)
+        return ahci_write_sector(lba, src);
+    return 0;
+}
+
+int blk_flush(void) {
+    if (blk_backend == BLK_ATA)
+        return ata_flush();
+    if (blk_backend == BLK_AHCI)
+        return ahci_flush();
+    return 0;
+}

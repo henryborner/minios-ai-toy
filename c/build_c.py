@@ -225,7 +225,10 @@ def main() -> int:
     sched_o = BUILD / "sched.o"
     gui_o = BUILD / "gui.o"
     fdc_o = BUILD / "fdc.o"
+    pci_o = BUILD / "pci.o"
     ata_o = BUILD / "ata.o"
+    ahci_o = BUILD / "ahci.o"
+    blk_o = BUILD / "blk.o"
     fat32_o = BUILD / "fat32.o"
     kernel_o = BUILD / "kernel.o"
     umpz_o = BUILD / "umpz.o"
@@ -294,25 +297,28 @@ def main() -> int:
         "-mno-sse", "-mno-mmx", "-mno-80387", "-msoft-float",
         "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "fdc.c", "-o", str(fdc_o),
     ])
-    run([
-        clang, "--target=i386-unknown-none-elf", "-m32", "-march=i586",
-        "-ffreestanding", "-fno-pic", "-fno-pie", "-fno-stack-protector",
-        "-fno-builtin", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
-        "-mno-sse", "-mno-mmx", "-mno-80387", "-msoft-float",
-        "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "ata.c", "-o", str(ata_o),
-    ])
-    run([
-        clang, "--target=i386-unknown-none-elf", "-m32", "-march=i586",
-        "-ffreestanding", "-fno-pic", "-fno-pie", "-fno-stack-protector",
-        "-fno-builtin", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
-        "-mno-sse", "-mno-mmx", "-mno-80387", "-msoft-float",
-        "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "fat32.c", "-o", str(fat32_o),
-    ])
+    for src_name, obj_path in [
+        ("pci.c", pci_o),
+        ("ata.c", ata_o),
+        ("ahci.c", ahci_o),
+        ("blk.c", blk_o),
+        ("fat32.c", fat32_o),
+    ]:
+        run([
+            clang, "--target=i386-unknown-none-elf", "-m32", "-march=i586",
+            "-ffreestanding", "-fno-pic", "-fno-pie", "-fno-stack-protector",
+            "-fno-builtin", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
+            "-mno-sse", "-mno-mmx", "-mno-80387", "-msoft-float",
+            "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections",
+            "-fomit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra",
+            "-c", src_name, "-o", str(obj_path),
+        ])
     run([
         ld, "-m", "elf_i386", "-T", "linker.ld",
         "--gc-sections", "--icf=all", "-Map", str(BUILD / "kernel.map"), "-o", str(kernel_elf), str(entry), str(interrupts_o),
         str(usermode_o), str(sched_o), str(user_blob_o),
-        str(kernel_o), str(umpz_o), str(gui_o), str(fdc_o), str(ata_o), str(fat32_o),
+        str(kernel_o), str(umpz_o), str(gui_o), str(fdc_o),
+        str(pci_o), str(ata_o), str(ahci_o), str(blk_o), str(fat32_o),
     ])
     run([objcopy, "-O", "binary", str(kernel_elf), str(kernel_bin)])
     kernel_data = kernel_bin.read_bytes()

@@ -1,0 +1,19 @@
+#ifndef MINIOS_BLK_H
+#define MINIOS_BLK_H
+
+/* Unified MiniOS 2.0 block storage interface (ATA IDE / SATA AHCI / NVMe). */
+struct blk_info {
+    unsigned int present;
+    unsigned int sectors;
+    char backend[12];
+    char model[44];
+};
+
+int  blk_init(void);
+int  blk_present(void);
+void blk_get_info(struct blk_info *out);
+int  blk_read_sector(unsigned int lba, unsigned char *dst);
+int  blk_write_sector(unsigned int lba, const unsigned char *src);
+int  blk_flush(void);
+
+#endif /* MINIOS_BLK_H */

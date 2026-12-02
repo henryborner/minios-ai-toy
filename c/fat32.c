@@ -2,7 +2,7 @@
  * 100% original MIT code. Supports MBR/superfloppy volumes and 8.3 directories.
  */
 #include "fat32.h"
-#include "ata.h"
+#include "blk.h"
 #include "gui.h"
 
 extern void *kernel_alloc_pages_zero(unsigned int pages);
@@ -113,7 +113,7 @@ static u32 sec_pick_slot(u32 lba, int *out_hit) {
 
 static int sec_flush_slot(u32 idx) {
     if (idx < CACHE_SLOTS && f32.cache_valid[idx] && f32.cache_dirty[idx]) {
-        if (!ata_write_sector(f32.cache_lba[idx], f32.cache + idx * 512u))
+        if (!blk_write_sector(f32.cache_lba[idx], f32.cache + idx * 512u))
             return 0;
         f32.cache_dirty[idx] = 0u;
     }
@@ -141,7 +141,7 @@ static u8 *sec_read(u32 lba) {
         return 0;
     f32.cache_valid[s] = 0u;
     u8 *buf = f32.cache + s * 512u;
-    if (!ata_read_sector(lba, buf))
+    if (!blk_read_sector(lba, buf))
         return 0;
     f32.cache_valid[s] = 1u;
     f32.cache_dirty[s] = 0u;
@@ -644,10 +644,10 @@ static int try_mount_vbr(u32 lba) {
 }
 
 int fat32_mount(void) {
-    struct ata_info ai;
-    ata_get_info(&ai);
+    struct blk_info bi;
+    blk_get_info(&bi);
     f32.mounted = 0u;
-    if (!ai.present)
+    if (!bi.present)
         return 0;
 
     if (!f32.cache) {
@@ -661,7 +661,7 @@ int fat32_mount(void) {
         f32.cache_age[i] = 0u;
     }
     f32.cache_tick = 0u;
-    f32.disk_secs = ai.sectors;
+    f32.disk_secs = bi.sectors;
 
     if (try_mount_vbr(0u))
         return 1;
@@ -710,7 +710,7 @@ int fat32_flush(void) {
     }
     if (!sec_flush_all())
         return 0;
-    return ata_flush();
+    return blk_flush();
 }
 
 int fat32_statfs(struct fat32_statfs *out) {
