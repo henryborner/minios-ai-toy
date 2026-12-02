@@ -70,6 +70,17 @@ static void fmt_kb(char *buf, uint32_t bytes) {
     }
 }
 
+static void fmt_mem_kb(char *buf, uint32_t kb) {
+    char nbuf[16];
+    if (kb >= 10240u) {
+        fmt_u32(nbuf, kb / 1024u);
+        strcpy(buf, nbuf); strcat(buf, " MB");
+    } else {
+        fmt_u32(nbuf, kb);
+        strcpy(buf, nbuf); strcat(buf, " KB");
+    }
+}
+
 static void fmt_uptime(char *buf, uint32_t s) {
     uint32_t h = s / 3600u, m = (s / 60u) % 60u, sec = s % 60u;
     buf[0] = (char)('0' + (h / 10u) % 10u);
@@ -177,14 +188,14 @@ static void draw_system(int cx, int cy, int cw) {
     int sw = 0, sh = 0;
     minios_screen_size(&sw, &sh);
 
-    int c1_h = 114;
+    int c1_h = 132;
     ui_panel(cx, cy, cw, c1_h);
     ui_panel_header(cx, cy, cw, "Display & Runtime");
 
     char line[64], n1[16], n2[16];
     fmt_u32(n1, (uint32_t)sw); fmt_u32(n2, (uint32_t)sh);
     strcpy(line, n1); strcat(line, " x "); strcat(line, n2);
-    strcat(line, sw >= 640 ? " (32bpp VBE LFB)" : " (VGA)");
+    strcat(line, sw >= 640 ? " (32bpp VBE/GOP LFB)" : " (VGA)");
     ui_text_clip(cx + 12, cy + 32, "Display:", 80, ui_sec());
     ui_text_clip(cx + 96, cy + 32, line, cw - 108, ui_pri());
 
@@ -198,7 +209,10 @@ static void draw_system(int cx, int cy, int cw) {
     ui_text_clip(cx + 96, cy + 72, line, cw - 108, ui_pri());
 
     ui_text_clip(cx + 12, cy + 92, "Kernel:", 80, ui_sec());
-    ui_text_clip(cx + 96, cy + 92, "MiniOS 2.0 (i386)", cw - 108, ui_pri());
+    ui_text_clip(cx + 96, cy + 92, "MiniOS 2.0 (i386 PAE)", cw - 108, ui_pri());
+
+    ui_text_clip(cx + 12, cy + 112, "Framebuffer 32bpp LFB | PAE paging",
+                 cw - 24, ui_sec());
 
     int c2_y = cy + c1_h + 10;
     int c2_h = 108;
@@ -207,8 +221,8 @@ static void draw_system(int cx, int cy, int cw) {
 
     uint32_t used_fr = si.total_frames > si.free_frames
                            ? (si.total_frames - si.free_frames) : 0;
-    fmt_u32(n1, used_fr * 4u); fmt_u32(n2, si.total_frames * 4u);
-    strcpy(line, n1); strcat(line, " KB / "); strcat(line, n2); strcat(line, " KB used");
+    fmt_mem_kb(n1, used_fr * 4u); fmt_mem_kb(n2, si.total_frames * 4u);
+    strcpy(line, n1); strcat(line, " / "); strcat(line, n2); strcat(line, " used");
     ui_text_clip(cx + 12, c2_y + 32, line, cw - 24, ui_pri());
     ui_progress_bar(cx + 12, c2_y + 48, cw - 24, 14, used_fr,
                     si.total_frames ? si.total_frames : 1u, ui_accent());
@@ -249,32 +263,71 @@ static void draw_storage(int cx, int cy, int cw) {
         else { ro_cnt++; ro_bytes += de.size; }
     }
 
-    int c1_h = 122;
+    /* Card 1: C: MiniFS & SaveFS (cy .. cy+96) */
+    int c1_h = 96;
     ui_panel(cx, cy, cw, c1_h);
-    ui_panel_header(cx, cy, cw, "Storage & SaveFS");
+    ui_panel_header(cx, cy, cw, "C: MiniFS & SaveFS");
 
-    char line[64], n1[16], n2[16];
+    char line[80], n1[16], n2[16];
     fmt_u32(n1, ro_cnt); fmt_kb(n2, ro_bytes);
-    strcpy(line, "MiniFS (RO): "); strcat(line, n1); strcat(line, " files, "); strcat(line, n2);
+    strcpy(line, "MiniFS RO: "); strcat(line, n1); strcat(line, " files, "); strcat(line, n2);
     ui_text_clip(cx + 12, cy + 32, line, cw - 24, ui_pri());
 
     fmt_u32(n1, rw_cnt); fmt_kb(n2, rw_bytes);
-    strcpy(line, "SaveFS (RW): "); strcat(line, n1); strcat(line, " files, "); strcat(line, n2);
+    strcpy(line, "SaveFS RW: "); strcat(line, n1); strcat(line, " files, "); strcat(line, n2);
     ui_text_clip(cx + 12, cy + 50, line, cw - 24, ui_pri());
 
-    ui_progress_bar(cx + 12, cy + 66, cw - 24, 12, rw_bytes, 65536u, UI_COL_TEAL);
+    ui_progress_bar(cx + 12, cy + 62, cw - 24, 8, rw_bytes, 65536u, UI_COL_TEAL);
 
-    int bx = cx + 12, by = cy + 86;
-    ui_button(bx, by, 144, 28, "Sync to Floppy", 1, ui_hit(g_mx, g_my, bx, by, 144, 28));
+    int b1x = cx + 12, b1y = cy + 74;
+    ui_button(b1x, b1y, 116, 20, "Sync Floppy", 1,
+              ui_hit(g_mx, g_my, b1x, b1y, 116, 20));
 
-    int c2_y = cy + c1_h + 10;
-    int c2_h = 102;
+    /* Card 2: D: FAT32 Volume (c2_y .. c2_y+110) */
+    int c2_y = cy + 106;
+    int c2_h = 110;
+    struct minios_diskinfo di;
+    memset(&di, 0, sizeof(di));
+    minios_disk_info(&di);
     ui_panel(cx, c2_y, cw, c2_h);
-    ui_panel_header(cx, c2_y, cw, "About MiniOS 2.0");
-    draw_m_logo(cx + 14, c2_y + 34, ui_accent());
-    ui_text_clip(cx + 36, c2_y + 32, "MiniOS 2.0 (32-bit Ring 3)", cw - 48, ui_pri());
-    ui_text_clip(cx + 36, c2_y + 48, "Native .MEX + MiniCC + MicroPython", cw - 48, ui_sec());
-    ui_text_clip(cx + 14, c2_y + 70, "1.44 MB Floppy | MIT | (c) 2026", cw - 28, ui_sec());
+    ui_panel_header(cx, c2_y, cw, "D: FAT32 Volume");
+
+    if (di.mounted) {
+        strcpy(line, di.model);
+        if (di.label[0] != 0) {
+            strcat(line, " (");
+            strcat(line, di.label);
+            strcat(line, ")");
+        }
+        ui_text_clip(cx + 12, c2_y + 32, line, cw - 24, ui_pri());
+
+        uint32_t used_kb = di.total_kb > di.free_kb ? (di.total_kb - di.free_kb) : 0;
+        fmt_mem_kb(n1, used_kb); fmt_mem_kb(n2, di.total_kb);
+        strcpy(line, n1); strcat(line, " / "); strcat(line, n2); strcat(line, " used");
+        ui_text_clip(cx + 12, c2_y + 50, line, cw - 24, ui_sec());
+        ui_progress_bar(cx + 12, c2_y + 64, cw - 24, 8, used_kb,
+                        di.total_kb ? di.total_kb : 1u, ui_accent());
+
+        int b2x = cx + 12, b2y = c2_y + 78;
+        ui_button(b2x, b2y, 136, 24, "Open D: in Files", 0,
+                  ui_hit(g_mx, g_my, b2x, b2y, 136, 24));
+    } else {
+        ui_text_clip(cx + 12, c2_y + 32, "No FAT32 drive mounted (IDE/AHCI/NVMe)",
+                     cw - 24, ui_sec());
+    }
+
+    /* Card 3: About MiniOS 2.0 (c3_y .. c3_y+92) */
+    int c3_y = c2_y + 116;
+    int c3_h = 92;
+    ui_panel(cx, c3_y, cw, c3_h);
+    ui_panel_header(cx, c3_y, cw, "About MiniOS 2.0");
+    draw_m_logo(cx + 14, c3_y + 34, ui_accent());
+    ui_text_clip(cx + 36, c3_y + 32, "MiniOS 2.0 (32-bit Ring 3)", cw - 48, ui_pri());
+    ui_text_clip(cx + 36, c3_y + 48, "Floppy / Hybrid ISO / 64-bit UEFI |",
+                 cw - 48, ui_sec());
+    ui_text_clip(cx + 36, c3_y + 62, "IDE/AHCI/NVMe/xHCI", cw - 48, ui_sec());
+    ui_text_clip(cx + 14, c3_y + 76, "1.44 MB Floppy | MIT | (c) 2026",
+                 cw - 28, ui_sec());
 }
 
 static void render(void) {
@@ -333,7 +386,7 @@ static void handle_click(int mx, int my) {
             g_term_dark = 0; minios_theme(0); strcpy(g_status, "Terminal: Light Mode"); return;
         }
     } else if (g_tab == 1) {
-        int by = cy + 114 + 10 + 70;
+        int by = cy + 132 + 10 + 70;
         if (ui_hit(mx, my, cx + 12, by, 148, 28)) {
             const char *argv[2] = { "TOP.MEX", "-g" };
             struct minios_spawn_req req;
@@ -357,9 +410,29 @@ static void handle_click(int mx, int my) {
             }
         }
     } else if (g_tab == 3) {
-        if (ui_hit(mx, my, cx + 12, cy + 86, 144, 28)) {
-            minios_sync();
-            strcpy(g_status, "SaveFS synced to floppy");
+        if (ui_hit(mx, my, cx + 12, cy + 74, 116, 20)) {
+            if (minios_sync() == 0)
+                strcpy(g_status, "SaveFS synced to floppy");
+            else
+                strcpy(g_status, "Sync skipped (no floppy / RAM mode)");
+            return;
+        }
+        int c2_y = cy + 106;
+        if (ui_hit(mx, my, cx + 12, c2_y + 78, 136, 24)) {
+            struct minios_diskinfo di;
+            memset(&di, 0, sizeof(di));
+            if (minios_disk_info(&di) == 0 && di.mounted) {
+                const char *argv[2] = { "FILES.MEX", "D:/" };
+                struct minios_spawn_req req;
+                memset(&req, 0, sizeof(req));
+                req.name = "FILES.MEX"; req.argv = argv; req.argc = 2;
+                req.console_id = -1; req.pipe_in = -1; req.pipe_out = -1;
+                req.flags = MINIOS_SPAWN_BG;
+                minios_spawn_ex(&req);
+                strcpy(g_status, "Opened D: in Files");
+            } else {
+                strcpy(g_status, "No FAT32 drive mounted");
+            }
         }
     }
 }

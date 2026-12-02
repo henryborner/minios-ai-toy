@@ -386,14 +386,15 @@ Refresh with `python tools/codemap.py map`.
 - `L18:rnd()` | `L34:load_hs()` | `L45:save_hs()` | `L54:snake_has()` | `L61:run_snake()`
 - `L187:life_randomize()` | `L193:life_step()` | `L213:run_life()` | `L272:main()`
 
-## `sdk/apps/notepad/main.c` (1224 lines)
-- `L103:ends_ci()` | `L116:is_d_path()` | `L120:normalize_name()` | `L163:file_kind_tag()` | `L170:is_runnable()`
-- `L174:reset_buffer()` | `L189:load_file()` | `L260:save_file()` | `L285:save_and_sync()` | `L301:run_current_file()`
-- `L362:max_line_length()` | `L371:clamp_cursor()` | `L380:ensure_cursor_visible()` | `L397:ed_insert_char()` | `L407:ed_enter()`
-- `L420:ed_backspace()` | `L442:ed_delete()` | `L460:ed_delete_line()` | `L475:ed_dup_line()` | `L486:is_word_ch()`
-- `L491:ed_has_sel()` | `L495:ed_sel_bounds()` | `L503:ed_clear_sel()` | `L507:ed_select_all()` | `L515:ed_delete_sel()`
-- `L547:ed_copy_sel_or_line()` | `L574:ed_copy_line()` | `L578:ed_cut_line()` | `L591:ed_paste()` | `L610:request_action()`
-- `L642:handle_editor_key()` | `L771:main()`
+## `sdk/apps/notepad/main.c` (1667 lines)
+- `L129:syn_kw()` | `L230:ends_ci()` | `L243:detect_lang()` | `L249:is_d_path()` | `L253:normalize_name()`
+- `L296:file_kind_tag()` | `L303:is_runnable()` | `L307:reset_buffer()` | `L322:load_file()` | `L393:save_file()`
+- `L418:save_and_sync()` | `L434:run_current_file()` | `L495:max_line_length()` | `L504:clamp_cursor()` | `L513:ensure_cursor_visible()`
+- `L530:ed_insert_char()` | `L540:ed_enter()` | `L577:ed_backspace()` | `L599:ed_delete()` | `L617:ed_delete_line()`
+- `L632:ed_dup_line()` | `L643:is_word_ch()` | `L648:ed_has_sel()` | `L652:ed_sel_bounds()` | `L660:ed_clear_sel()`
+- `L664:ed_select_all()` | `L672:ed_delete_sel()` | `L704:ed_copy_sel_or_line()` | `L731:ed_copy_line()` | `L735:ed_cut_line()`
+- `L748:ed_paste()` | `L767:request_action()` | `L799:ci_lower_ch()` | `L805:fmt_int()` | `L823:ci_find_in_line()`
+- `L843:ed_find_next()` | `L882:ed_replace_all()` | `L934:ed_goto_line()` | `L947:handle_editor_key()` | `L1099:main()`
 
 ## `sdk/apps/paint/main.c` (927 lines)
 - `L70:path_basename()` | `L80:normalize_path()` | `L115:update_title()` | `L123:isqrt_i()` | `L134:hsv_to_rgb24()`
@@ -403,10 +404,10 @@ Refresh with `python tools/codemap.py map`.
 - `L440:tool_btn_y()` | `L447:tool_btn_h()` | `L454:draw_tool_icon()` | `L519:draw_prompt_overlay()` | `L547:redraw_all()`
 - `L614:pick_spectrum()` | `L625:start_prompt()` | `L639:main()`
 
-## `sdk/apps/settings/main.c` (421 lines)
-- `L42:draw_m_logo()` | `L50:fmt_u32()` | `L62:fmt_kb()` | `L73:fmt_uptime()` | `L86:draw_sidebar()`
-- `L109:draw_appearance()` | `L173:draw_system()` | `L221:draw_keyboard()` | `L243:draw_storage()` | `L280:render()`
-- `L299:handle_click()` | `L367:main()`
+## `sdk/apps/settings/main.c` (494 lines)
+- `L42:draw_m_logo()` | `L50:fmt_u32()` | `L62:fmt_kb()` | `L73:fmt_mem_kb()` | `L84:fmt_uptime()`
+- `L97:draw_sidebar()` | `L120:draw_appearance()` | `L184:draw_system()` | `L235:draw_keyboard()` | `L257:draw_storage()`
+- `L333:render()` | `L352:handle_click()` | `L440:main()`
 
 ## `sdk/apps/shell/main.c` (2444 lines)
 - `L30:struct bg_job` | `L36:struct stage` | `L48:enum sink_kind` | `L55:struct out_sink` | `L65:enum src_kind`
