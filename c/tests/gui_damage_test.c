@@ -438,21 +438,19 @@ static void tdt_run(void) {
         TDT_STEP("close-restore");
     }
 
-    /* Desktop right-click themes (context menu without a console target). */
+    /* Blank desktop right-click no longer opens a kernel context menu (Ring-3
+     * FILES.MEX --desktop owns VBE desktop right-click), and direct desktop
+     * theme switches still repaint cleanly via dirty rects. */
     {
-        int x = scr_w - 20;
-        int y = 10;
-        int cx, cy;
-        tdt_right_click(x, y);
-        TDT_STEP("context-desktop-open");
-        tdt_context_pos(x, y, 9, &cx, &cy);
-        tdt_click(cx + 4, cy + (UI_HI ? 4 : 2) + 6 * CTX_ITEM_H + CTX_ITEM_H / 2);
-        TDT_STEP("context-theme-midnight");
-        tdt_right_click(x, y);
-        TDT_STEP("context-desktop-open-2");
-        tdt_context_pos(x, y, 9, &cx, &cy);
-        tdt_click(cx + 4, cy + (UI_HI ? 4 : 2) + 5 * CTX_ITEM_H + CTX_ITEM_H / 2);
-        TDT_STEP("context-theme-classic");
+        tdt_right_click(scr_w - 20, 10);
+        TDT_REQUIRE(!ctx_open, "desktop-rclick-noop",
+                    "kernel desktop context menu should be removed");
+        gui_desktop_theme(1);
+        TDT_STEP("desktop-theme-midnight");
+        gui_desktop_theme(3);
+        TDT_STEP("desktop-theme-classic");
+        gui_desktop_theme(0);
+        TDT_STEP("desktop-theme-slate");
     }
 
     /* Explicit terminal themes. */

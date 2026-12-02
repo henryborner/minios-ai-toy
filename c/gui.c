@@ -2497,66 +2497,8 @@ static const char *icon_names[6] = {
 };
 static const u8 icon_cols[6] = { 1, 2, 3, 5, 12, 6 };
 
-static void draw_icon_badge(int i, int bx, int by) {
-    if (i == 0) {
-        /* Terminal card badge: dark slate with cyan >_ */
-        draw_card(bx, by, 34, 34, COL_DARK_WIN, COL_DARK_BDR);
-        fill_rect(bx + 1, by + 1, 32, 6, COL_DARK_CARD);
-        text(bx + 6, by + 11, ">_", 11);
-    } else if (i == 1) {
-        /* Python card badge: Accent blue + gold/white */
-        draw_card(bx, by, 34, 34, COL_ACCENT, COL_ACCENT_HOV);
-        fill_rect(bx + 7, by + 9, 14, 6, 15);
-        fill_rect(bx + 13, by + 19, 14, 6, 14);
-        fill_rect(bx + 10, by + 11, 2, 2, COL_ACCENT);
-        fill_rect(bx + 22, by + 21, 2, 2, COL_ACCENT);
-    } else if (i == 2) {
-        /* Files folder icon: crisp amber folder silhouette */
-        fill_rect(bx + 3, by + 7, 13, 5, 14);
-        draw_card(bx + 2, by + 11, 30, 19, 14, 6);
-        fill_rect(bx + 3, by + 12, 28, 2, 15);
-    } else if (i == 3) {
-        /* Editor document card */
-        draw_card(bx + 4, by + 2, 26, 30, 15, COL_BORDER);
-        fill_rect(bx + 8, by + 8, 16, 2, COL_ACCENT);
-        fill_rect(bx + 8, by + 13, 18, 2, COL_TEXT_SEC);
-        fill_rect(bx + 8, by + 18, 14, 2, COL_TEXT_SEC);
-        fill_rect(bx + 8, by + 23, 17, 2, COL_BORDER);
-    } else if (i == 4) {
-        /* Paint RGB spectrum bars card */
-        draw_card(bx, by, 34, 34, 15, COL_BORDER);
-        fill_rect(bx + 5, by + 6, 24, 4, 12);
-        fill_rect(bx + 5, by + 12, 24, 4, 10);
-        fill_rect(bx + 5, by + 18, 24, 4, COL_ACCENT);
-        fill_rect(bx + 5, by + 24, 16, 4, 14);
-        fill_rect(bx + 23, by + 23, 6, 6, COL_DARK_WIN);
-    } else {
-        /* System monitor bar-chart card */
-        draw_card(bx, by, 34, 34, COL_DARK_CARD, COL_ACCENT);
-        fill_rect(bx + 6, by + 20, 5, 8, 11);
-        fill_rect(bx + 14, by + 13, 5, 15, COL_ACCENT_HOV);
-        fill_rect(bx + 22, by + 8, 5, 20, 10);
-    }
-}
-
 static void draw_icons(void) {
-    if (UI_HI) {
-        u8 label_fg = (desktop_theme == 2) ? COL_TEXT_PRI : 15;
-        for (int i = 0; i < 6; i++) {
-            int x = 18, y = 20 + i * 86;
-            int sel = (i == icon_sel);
-            if (sel) {
-                u8 sel_bg = (desktop_theme == 2) ? COL_ACCENT_SOFT : COL_WP_ACCENT;
-                draw_card(x, y, 84, 76, sel_bg, COL_ACCENT_HOV);
-            }
-            draw_icon_badge(i, x + 25, y + 10);
-            int len = 0;
-            while (icon_names[i][len]) len++;
-            int tx = x + (84 - len * 8) / 2;
-            text(tx, y + 50, icon_names[i], (sel && desktop_theme == 2) ? COL_TEXT_PRI : label_fg);
-        }
-        return;
-    }
+    if (UI_HI) return;
     for (int i = 0; i < 6; i++) {
         int x = 8, y = 34 + i * 34;
         if (i == icon_sel) {
@@ -2602,91 +2544,18 @@ static void draw_desktop(void) {
     if (UI_HI) {
         int h = TASKBAR_Y;
         if (vbe_bpp == 32 && fb32) {
-            int y0 = clip_y0 > 0 ? clip_y0 : 0;
-            int y1 = clip_y1 < h ? clip_y1 : h;
-            u32 r0, g0, b0, r1, g1, b1;
-            if (desktop_theme == 3) {
-                fill_rect32(0, y0, scr_w, y1 - y0, 0x00008080u);
-                draw_icons();
-                return;
-            }
-            if (desktop_theme == 1) {
-                r0 = 0x12; g0 = 0x16; b0 = 0x1F;
-                r1 = 0x25; g1 = 0x2C; b1 = 0x3A;
-            } else if (desktop_theme == 2) {
-                r0 = 0xEE; g0 = 0xF3; b0 = 0xF9;
-                r1 = 0xD8; g1 = 0xE5; b1 = 0xF4;
-            } else {
-                /* Silky 24-bit MiniOS deep slate-blue gradient */
-                r0 = 0x0B; g0 = 0x19; b0 = 0x34;
-                r1 = 0x20; g1 = 0x4E; b1 = 0x8C;
-            }
-            int denom = (h > 1) ? (h - 1) : 1;
-            for (int yy = y0; yy < y1; yy++) {
-                u32 r = r0 + ((int)(r1 - r0) * yy) / denom;
-                u32 g = g0 + ((int)(g1 - g0) * yy) / denom;
-                u32 b = b0 + ((int)(b1 - b0) * yy) / denom;
-                fill_rect32(0, yy, scr_w, 1, (r << 16) | (g << 8) | b);
-            }
-            if (desktop_theme == 0) {
-                /* Soft translucent MiniOS stepped horizon ribbons on bottom-right */
-                int gx = scr_w - 320, gy = h - 156;
-                blend_rect32(gx + 80, gy, 210, 28, 0x0074B9FFu, 28);
-                blend_rect32(gx + 36, gy + 42, 254, 34, 0x008AC8FFu, 36);
-                blend_rect32(gx, gy + 90, 290, 42, 0x009AD2FFu, 42);
-            } else if (desktop_theme == 2) {
-                blend_rect32(scr_w - 300, h - 180, 260, 140, 0x000078D4u, 24);
-            }
-            draw_icons();
-            return;
-        }
-        if (desktop_theme == 1) {
-            /* Midnight Minimal: clean deep graphite bands */
-            int b1 = h / 3, b2 = (h * 2) / 3;
-            fill_rect(0, 0, scr_w, b1, COL_TB_BG);
-            fill_rect(0, b1, scr_w, b2 - b1, COL_DARK_WIN);
-            fill_rect(0, b2, scr_w, h - b2, COL_DARK_CARD);
-        } else if (desktop_theme == 2) {
-            /* Clean Light Minimal */
-            int b1 = h / 2;
-            fill_rect(0, 0, scr_w, b1, COL_CARD_BG);
-            fill_rect(0, b1, scr_w, h - b1, COL_CARD_HOV);
-            fill_rect(scr_w - 300, h - 180, 260, 140, COL_ACCENT_SOFT);
+            u32 col = (desktop_theme == 1) ? 0x00181D28u
+                    : (desktop_theme == 2) ? 0x00E4ECF5u
+                    : (desktop_theme == 3) ? 0x00008080u
+                                           : 0x00132A4Fu;
+            fill_rect32(0, 0, scr_w, h, col);
         } else {
-            /* MiniOS Clean Deep Slate-Blue Minimalist Wallpaper */
-            fill_rect(0, 0, scr_w, h, COL_WP_MID1);
-            /* Subtle ambient top vignette & soft horizon glow */
-            fill_rect(0, 0, scr_w, h / 5, COL_WP_TOP);
-            fill_rect(0, (h * 4) / 5, scr_w, h - (h * 4) / 5, COL_WP_MID2);
-            /* Subtle ordered 12px dither transitions (eliminates hard band seams) */
-            int seam1 = h / 5 - 6;
-            int seam2 = (h * 4) / 5 - 6;
-            for (int sy = 0; sy < 12; sy++) {
-                int y1 = seam1 + sy;
-                int y2 = seam2 + sy;
-                for (int sx = 0; sx < scr_w; sx += 2) {
-                    int odd = (sy & 1);
-                    if (sy >= 6 && y1 >= clip_y0 && y1 < clip_y1 &&
-                        sx + odd >= clip_x0 && sx + odd < clip_x1)
-                        fb[y1 * scr_w + sx + odd] = COL_WP_TOP;
-                    else if (sy < 6 && y1 >= clip_y0 && y1 < clip_y1 &&
-                             sx + odd >= clip_x0 && sx + odd < clip_x1)
-                        fb[y1 * scr_w + sx + odd] = COL_WP_MID1;
-                    if (sy >= 6 && y2 >= clip_y0 && y2 < clip_y1 &&
-                        sx + odd >= clip_x0 && sx + odd < clip_x1)
-                        fb[y2 * scr_w + sx + odd] = COL_WP_MID1;
-                    else if (sy < 6 && y2 >= clip_y0 && y2 < clip_y1 &&
-                             sx + odd >= clip_x0 && sx + odd < clip_x1)
-                        fb[y2 * scr_w + sx + odd] = COL_WP_MID2;
-                }
-            }
-            /* Subtle MiniOS stepped horizon ribbons on bottom-right */
-            int gx = scr_w - 320, gy = h - 156;
-            fill_rect(gx + 80, gy, 210, 28, COL_WP_BOT);
-            fill_rect(gx + 36, gy + 42, 254, 34, COL_WP_BOT);
-            fill_rect(gx, gy + 90, 290, 42, COL_WP_BOT);
+            u8 col = (desktop_theme == 1) ? COL_DARK_WIN
+                   : (desktop_theme == 2) ? COL_CARD_BG
+                   : (desktop_theme == 3) ? 3
+                                          : COL_WP_MID1;
+            fill_rect(0, 0, scr_w, h, col);
         }
-        draw_icons();
         return;
     }
     u8 bg = desktop_theme == 1 ? 1 : (desktop_theme == 2 ? 6 : 3);
@@ -3409,20 +3278,11 @@ static void cursor_draw_art(void) {
 
 
 static const char *ctx_label(int i) {
-    if (ctx_target >= 0) {
-        static const char *items[7] = {
-            "Scroll top", "Scroll bottom", "Clear", "Minimize", "Close",
-            "Copy", "Paste"
-        };
-        return (i >= 0 && i < 7) ? items[i] : "";
-    }
-    static const char *items[9] = {
-        "Refresh", "Show Desktop",
-        "New Text File", "Open in Terminal", "New Drawing",
-        "Theme: Slate", "Theme: Midnight", "Theme: Light",
-        "Display & System"
+    static const char *items[7] = {
+        "Scroll top", "Scroll bottom", "Clear", "Minimize", "Close",
+        "Copy", "Paste"
     };
-    return (i >= 0 && i < 9) ? items[i] : "";
+    return (i >= 0 && i < 7) ? items[i] : "";
 }
 
 static int ctx_height(void) {
@@ -3439,7 +3299,9 @@ static void open_context(int x, int y) {
             break;
         }
     }
-    ctx_count = ctx_target >= 0 ? 7 : 9;
+    if (ctx_target < 0)
+        return;
+    ctx_count = 7;
     ctx_x = x + 2;
     ctx_y = y + 2;
     if (ctx_x + CTX_W > scr_w) ctx_x = scr_w - CTX_W;
@@ -3479,36 +3341,6 @@ static void activate_context(int idx) {
         }
         return;
     }
-    if (idx == 0) {
-        gui_mark_dirty();
-    } else if (idx == 1) {
-        int any_open = 0;
-        for (int id = 0; id < win_live; id++) {
-            if (wins[id].visible && !wins[id].minimized &&
-                !(wins[id].flags & GUI_CANVAS_DESKTOP)) {
-                minimize_window(id);
-                any_open = 1;
-            }
-        }
-        if (!any_open)
-            focus_window(WIN_C0);
-    } else if (idx == 2) {
-        gui_shell_exec("notepad NEW.TXT");
-    } else if (idx == 3) {
-        focus_window(WIN_C0);
-    } else if (idx == 4) {
-        gui_shell_exec("paint");
-    } else if (idx == 5) {
-        gui_desktop_theme(0);
-    } else if (idx == 6) {
-        gui_theme(1);
-        gui_desktop_theme(1);
-    } else if (idx == 7) {
-        gui_theme(0);
-        gui_desktop_theme(2);
-    } else if (idx == 8) {
-        gui_shell_exec("settings");
-    }
 }
 
 static void draw_context(void) {
@@ -3521,15 +3353,12 @@ static void draw_context(void) {
         int dm = (desktop_theme == 1);
         u8 bg = dm ? COL_DARK_CARD : COL_CARD_SURF;
         u8 bdr = dm ? COL_DARK_BDR : COL_BORDER;
-        u8 sep = dm ? COL_DARK_BDR : COL_BORDER_IN;
         u8 fg = dm ? 15 : COL_TEXT_PRI;
         u8 hovbg = dm ? COL_TB_ACT : COL_ACCENT_SOFT;
         draw_shadow(ctx_x, ctx_y, w, h);
         draw_card(ctx_x, ctx_y, w, h, bg, bdr);
         for (int i = 0; i < ctx_count; i++) {
             int iy = ctx_y + 4 + i * ih;
-            if (ctx_target < 0 && (i == 2 || i == 5 || i == 8))
-                fill_rect(ctx_x + 10, iy - 1, w - 20, 1, sep);
             int hit = HIT_CTX_BASE + i;
             if (is_pressed(hit)) {
                 fill_rect(ctx_x + 4, iy, w - 8, ih, COL_ACCENT);
@@ -4292,12 +4121,8 @@ static int window_zpos(int id) {
 }
 
 static void mark_icon_area(int i) {
-    if (i >= 0 && i < 6) {
-        if (UI_HI)
-            mark_rect(18, 20 + i * 86, 84, 76);
-        else
-            mark_rect(6, 32 + i * 34, 92, 30);
-    }
+    if (!UI_HI && i >= 0 && i < 6)
+        mark_rect(6, 32 + i * 34, 92, 30);
 }
 
 static int is_taskbar_hit(int hit) {
@@ -4893,11 +4718,8 @@ static int hit_test(int x, int y) {
             return HIT_SCROLL_BASE + id;
         return HIT_BODY_BASE + id;
     }
-    for (int i = 0; i < 6; i++) {
-        if (UI_HI) {
-            if (inside(x, y, 18, 20 + i * 86, 84, 76))
-                return HIT_ICON_BASE + i;
-        } else {
+    if (!UI_HI) {
+        for (int i = 0; i < 6; i++) {
             if (inside(x, y, 6, 32 + i * 34, 92, 30))
                 return HIT_ICON_BASE + i;
         }
