@@ -37,6 +37,7 @@
 #define MODAL_RENAME 2
 #define MODAL_DELETE 3
 #define MODAL_MKDIR  4
+#define MODAL_PROPS  5
 
 struct file_item {
     char name[16];
@@ -69,13 +70,15 @@ static int g_prev_nlines = 0;
 static char g_prev_lines[PREV_LINES][PREV_COLS];
 
 static const char *const k_menus[3] = { "File", "Filter", "View" };
-static const char *const k_menu_file[12] = {
+static const char *const k_menu_file[14] = {
     "Open\tEnter",
     "Edit in Notepad\tE",
     "Hex View\tX",
     "---",
     "New File...\tN",
     "New Folder...\tK",
+    "Copy to Desktop",
+    "Properties...",
     "Rename...\tR",
     "Delete...\tDel",
     "---",
@@ -87,8 +90,9 @@ static const char *const k_cats[CAT_COUNT] = {
     "All", "User RW", "Code", "Images", "Apps"
 };
 static const char *const k_tcols[3] = { "Name", "Size", "Kind" };
-static const char *const k_ctx_file[6] = {
-    "Open\tEnter", "Edit in Notepad\tE", "Hex View\tX", "---", "Rename...\tR", "Delete...\tDel"
+static const char *const k_ctx_file[8] = {
+    "Open\tEnter", "Edit in Notepad\tE", "Hex View\tX", "---",
+    "Copy to Desktop", "Properties...", "Rename...\tR", "Delete...\tDel"
 };
 static int g_ctx_x = 0, g_ctx_y = 0;
 
@@ -521,16 +525,81 @@ static void trigger_delete(UiCtx *u) {
     u->dirty = 1;
 }
 
+static void copy_selected_to_desktop(void) {
+    const struct file_item *it = selected_item();
+    if (!it) {
+        strcpy(g_status, "No file selected");
+        return;
+    }
+    if (!g_hd_mounted) {
+        strcpy(g_status, "D: drive not mounted");
+        return;
+    }
+    if (it->kind == 4u) {
+        strcpy(g_status, "Cannot copy folder to Desktop");
+        return;
+    }
+    char src[128], dst[128];
+    make_full_path(src, (int)sizeof(src), it->name);
+    strcpy(dst, "D:/DESKTOP/");
+    strcat(dst, it->name);
+    if (strcmp(src, dst) == 0) {
+        strcpy(g_status, "File is already on Desktop");
+        return;
+    }
+    (void)minios_mkdir("D:/DESKTOP");
+    FILE *in = fopen(src, "rb");
+    if (!in) {
+        strcpy(g_status, "Cannot open source file");
+        return;
+    }
+    FILE *out = fopen(dst, "wb");
+    if (!out) {
+        fclose(in);
+        strcpy(g_status, "Cannot create file in D:/DESKTOP");
+        return;
+    }
+    uint8_t *buf = (uint8_t *)malloc(4096);
+    if (!buf) {
+        fclose(in);
+        fclose(out);
+        strcpy(g_status, "Out of memory");
+        return;
+    }
+    int ok = 1;
+    for (;;) {
+        size_t n = fread(buf, 1, 4096, in);
+        if (n == 0) break;
+        if (fwrite(buf, 1, n, out) != n) {
+            ok = 0;
+            break;
+        }
+    }
+    free(buf);
+    fclose(in);
+    if (fclose(out) != 0) ok = 0;
+    if (ok) {
+        strcpy(g_status, "Copied to D:/DESKTOP/");
+        strcat(g_status, it->name);
+        if (g_drive == 1 && strcmp(g_cwd, "D:/DESKTOP") == 0)
+            reload_files(it->name);
+    } else {
+        strcpy(g_status, "Copy to Desktop failed");
+    }
+}
+
 /* ============================================================================
  * Ring-3 Desktop Shell Mode (`FILES.MEX --desktop`)
  * Shares file operations & launcher dispatch with the File Explorer.
  * ============================================================================ */
-#define DESK_SYS_COUNT 7
-#define DESK_MAX_ITEMS 32
-#define DESK_TILE_W    84
-#define DESK_TILE_H    76
-#define DESK_STEP_X    96
-#define DESK_STEP_Y    86
+#define DESK_SYS_COUNT   7
+#define DESK_MAX_ITEMS   32
+#define DESK_MAX_SLOTS   48
+#define DESK_TILE_W      84
+#define DESK_TILE_H      76
+#define DESK_STEP_X      96
+#define DESK_STEP_Y      86
+#define DESK_LAYOUT_PATH "D:/DESKTOP/LAYOUT.CFG"
 
 struct desk_item {
     char name[16];
@@ -538,15 +607,32 @@ struct desk_item {
     uint32_t kind; /* 3 = FAT32 file, 4 = FAT32 dir */
 };
 
+struct desk_slot {
+    char key[16];
+    int col;
+    int row;
+};
+
 static struct desk_item g_desk[DESK_MAX_ITEMS];
 static int g_desk_n = 0;
 static uint32_t g_desk_sig = 0;
 
+static struct desk_slot g_slots[DESK_MAX_SLOTS];
+static int g_slots_n = 0;
+static int g_item_col[DESK_SYS_COUNT + DESK_MAX_ITEMS];
+static int g_item_row[DESK_SYS_COUNT + DESK_MAX_ITEMS];
+static int g_grid_cols = 10;
+static int g_grid_rows = 8;
+
 static const char *const k_sys_names[DESK_SYS_COUNT] = {
     "Terminal", "Python", "Files", "Editor", "Paint", "Clock", "System"
 };
-static const char *const k_desk_ctx_blank[9] = {
+static const char *const k_sys_bins[DESK_SYS_COUNT] = {
+    "SHELL.MEX", "MPY.BIN", "FILES.MEX", "NOTEPAD.MEX", "PAINT.MEX", "CLOCK.MEX", "SETTINGS.MEX"
+};
+static const char *const k_desk_ctx_blank[10] = {
     "Refresh Desktop",
+    "Reset Icon Layout",
     "---",
     "New File (D:/DESKTOP)...",
     "New Folder (D:/DESKTOP)...",
@@ -556,13 +642,210 @@ static const char *const k_desk_ctx_blank[9] = {
     "Display Settings",
     "Theme: Next"
 };
-static const char *const k_desk_ctx_item[5] = {
+static const char *const k_desk_ctx_item[6] = {
     "Open",
     "Edit in Notepad",
     "---",
+    "Properties...",
     "Rename...",
     "Delete..."
 };
+static const char *const k_desk_ctx_sys[3] = {
+    "Open",
+    "---",
+    "Properties..."
+};
+
+static void desk_item_key(int idx, char *out) {
+    if (idx < DESK_SYS_COUNT) {
+        out[0] = '@';
+        out[1] = (char)('0' + idx);
+        out[2] = '\0';
+    } else {
+        int di = idx - DESK_SYS_COUNT;
+        if (di >= 0 && di < g_desk_n) {
+            memcpy(out, g_desk[di].name, 16);
+            out[15] = '\0';
+        } else {
+            out[0] = '\0';
+        }
+    }
+}
+
+static int desk_find_slot(const char *key) {
+    for (int i = 0; i < g_slots_n; i++) {
+        if (strcmp(g_slots[i].key, key) == 0)
+            return i;
+    }
+    return -1;
+}
+
+static void desk_set_slot(const char *key, int col, int row) {
+    int idx = desk_find_slot(key);
+    if (idx >= 0) {
+        g_slots[idx].col = col;
+        g_slots[idx].row = row;
+        return;
+    }
+    if (g_slots_n < DESK_MAX_SLOTS) {
+        strncpy(g_slots[g_slots_n].key, key, 15);
+        g_slots[g_slots_n].key[15] = '\0';
+        g_slots[g_slots_n].col = col;
+        g_slots[g_slots_n].row = row;
+        g_slots_n++;
+    }
+}
+
+static int desk_load_layout(int *out_theme) {
+    g_slots_n = 0;
+    struct minios_diskinfo di;
+    if (minios_disk_info(&di) != 0 || !di.mounted)
+        return 0;
+    FILE *fp = fopen(DESK_LAYOUT_PATH, "rb");
+    if (!fp) return 0;
+    int got_theme = 0;
+    char line[64];
+    while (fgets(line, (int)sizeof(line), fp)) {
+        char *p = line;
+        while (*p == ' ' || *p == '\t') p++;
+        if (p[0] == 'T' && p[1] == ' ') {
+            int tv = atoi(p + 2);
+            if (tv >= 0 && tv <= 3 && out_theme) {
+                *out_theme = tv;
+                got_theme = 1;
+            }
+        } else if (p[0] == 'S' && p[1] == ' ') {
+            char *q = p + 2;
+            int si = atoi(q);
+            char *sp1 = strchr(q, ' ');
+            if (sp1) {
+                int col = atoi(sp1 + 1);
+                char *sp2 = strchr(sp1 + 1, ' ');
+                if (sp2 && si >= 0 && si < DESK_SYS_COUNT) {
+                    int row = atoi(sp2 + 1);
+                    char key[16];
+                    key[0] = '@'; key[1] = (char)('0' + si); key[2] = '\0';
+                    desk_set_slot(key, col, row);
+                }
+            }
+        } else if (p[0] == 'F' && p[1] == ' ') {
+            char *q = p + 2;
+            char *sp1 = strchr(q, ' ');
+            if (sp1) {
+                int nlen = (int)(sp1 - q);
+                if (nlen > 0 && nlen < 16) {
+                    char key[16];
+                    memcpy(key, q, (size_t)nlen);
+                    key[nlen] = '\0';
+                    int col = atoi(sp1 + 1);
+                    char *sp2 = strchr(sp1 + 1, ' ');
+                    if (sp2) {
+                        int row = atoi(sp2 + 1);
+                        desk_set_slot(key, col, row);
+                    }
+                }
+            }
+        }
+    }
+    fclose(fp);
+    return got_theme;
+}
+
+static void desk_save_layout(int theme) {
+    struct minios_diskinfo di;
+    if (minios_disk_info(&di) != 0 || !di.mounted)
+        return;
+    (void)minios_mkdir("D:/DESKTOP");
+    FILE *fp = fopen(DESK_LAYOUT_PATH, "wb");
+    if (!fp) return;
+    char line[64];
+    int n = snprintf(line, sizeof(line), "T %d\n", theme & 3);
+    (void)fwrite(line, 1, (size_t)n, fp);
+    int total = DESK_SYS_COUNT + g_desk_n;
+    for (int i = 0; i < total; i++) {
+        if (i < DESK_SYS_COUNT) {
+            n = snprintf(line, sizeof(line), "S %d %d %d\n",
+                         i, g_item_col[i], g_item_row[i]);
+        } else {
+            n = snprintf(line, sizeof(line), "F %s %d %d\n",
+                         g_desk[i - DESK_SYS_COUNT].name,
+                         g_item_col[i], g_item_row[i]);
+        }
+        (void)fwrite(line, 1, (size_t)n, fp);
+    }
+    fclose(fp);
+}
+
+static void desk_assign_slots(int w, int h) {
+    int cols = (w - 24) / DESK_STEP_X;
+    int rows = (h - 24) / DESK_STEP_Y;
+    if (cols < 1) cols = 1;
+    if (cols > 12) cols = 12;
+    if (rows < 1) rows = 1;
+    if (rows > 10) rows = 10;
+    g_grid_cols = cols;
+    g_grid_rows = rows;
+
+    uint8_t occ[12][10];
+    memset(occ, 0, sizeof(occ));
+    int total = DESK_SYS_COUNT + g_desk_n;
+    for (int i = 0; i < total; i++) {
+        g_item_col[i] = -1;
+        g_item_row[i] = -1;
+    }
+
+    /* Pass 1: honor saved positions if valid & unoccupied */
+    for (int i = 0; i < total; i++) {
+        char key[16];
+        desk_item_key(i, key);
+        int si = desk_find_slot(key);
+        if (si >= 0) {
+            int c = g_slots[si].col;
+            int r = g_slots[si].row;
+            if (c >= 0 && c < cols && r >= 0 && r < rows && !occ[c][r]) {
+                g_item_col[i] = c;
+                g_item_row[i] = r;
+                occ[c][r] = 1;
+            }
+        }
+    }
+
+    /* Pass 2: assign remaining icons to free grid slots */
+    int sys_cols = (DESK_SYS_COUNT + rows - 1) / rows;
+    if (sys_cols >= cols) sys_cols = 0;
+    for (int i = 0; i < total; i++) {
+        if (g_item_col[i] >= 0) continue;
+        int start_c = (i < DESK_SYS_COUNT) ? 0 : sys_cols;
+        int placed = 0;
+        for (int pass = 0; pass < 2 && !placed; pass++) {
+            int c0 = (pass == 0) ? start_c : 0;
+            for (int c = c0; c < cols && !placed; c++) {
+                for (int r = 0; r < rows && !placed; r++) {
+                    if (!occ[c][r]) {
+                        g_item_col[i] = c;
+                        g_item_row[i] = r;
+                        occ[c][r] = 1;
+                        placed = 1;
+                    }
+                }
+            }
+        }
+        if (!placed) {
+            g_item_col[i] = 0;
+            g_item_row[i] = 0;
+        }
+    }
+}
+
+static void desk_sync_slots_from_grid(void) {
+    int total = DESK_SYS_COUNT + g_desk_n;
+    for (int i = 0; i < total; i++) {
+        char key[16];
+        desk_item_key(i, key);
+        if (key[0])
+            desk_set_slot(key, g_item_col[i], g_item_row[i]);
+    }
+}
 
 static uint32_t desk_scan_dir(void) {
     struct minios_diskinfo di;
@@ -573,8 +856,12 @@ static uint32_t desk_scan_dir(void) {
     int n = 0;
     uint32_t sig = 2166136261u;
     struct minios_dirent de;
-    for (uint32_t i = 0; i < DESK_MAX_ITEMS; i++) {
+    for (uint32_t i = 0; i < DESK_MAX_ITEMS + 4u; i++) {
         if (minios_readdir_path("D:/DESKTOP", i, &de) <= 0)
+            break;
+        if (strcmp(de.name, "LAYOUT.CFG") == 0)
+            continue;
+        if (n >= DESK_MAX_ITEMS)
             break;
         memcpy(g_desk[n].name, de.name, 16);
         g_desk[n].name[15] = '\0';
@@ -599,33 +886,31 @@ static uint32_t desk_scan_dir(void) {
     return sig;
 }
 
-static void desk_tile_rect(int idx, int h, int *ox, int *oy) {
-    int rows = (h - 24) / DESK_STEP_Y;
-    if (rows < 1) rows = 1;
-    if (idx < DESK_SYS_COUNT) {
-        int col = idx / rows;
-        int row = idx % rows;
-        *ox = 18 + col * DESK_STEP_X;
-        *oy = 18 + row * DESK_STEP_Y;
-        return;
-    }
-    int sys_cols = (DESK_SYS_COUNT + rows - 1) / rows;
-    int didx = idx - DESK_SYS_COUNT;
-    int col = sys_cols + (didx / rows);
-    int row = didx % rows;
-    *ox = 18 + col * DESK_STEP_X;
-    *oy = 18 + row * DESK_STEP_Y;
+static void desk_tile_rect(int idx, int *ox, int *oy) {
+    *ox = 18 + g_item_col[idx] * DESK_STEP_X;
+    *oy = 18 + g_item_row[idx] * DESK_STEP_Y;
 }
 
-static int desk_hit_tile(int mx, int my, int h) {
+static int desk_hit_tile(int mx, int my) {
     int total = DESK_SYS_COUNT + g_desk_n;
     for (int i = 0; i < total; i++) {
         int tx, ty;
-        desk_tile_rect(i, h, &tx, &ty);
+        desk_tile_rect(i, &tx, &ty);
         if (ui_hit(mx, my, tx, ty, DESK_TILE_W, DESK_TILE_H))
             return i;
     }
     return -1;
+}
+
+static void desk_cell_from_xy(int mx, int my, int *oc, int *orow) {
+    int c = (mx - 18) / DESK_STEP_X;
+    int r = (my - 18) / DESK_STEP_Y;
+    if (c < 0) c = 0;
+    if (c >= g_grid_cols) c = g_grid_cols - 1;
+    if (r < 0) r = 0;
+    if (r >= g_grid_rows) r = g_grid_rows - 1;
+    *oc = c;
+    *orow = r;
 }
 
 static void desk_draw_wallpaper(int w, int h, int theme) {
@@ -650,40 +935,33 @@ static void desk_draw_wallpaper(int w, int h, int theme) {
 
 static void desk_draw_glyph(int ix, int iy, int idx) {
     if (idx == 0) {
-        /* Terminal */
         minios_canvas_rect(ix, iy + 2, 36, 30, 0x011C2430u);
         minios_canvas_rect(ix + 2, iy + 4, 32, 26, 0x01101822u);
         minios_canvas_text(ix + 6, iy + 11, ">_", 0x0138E078u);
     } else if (idx == 1) {
-        /* Python */
         minios_canvas_rect(ix + 2, iy + 2, 32, 30, 0x012B6CB0u);
         minios_canvas_rect(ix + 8, iy + 8, 20, 9, 0x01F6C945u);
         minios_canvas_rect(ix + 10, iy + 19, 16, 6, 0x01E2E8F0u);
     } else if (idx == 2) {
-        /* Files */
         minios_canvas_rect(ix + 2, iy + 5, 14, 5, 0x01D69E2Eu);
         minios_canvas_rect(ix + 2, iy + 9, 32, 22, 0x01ECC94Bu);
         minios_canvas_rect(ix + 4, iy + 12, 28, 3, 0x01F6E05Eu);
     } else if (idx == 3) {
-        /* Editor */
         minios_canvas_rect(ix + 5, iy + 2, 26, 30, 0x01F8FAFCu);
         minios_canvas_rect(ix + 9, iy + 8, 18, 2, 0x013B82F6u);
         minios_canvas_rect(ix + 9, iy + 14, 16, 2, 0x0164748Bu);
         minios_canvas_rect(ix + 9, iy + 20, 14, 2, 0x0164748Bu);
     } else if (idx == 4) {
-        /* Paint */
         minios_canvas_rect(ix + 2, iy + 3, 32, 28, 0x01F8FAFCu);
         minios_canvas_rect(ix + 5, iy + 7, 26, 5, 0x01EF4444u);
         minios_canvas_rect(ix + 5, iy + 14, 26, 5, 0x0122C55Eu);
         minios_canvas_rect(ix + 5, iy + 21, 26, 5, 0x013B82F6u);
     } else if (idx == 5) {
-        /* Clock */
         minios_canvas_rect(ix + 4, iy + 3, 28, 28, 0x011E293Bu);
         minios_canvas_rect(ix + 6, iy + 5, 24, 24, 0x01F8FAFCu);
         minios_canvas_rect(ix + 17, iy + 9, 2, 9, 0x011E293Bu);
         minios_canvas_rect(ix + 17, iy + 16, 8, 2, 0x01EF4444u);
     } else if (idx == 6) {
-        /* System */
         minios_canvas_rect(ix + 2, iy + 3, 32, 28, 0x011E3A5Fu);
         minios_canvas_rect(ix + 7, iy + 18, 5, 9, 0x0138BDF8u);
         minios_canvas_rect(ix + 15, iy + 12, 5, 15, 0x014ADE80u);
@@ -751,13 +1029,25 @@ static int run_desktop(void) {
 
     UiCtx ui;
     ui_ctx_init(&ui);
+    int saved_theme = 0;
+    if (desk_load_layout(&saved_theme)) {
+        if (saved_theme == 0) minios_kdiag("theme classic");
+        else if (saved_theme == 1) minios_kdiag("theme midnight");
+        else if (saved_theme == 2) minios_kdiag("theme amber");
+        else if (saved_theme == 3) minios_kdiag("theme retro");
+    }
     g_desk_sig = desk_scan_dir();
+    desk_assign_slots(ui.w > 0 ? ui.w : 1024, ui.h > 0 ? ui.h : 736);
 
     int d_sel = -1;
     int d_hov = -1;
     int d_modal = MODAL_NONE;
     int d_ctx_idx = -1;
     int d_ctx_x = 0, d_ctx_y = 0;
+    int d_drag_idx = -1;
+    int d_drag_active = 0;
+    int d_drag_sx = 0, d_drag_sy = 0;
+    int d_drop_col = -1, d_drop_row = -1;
     uint32_t last_click_ms = 0;
     int last_click_idx = -1;
     int last_theme = minios_get_theme();
@@ -772,14 +1062,38 @@ static int run_desktop(void) {
             had_ev = 1;
             int prev_dirty = ui.dirty;
             ui_ctx_event(&ui, &ev);
-            if (ev.type == MINIOS_EV_MOUSE_MOVE &&
-                d_modal == MODAL_NONE && ui.open_popup_id == 0) {
-                int nh = desk_hit_tile(ui.mx, ui.my, ui.h);
-                if (nh != d_hov) {
-                    d_hov = nh;
-                    need_draw = 1;
+            if (ev.type == MINIOS_EV_RESIZE) {
+                desk_assign_slots(ui.w, ui.h);
+                need_draw = 1;
+            } else if (ev.type == MINIOS_EV_MOUSE_MOVE &&
+                       d_modal == MODAL_NONE && ui.open_popup_id == 0) {
+                if (d_drag_idx >= 0 && ui.mouse_down) {
+                    int dist = abs(ui.mx - d_drag_sx) + abs(ui.my - d_drag_sy);
+                    if (!d_drag_active && dist >= 8) {
+                        d_drag_active = 1;
+                        last_click_idx = -1;
+                    }
+                    if (d_drag_active) {
+                        int tc, tr;
+                        desk_cell_from_xy(ui.mx, ui.my, &tc, &tr);
+                        if (tc != d_drop_col || tr != d_drop_row) {
+                            d_drop_col = tc;
+                            d_drop_row = tr;
+                            need_draw = 1;
+                        } else {
+                            ui.dirty = prev_dirty;
+                        }
+                    } else {
+                        ui.dirty = prev_dirty;
+                    }
                 } else {
-                    ui.dirty = prev_dirty;
+                    int nh = desk_hit_tile(ui.mx, ui.my);
+                    if (nh != d_hov) {
+                        d_hov = nh;
+                        need_draw = 1;
+                    } else {
+                        ui.dirty = prev_dirty;
+                    }
                 }
             } else {
                 need_draw = 1;
@@ -793,11 +1107,12 @@ static int run_desktop(void) {
         }
 
         uint32_t now_ms = minios_ticks_ms();
-        if ((uint32_t)(now_ms - last_poll_ms) >= 2000u) {
+        if (!d_drag_active && (uint32_t)(now_ms - last_poll_ms) >= 2000u) {
             last_poll_ms = now_ms;
             uint32_t nsig = desk_scan_dir();
             if (nsig != g_desk_sig) {
                 g_desk_sig = nsig;
+                desk_assign_slots(ui.w, ui.h);
                 if (d_sel >= DESK_SYS_COUNT + g_desk_n) d_sel = -1;
                 need_draw = 1;
             }
@@ -821,32 +1136,75 @@ static int run_desktop(void) {
         int cur_theme = ui_theme_sync();
         desk_draw_wallpaper(w, h, cur_theme);
 
-        /* Handle clicks when no modal/popup is open */
+        /* Handle clicks & drag-drop when no modal/popup is open */
         if (d_modal == MODAL_NONE && ui.open_popup_id == 0) {
             if (ui.mouse_pressed) {
-                int hit = desk_hit_tile(ui.mx, ui.my, h);
+                int hit = desk_hit_tile(ui.mx, ui.my);
                 uint32_t tms = minios_ticks_ms();
                 if (hit >= 0 && hit == last_click_idx &&
                     (uint32_t)(tms - last_click_ms) < 400u) {
                     last_click_idx = -1;
+                    d_drag_idx = -1;
+                    d_drag_active = 0;
                     desk_launch_tile(hit, 0);
                 } else {
                     d_sel = hit;
                     last_click_idx = hit;
                     last_click_ms = tms;
+                    d_drag_idx = hit;
+                    d_drag_active = 0;
+                    d_drag_sx = ui.mx;
+                    d_drag_sy = ui.my;
+                    d_drop_col = (hit >= 0) ? g_item_col[hit] : -1;
+                    d_drop_row = (hit >= 0) ? g_item_row[hit] : -1;
                 }
             }
+            if (ui.mouse_released && d_drag_idx >= 0) {
+                if (d_drag_active) {
+                    int tc, tr;
+                    desk_cell_from_xy(ui.mx, ui.my, &tc, &tr);
+                    int total = DESK_SYS_COUNT + g_desk_n;
+                    int occ_idx = -1;
+                    for (int i = 0; i < total; i++) {
+                        if (i != d_drag_idx && g_item_col[i] == tc && g_item_row[i] == tr) {
+                            occ_idx = i;
+                            break;
+                        }
+                    }
+                    int oc = g_item_col[d_drag_idx];
+                    int orow = g_item_row[d_drag_idx];
+                    if (tc != oc || tr != orow) {
+                        if (occ_idx >= 0) {
+                            g_item_col[occ_idx] = oc;
+                            g_item_row[occ_idx] = orow;
+                        }
+                        g_item_col[d_drag_idx] = tc;
+                        g_item_row[d_drag_idx] = tr;
+                        desk_sync_slots_from_grid();
+                        desk_save_layout(cur_theme);
+                    }
+                }
+                d_drag_idx = -1;
+                d_drag_active = 0;
+                d_drop_col = -1;
+                d_drop_row = -1;
+                ui.dirty = 1;
+            }
             if (ui.mouse_rpressed) {
-                int hit = desk_hit_tile(ui.mx, ui.my, h);
+                d_drag_idx = -1;
+                d_drag_active = 0;
+                int hit = desk_hit_tile(ui.mx, ui.my);
                 d_sel = hit;
                 d_ctx_idx = hit;
                 d_ctx_x = ui.mx;
                 d_ctx_y = ui.my;
-                if (d_ctx_x + 210 > w) d_ctx_x = w - 210;
-                if (d_ctx_y + 210 > h) d_ctx_y = h - 210;
+                if (d_ctx_x + 228 > w) d_ctx_x = w - 228;
+                if (d_ctx_y + 230 > h) d_ctx_y = h - 230;
                 if (d_ctx_x < 4) d_ctx_x = 4;
                 if (d_ctx_y < 4) d_ctx_y = 4;
-                ui.open_popup_id = (hit >= DESK_SYS_COUNT) ? 611 : 610;
+                if (hit >= DESK_SYS_COUNT) ui.open_popup_id = 611;
+                else if (hit >= 0) ui.open_popup_id = 612;
+                else ui.open_popup_id = 610;
                 ui.dirty = 1;
             }
         }
@@ -858,11 +1216,11 @@ static int run_desktop(void) {
         uint32_t hov_bg   = (cur_theme == 2) ? 0x01BFDBFEu : 0x01234E7Au;
         for (int i = 0; i < total; i++) {
             int tx, ty;
-            desk_tile_rect(i, h, &tx, &ty);
-            if (tx + DESK_TILE_W > w) break;
+            desk_tile_rect(i, &tx, &ty);
+            if (tx + DESK_TILE_W > w) continue;
             if (i == d_sel) {
                 minios_canvas_rect(tx, ty, DESK_TILE_W, DESK_TILE_H, sel_bg);
-            } else if (i == d_hov && d_modal == MODAL_NONE && ui.open_popup_id == 0) {
+            } else if (i == d_hov && !d_drag_active && d_modal == MODAL_NONE && ui.open_popup_id == 0) {
                 minios_canvas_rect(tx, ty, DESK_TILE_W, DESK_TILE_H, hov_bg);
             }
             desk_draw_glyph(tx + 24, ty + 8, i);
@@ -882,45 +1240,68 @@ static int run_desktop(void) {
             minios_canvas_text(lx, ty + 52, lbl, label_fg);
         }
 
+        /* Drag target cell indicator */
+        if (d_drag_active && d_drag_idx >= 0 && d_drop_col >= 0 && d_drop_row >= 0) {
+            int dx = 18 + d_drop_col * DESK_STEP_X;
+            int dy = 18 + d_drop_row * DESK_STEP_Y;
+            minios_canvas_box(dx, dy, DESK_TILE_W, DESK_TILE_H, UI_COL_ACCENT);
+            minios_canvas_box(dx + 1, dy + 1, DESK_TILE_W - 2, DESK_TILE_H - 2, UI_COL_ACCENT);
+        }
+
         /* Context menus */
         if (ui.open_popup_id == 610) {
-            int ci = ui_menu_popup(&ui, 610, d_ctx_x, d_ctx_y, 224, k_desk_ctx_blank, 9);
+            int ci = ui_menu_popup(&ui, 610, d_ctx_x, d_ctx_y, 224, k_desk_ctx_blank, 10);
             if (ci == 0) {
                 g_desk_sig = desk_scan_dir();
-            } else if (ci == 2) {
+                desk_assign_slots(w, h);
+            } else if (ci == 1) {
+                g_slots_n = 0;
+                desk_assign_slots(w, h);
+                desk_sync_slots_from_grid();
+                desk_save_layout(cur_theme);
+            } else if (ci == 3) {
                 (void)minios_mkdir("D:/DESKTOP");
                 strcpy(g_prompt_buf, "NOTE.TXT");
                 d_modal = MODAL_NEW;
-            } else if (ci == 3) {
+            } else if (ci == 4) {
                 (void)minios_mkdir("D:/DESKTOP");
                 strcpy(g_prompt_buf, "FOLDER");
                 d_modal = MODAL_MKDIR;
-            } else if (ci == 5) {
-                spawn_bg("FILES.MEX", NULL);
             } else if (ci == 6) {
-                minios_new_console();
+                spawn_bg("FILES.MEX", NULL);
             } else if (ci == 7) {
-                spawn_bg("SETTINGS.MEX", NULL);
+                minios_new_console();
             } else if (ci == 8) {
+                spawn_bg("SETTINGS.MEX", NULL);
+            } else if (ci == 9) {
                 int nt = (cur_theme + 1) & 3;
                 if (nt == 0) minios_kdiag("theme classic");
                 else if (nt == 1) minios_kdiag("theme midnight");
                 else if (nt == 2) minios_kdiag("theme amber");
                 else minios_kdiag("theme retro");
+                desk_save_layout(nt);
             }
             if (ci >= 0) ui.dirty = 1;
         } else if (ui.open_popup_id == 611) {
-            int ci = ui_menu_popup(&ui, 611, d_ctx_x, d_ctx_y, 172, k_desk_ctx_item, 5);
+            int ci = ui_menu_popup(&ui, 611, d_ctx_x, d_ctx_y, 176, k_desk_ctx_item, 6);
             int di = d_ctx_idx - DESK_SYS_COUNT;
             if (di >= 0 && di < g_desk_n) {
                 if (ci == 0) desk_launch_tile(d_ctx_idx, 0);
                 else if (ci == 1) desk_launch_tile(d_ctx_idx, 1);
-                else if (ci == 3) {
+                else if (ci == 3) d_modal = MODAL_PROPS;
+                else if (ci == 4) {
                     strcpy(g_prompt_buf, g_desk[di].name);
                     d_modal = MODAL_RENAME;
-                } else if (ci == 4) {
+                } else if (ci == 5) {
                     d_modal = MODAL_DELETE;
                 }
+            }
+            if (ci >= 0) ui.dirty = 1;
+        } else if (ui.open_popup_id == 612) {
+            int ci = ui_menu_popup(&ui, 612, d_ctx_x, d_ctx_y, 152, k_desk_ctx_sys, 3);
+            if (d_ctx_idx >= 0 && d_ctx_idx < DESK_SYS_COUNT) {
+                if (ci == 0) desk_launch_tile(d_ctx_idx, 0);
+                else if (ci == 2) d_modal = MODAL_PROPS;
             }
             if (ci >= 0) ui.dirty = 1;
         }
@@ -935,12 +1316,13 @@ static int run_desktop(void) {
             if (mres == 1) {
                 char clean[16], full[64];
                 normalize_name(clean, sizeof(clean), g_prompt_buf);
-                if (clean[0]) {
+                if (clean[0] && strcmp(clean, "LAYOUT.CFG") != 0) {
                     strcpy(full, "D:/DESKTOP/");
                     strcat(full, clean);
                     FILE *fp = fopen(full, "wb");
                     if (fp) fclose(fp);
                     g_desk_sig = desk_scan_dir();
+                    desk_assign_slots(w, h);
                 }
                 d_modal = MODAL_NONE;
                 ui.focus_id = 0;
@@ -958,11 +1340,12 @@ static int run_desktop(void) {
             if (mres == 1) {
                 char clean[16], full[64];
                 normalize_name(clean, sizeof(clean), g_prompt_buf);
-                if (clean[0]) {
+                if (clean[0] && strcmp(clean, "LAYOUT.CFG") != 0) {
                     strcpy(full, "D:/DESKTOP/");
                     strcat(full, clean);
                     (void)minios_mkdir(full);
                     g_desk_sig = desk_scan_dir();
+                    desk_assign_slots(w, h);
                 }
                 d_modal = MODAL_NONE;
                 ui.focus_id = 0;
@@ -981,11 +1364,18 @@ static int run_desktop(void) {
             if (mres == 1 && di >= 0 && di < g_desk_n) {
                 char clean[16], src[64], dst[64];
                 normalize_name(clean, sizeof(clean), g_prompt_buf);
-                if (clean[0] && strcmp(clean, g_desk[di].name) != 0) {
+                if (clean[0] && strcmp(clean, g_desk[di].name) != 0 &&
+                    strcmp(clean, "LAYOUT.CFG") != 0) {
+                    int oc = g_item_col[d_ctx_idx];
+                    int orow = g_item_row[d_ctx_idx];
                     strcpy(src, "D:/DESKTOP/"); strcat(src, g_desk[di].name);
                     strcpy(dst, "D:/DESKTOP/"); strcat(dst, clean);
-                    (void)rename(src, dst);
-                    g_desk_sig = desk_scan_dir();
+                    if (rename(src, dst) == 0) {
+                        desk_set_slot(clean, oc, orow);
+                        g_desk_sig = desk_scan_dir();
+                        desk_assign_slots(w, h);
+                        desk_save_layout(cur_theme);
+                    }
                 }
                 d_modal = MODAL_NONE;
                 ui.focus_id = 0;
@@ -1010,11 +1400,39 @@ static int run_desktop(void) {
                 if (g_desk[di].kind == 4u) (void)minios_rmdir(full);
                 else (void)remove(full);
                 g_desk_sig = desk_scan_dir();
+                desk_assign_slots(w, h);
                 d_sel = -1;
                 d_modal = MODAL_NONE;
                 ui.focus_id = 0;
                 ui.dirty = 1;
             } else if (mres == -1 || mres == 1) {
+                d_modal = MODAL_NONE;
+                ui.focus_id = 0;
+                ui.dirty = 1;
+            }
+        } else if (d_modal == MODAL_PROPS) {
+            char l1[64], l2[64];
+            if (d_ctx_idx >= 0 && d_ctx_idx < DESK_SYS_COUNT) {
+                snprintf(l1, sizeof(l1), "%s (%s)", k_sys_names[d_ctx_idx], k_sys_bins[d_ctx_idx]);
+                snprintf(l2, sizeof(l2), "System Shortcut | Grid (%d, %d)",
+                         g_item_col[d_ctx_idx], g_item_row[d_ctx_idx]);
+            } else {
+                int di = d_ctx_idx - DESK_SYS_COUNT;
+                if (di >= 0 && di < g_desk_n) {
+                    char szb[16];
+                    if (g_desk[di].kind == 4u) strcpy(szb, "<DIR>");
+                    else fmt_size(szb, g_desk[di].size);
+                    snprintf(l1, sizeof(l1), "D:/DESKTOP/%s", g_desk[di].name);
+                    snprintf(l2, sizeof(l2), "%s | %s | Grid (%d, %d)",
+                             file_type_label(g_desk[di].name, g_desk[di].kind),
+                             szb, g_item_col[d_ctx_idx], g_item_row[d_ctx_idx]);
+                } else {
+                    strcpy(l1, "Desktop Item");
+                    strcpy(l2, "Not available");
+                }
+            }
+            int mres = ui_modal_confirm(&ui, 624, "Properties", l1, l2, "OK", "Close");
+            if (mres != 0) {
                 d_modal = MODAL_NONE;
                 ui.focus_id = 0;
                 ui.dirty = 1;
@@ -1401,7 +1819,7 @@ int main(int argc, char **argv) {
 
         /* 6. Menu Bar Popups */
         if (open_menu == 0) {
-            int mi = ui_menu_popup(&ui, 500, menu_xs[0], MENU_H, 196, k_menu_file, 12);
+            int mi = ui_menu_popup(&ui, 500, menu_xs[0], MENU_H, 196, k_menu_file, 14);
             if (mi == 0) open_selected(0);
             else if (mi == 1) open_selected(1);
             else if (mi == 2) open_selected(2);
@@ -1411,14 +1829,16 @@ int main(int argc, char **argv) {
                 else strcpy(g_status, "Switch to D: to create folders");
                 ui.dirty = 1;
             }
-            else if (mi == 6) trigger_rename(&ui);
-            else if (mi == 7) trigger_delete(&ui);
-            else if (mi == 9) {
+            else if (mi == 6) { copy_selected_to_desktop(); ui.dirty = 1; }
+            else if (mi == 7) { if (selected_item()) g_modal = MODAL_PROPS; ui.dirty = 1; }
+            else if (mi == 8) trigger_rename(&ui);
+            else if (mi == 9) trigger_delete(&ui);
+            else if (mi == 11) {
                 if (minios_sync() == 0) strcpy(g_status, "Synced SaveFS to floppy");
                 else strcpy(g_status, "Sync failed");
                 ui.dirty = 1;
-            } else if (mi == 10) { reload_files(NULL); strcpy(g_status, "Reloaded"); ui.dirty = 1; }
-            else if (mi == 11) ui.closed = 1;
+            } else if (mi == 12) { reload_files(NULL); strcpy(g_status, "Reloaded"); ui.dirty = 1; }
+            else if (mi == 13) ui.closed = 1;
         } else if (open_menu == 1) {
             const char *fitems[5];
             fitems[0] = (g_cat == 0) ? "[x] All Files" : "[ ] All Files";
@@ -1446,12 +1866,14 @@ int main(int argc, char **argv) {
         }
 
         if (ui.open_popup_id == 510) {
-            int ci = ui_menu_popup(&ui, 510, g_ctx_x, g_ctx_y, 192, k_ctx_file, 6);
+            int ci = ui_menu_popup(&ui, 510, g_ctx_x, g_ctx_y, 196, k_ctx_file, 8);
             if (ci == 0) open_selected(0);
             else if (ci == 1) open_selected(1);
             else if (ci == 2) open_selected(2);
-            else if (ci == 4) trigger_rename(&ui);
-            else if (ci == 5) trigger_delete(&ui);
+            else if (ci == 4) copy_selected_to_desktop();
+            else if (ci == 5) { if (selected_item()) g_modal = MODAL_PROPS; }
+            else if (ci == 6) trigger_rename(&ui);
+            else if (ci == 7) trigger_delete(&ui);
             if (ci >= 0) ui.dirty = 1;
         }
 
@@ -1523,6 +1945,27 @@ int main(int argc, char **argv) {
                 g_modal = MODAL_NONE;
                 ui.focus_id = 0;
                 strcpy(g_status, "Delete cancelled");
+                ui.dirty = 1;
+            }
+        } else if (g_modal == MODAL_PROPS) {
+            const struct file_item *it = selected_item();
+            char l1[96], l2[96], szb[16];
+            if (it) {
+                make_full_path(l1, (int)sizeof(l1), it->name);
+                if (it->kind == 4u) strcpy(szb, "<DIR>");
+                else fmt_size(szb, it->size);
+                const char *fs = (it->kind == 1u) ? "MiniFS RO"
+                               : (it->kind == 2u) ? "RAMFS RW" : "FAT32 D:";
+                snprintf(l2, sizeof(l2), "%s | %s | %s",
+                         file_type_label(it->name, it->kind), szb, fs);
+            } else {
+                strcpy(l1, "No item selected");
+                strcpy(l2, "");
+            }
+            int mres = ui_modal_confirm(&ui, 235, "File Properties", l1, l2, "OK", "Close");
+            if (mres != 0) {
+                g_modal = MODAL_NONE;
+                ui.focus_id = 0;
                 ui.dirty = 1;
             }
         }

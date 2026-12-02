@@ -5,7 +5,8 @@
  *   - Native 32bpp XRGB8888 canvas buffer rendered via minios_canvas_blit32()
  *   - Interactive 24-bit HSV rainbow spectrum picker + 14 curated swatches
  *   - Tools: P=Pencil L=Line R=Rect C=Circle F=Fill E=Eyedropper B=Brush(1/3/5)
- *            X=Clear  S=Save(PPM P6) Q/Esc=Quit
+ *            U=Undo X=Clear S=Save(PPM P6) A=Save As O=Open Q/Esc=Quit
+ *   - Full C: and D:/... FAT32 path open/save with flexible P6 PPM loader
  *   - Minimalist card toolbar & dock built on <ui_card.h>
  */
 #include <stdint.h>
@@ -38,10 +39,14 @@ static int g_sw_x, g_sw_y, g_sw_step;
 static char g_tool = 'P';
 static int  g_brush = 3;                 /* 1, 3, or 5 px */
 static uint32_t g_color = 0x000078D4u;   /* 24-bit 0x00RRGGBB */
-static char g_name[32];
-static char g_status[32];
+static char g_path[128];
+static char g_status[48];
 static int  g_hover_tool = -1;
 static int  g_has_undo = 0;
+
+/* Inline path prompt overlay (0=none, 1=Open, 2=Save As) */
+static int  g_prompt_mode = 0;
+static char g_prompt_buf[128];
 
 static const char k_tools[] = { 'P', 'L', 'R', 'C', 'F', 'E', 'B', 'U', 'X', 'S' };
 #define N_TOOLS 10
@@ -52,6 +57,42 @@ static const uint32_t k_swatches[N_SWATCH] = {
     0x10B981u, 0x008B94u, 0x38BDF8u, 0x0078D4u,
     0x6366F1u, 0xD946EFu
 };
+
+static const char *path_basename(const char *p) {
+    const char *b = p;
+    if (!p) return "";
+    for (; *p; p++) {
+        if (*p == '/' || *p == '\\' || *p == ':')
+            b = p + 1;
+    }
+    return *b ? b : "";
+}
+
+static void normalize_path(char *dst, int cap, const char *src) {
+    int p = 0;
+    if (!src || cap <= 1) {
+        if (cap > 0) dst[0] = '\0';
+        return;
+    }
+    while (*src == ' ' || *src == '\t') src++;
+    while (*src && p < cap - 1) {
+        char c = *src++;
+        if (c == '\\') c = '/';
+        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+        if (c >= 33 && c <= 126)
+            dst[p++] = c;
+    }
+    while (p > 0 && dst[p - 1] == ' ') p--;
+    dst[p] = '\0';
+}
+
+static void update_title(void) {
+    char title[48];
+    const char *bn = path_basename(g_path);
+    if (!bn[0]) bn = g_path;
+    snprintf(title, sizeof(title), "Paint - %.28s", bn);
+    minios_canvas_set_title(title);
+}
 
 static int isqrt_i(int n) {
     if (n <= 0) return 0;
@@ -212,54 +253,118 @@ static void do_undo(void) {
 }
 
 static void save_ppm(void) {
-    FILE *fp = fopen(g_name, "wb");
+    FILE *fp = fopen(g_path, "wb");
     if (!fp) {
         strcpy(g_status, "Save err");
         return;
     }
     char hdr[32];
     int hn = snprintf(hdr, sizeof(hdr), "P6\n%d %d\n255\n", g_cw, g_ch);
-    (void)fwrite(hdr, 1, (size_t)hn, fp);
+    int ok = (fwrite(hdr, 1, (size_t)hn, fp) == (size_t)hn);
     uint8_t row[MAX_W * 3];
-    for (int y = 0; y < g_ch; y++) {
+    for (int y = 0; ok && y < g_ch; y++) {
         for (int x = 0; x < g_cw; x++) {
             uint32_t c = g_pix[y * g_cw + x];
             row[x * 3 + 0] = (uint8_t)((c >> 16) & 255u);
             row[x * 3 + 1] = (uint8_t)((c >> 8) & 255u);
             row[x * 3 + 2] = (uint8_t)(c & 255u);
         }
-        (void)fwrite(row, 1, (size_t)(g_cw * 3), fp);
+        if (fwrite(row, 1, (size_t)(g_cw * 3), fp) != (size_t)(g_cw * 3))
+            ok = 0;
     }
-    fclose(fp);
-    strcpy(g_status, "Saved!");
+    if (fclose(fp) != 0)
+        ok = 0;
+    if (ok) {
+        snprintf(g_status, sizeof(g_status), "Saved %s", path_basename(g_path));
+        update_title();
+    } else {
+        strcpy(g_status, "Save err");
+    }
 }
 
-static void load_ppm(void) {
-    FILE *fp = fopen(g_name, "rb");
-    if (!fp) return;
-    char hdr[64];
-    if (!fgets(hdr, sizeof(hdr), fp) || hdr[0] != 'P' || hdr[1] != '6') {
-        fclose(fp);
-        return;
-    }
-    if (!fgets(hdr, sizeof(hdr), fp)) { fclose(fp); return; }
-    int w = atoi(hdr);
-    const char *sp = strchr(hdr, ' ');
-    int h = sp ? atoi(sp + 1) : 0;
-    if (!fgets(hdr, sizeof(hdr), fp)) { fclose(fp); return; }
-    if (w != g_cw || h != g_ch) { fclose(fp); return; }
-    uint8_t row[MAX_W * 3];
-    for (int y = 0; y < g_ch; y++) {
-        if (fread(row, 1, (size_t)(g_cw * 3), fp) != (size_t)(g_cw * 3))
+static int ppm_getc(FILE *fp) {
+    uint8_t ch = 0;
+    if (fread(&ch, 1, 1, fp) != 1)
+        return -1;
+    return (int)ch;
+}
+
+/* Read one whitespace-delimited PPM header token, skipping # comments. */
+static int ppm_read_tok(FILE *fp, char *buf, int cap) {
+    int c;
+    for (;;) {
+        c = ppm_getc(fp);
+        if (c < 0) return 0;
+        if (c == '#') {
+            while (c >= 0 && c != '\n') c = ppm_getc(fp);
+            continue;
+        }
+        if (c != ' ' && c != '\t' && c != '\r' && c != '\n')
             break;
-        for (int x = 0; x < g_cw; x++) {
+    }
+    int n = 0;
+    while (c >= 0 && c != ' ' && c != '\t' && c != '\r' && c != '\n') {
+        if (c == '#') {
+            while (c >= 0 && c != '\n') c = ppm_getc(fp);
+            break;
+        }
+        if (n < cap - 1) buf[n++] = (char)c;
+        c = ppm_getc(fp);
+    }
+    buf[n] = '\0';
+    return n > 0;
+}
+
+static int load_ppm(int report_err) {
+    FILE *fp = fopen(g_path, "rb");
+    if (!fp) {
+        if (report_err) strcpy(g_status, "Open err");
+        return 0;
+    }
+    char tok[32];
+    if (!ppm_read_tok(fp, tok, sizeof(tok)) || strcmp(tok, "P6") != 0) {
+        fclose(fp);
+        if (report_err) strcpy(g_status, "Not P6 PPM");
+        return 0;
+    }
+    if (!ppm_read_tok(fp, tok, sizeof(tok))) { fclose(fp); return 0; }
+    int w = atoi(tok);
+    if (!ppm_read_tok(fp, tok, sizeof(tok))) { fclose(fp); return 0; }
+    int h = atoi(tok);
+    if (!ppm_read_tok(fp, tok, sizeof(tok))) { fclose(fp); return 0; }
+    int mv = atoi(tok);
+    if (w <= 0 || h <= 0 || w > 4096 || h > 4096 || mv <= 0 || mv > 255) {
+        fclose(fp);
+        if (report_err) strcpy(g_status, "Bad PPM");
+        return 0;
+    }
+    clear_canvas_buf();
+    int copy_w = (w < g_cw) ? w : g_cw;
+    int copy_h = (h < g_ch) ? h : g_ch;
+    int skip_bytes = (w - copy_w) * 3;
+    uint8_t row[MAX_W * 3];
+    uint8_t trash[192];
+    for (int y = 0; y < copy_h; y++) {
+        if (fread(row, 1, (size_t)(copy_w * 3), fp) != (size_t)(copy_w * 3))
+            break;
+        for (int x = 0; x < copy_w; x++) {
             g_pix[y * g_cw + x] =
                 ((uint32_t)row[x * 3 + 0] << 16) |
                 ((uint32_t)row[x * 3 + 1] << 8) |
                 (uint32_t)row[x * 3 + 2];
         }
+        int rem = skip_bytes;
+        while (rem > 0) {
+            int chunk = (rem > (int)sizeof(trash)) ? (int)sizeof(trash) : rem;
+            if (fread(trash, 1, (size_t)chunk, fp) != (size_t)chunk)
+                break;
+            rem -= chunk;
+        }
     }
     fclose(fp);
+    snprintf(g_status, sizeof(g_status), "Loaded %dx%d", w, h);
+    update_title();
+    return 1;
 }
 
 static int tool_btn_y(int idx) {
@@ -341,6 +446,30 @@ static void draw_tool_icon(char t, int cx, int cy, uint32_t fg, uint32_t bg) {
     }
 }
 
+static void draw_prompt_overlay(void) {
+    if (!g_prompt_mode) return;
+    int pw = g_cw - 24;
+    if (pw > 340) pw = 340;
+    if (pw < 200) pw = 200;
+    int ph = 84;
+    int px = g_cx + (g_cw - pw) / 2;
+    int py = g_cy + (g_ch - ph) / 2;
+    ui_card(px, py, pw, ph, UI_COL_SURF, UI_COL_ACCENT);
+    minios_canvas_rect(px + 1, py + 1, pw - 2, 20, UI_COL_ACCENT);
+    const char *hdr = (g_prompt_mode == 1)
+                          ? "Open PPM (C: or D:/...)"
+                          : "Save PPM As (C: or D:/...)";
+    ui_text_clip(px + 8, py + 6, hdr, pw - 16, UI_COL_WHITE);
+    ui_card(px + 8, py + 28, pw - 16, 22, UI_COL_BG, UI_COL_BDR);
+    char disp[132];
+    snprintf(disp, sizeof(disp), "%s_", g_prompt_buf);
+    int len = (int)strlen(disp);
+    int maxc = (pw - 28) / 8;
+    const char *shown = (maxc > 0 && len > maxc) ? (disp + len - maxc) : disp;
+    ui_text_clip(px + 12, py + 35, shown, pw - 24, UI_COL_PRI);
+    ui_text_clip(px + 8, py + 60, "Enter: Confirm   Esc: Cancel", pw - 16, UI_COL_SEC);
+}
+
 static void redraw_all(void) {
     /* Background & canvas frame */
     minios_canvas_clear(UI_COL_BG);
@@ -382,11 +511,11 @@ static void redraw_all(void) {
         char hex[24];
         snprintf(hex, sizeof(hex), "#%06X", (unsigned)(g_color & 0xFFFFFFu));
         ui_text_clip(info_x, g_dock_y + 6, hex, info_w, UI_COL_PRI);
-        char sub[32];
+        char sub[48];
         if (g_status[0])
             snprintf(sub, sizeof(sub), "%s", g_status);
         else
-            snprintf(sub, sizeof(sub), "%c %dpx %s", g_tool, g_brush, g_name);
+            snprintf(sub, sizeof(sub), "%c %dpx %s", g_tool, g_brush, path_basename(g_path));
         ui_text_clip(info_x, g_dock_y + 16, sub, info_w, UI_COL_SEC);
     }
 
@@ -404,6 +533,7 @@ static void redraw_all(void) {
             minios_canvas_box(sx - 1, g_sw_y - 1, g_sw_step - 2, 18, UI_COL_ACCENT);
     }
 
+    draw_prompt_overlay();
     minios_canvas_present();
 }
 
@@ -418,14 +548,27 @@ static void pick_spectrum(int mx, int my) {
     g_status[0] = 0;
 }
 
+static void start_prompt(int mode) {
+    g_prompt_mode = mode;
+    if (mode == 2 && strchr(g_path, '/') == NULL) {
+        struct minios_diskinfo di;
+        if (minios_disk_info(&di) == 0 && di.mounted) {
+            snprintf(g_prompt_buf, sizeof(g_prompt_buf), "D:/DESKTOP/%s", g_path);
+            return;
+        }
+    }
+    strncpy(g_prompt_buf, g_path, sizeof(g_prompt_buf) - 1);
+    g_prompt_buf[sizeof(g_prompt_buf) - 1] = '\0';
+}
+
 int main(int argc, char **argv) {
     int selftest = 0;
-    strcpy(g_name, "ART.PPM");
+    strcpy(g_path, "ART.PPM");
     for (int i = 1; i < argc; i++) {
         if (strcmp(argv[i], "--selftest") == 0) selftest = 1;
         else if (argv[i][0] != '-') {
-            strncpy(g_name, argv[i], sizeof(g_name) - 1);
-            g_name[sizeof(g_name) - 1] = 0;
+            normalize_path(g_path, (int)sizeof(g_path), argv[i]);
+            if (!g_path[0]) strcpy(g_path, "ART.PPM");
         }
     }
 
@@ -433,6 +576,7 @@ int main(int argc, char **argv) {
         printf("paint: cannot open canvas\n");
         return 1;
     }
+    update_title();
     minios_canvas_size(&g_w, &g_h);
     if (g_w > MAX_W) g_w = MAX_W;
     if (g_h > MAX_H) g_h = MAX_H;
@@ -474,7 +618,7 @@ int main(int argc, char **argv) {
     build_spectrum();
     clear_canvas_buf();
     if (!selftest)
-        load_ppm();
+        load_ppm(0);
 
     minios_canvas_batch(1);
     minios_canvas_capture(1);
@@ -508,11 +652,51 @@ int main(int argc, char **argv) {
                 running = 0;
                 break;
             }
+            if (g_prompt_mode) {
+                if (ev.type == MINIOS_EV_KEY) {
+                    uint32_t k = ev.key;
+                    int len = (int)strlen(g_prompt_buf);
+                    if (k == 27) {
+                        g_prompt_mode = 0;
+                        redraw_all();
+                    } else if (k == '\r' || k == '\n') {
+                        char clean[128];
+                        normalize_path(clean, (int)sizeof(clean), g_prompt_buf);
+                        int mode = g_prompt_mode;
+                        g_prompt_mode = 0;
+                        if (clean[0]) {
+                            strcpy(g_path, clean);
+                            if (mode == 1) {
+                                save_undo();
+                                load_ppm(1);
+                            } else {
+                                if (strncmp(g_path, "D:/DESKTOP/", 11) == 0)
+                                    (void)minios_mkdir("D:/DESKTOP");
+                                save_ppm();
+                            }
+                        }
+                        redraw_all();
+                    } else if (k == 8 || k == 127) {
+                        if (len > 0) g_prompt_buf[len - 1] = '\0';
+                        redraw_all();
+                    } else if (k >= 33 && k <= 126 && len < (int)sizeof(g_prompt_buf) - 1) {
+                        char ch = (char)k;
+                        if (ch == '\\') ch = '/';
+                        if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 32);
+                        g_prompt_buf[len] = ch;
+                        g_prompt_buf[len + 1] = '\0';
+                        redraw_all();
+                    }
+                }
+                continue;
+            }
             if (ev.type == MINIOS_EV_KEY) {
                 uint32_t k = ev.key;
                 g_status[0] = 0;
                 if (k == 'q' || k == 'Q' || k == 27 || k == 3) { running = 0; break; }
                 else if (k == 's' || k == 'S') { save_ppm(); redraw_all(); }
+                else if (k == 'a' || k == 'A') { start_prompt(2); redraw_all(); }
+                else if (k == 'o' || k == 'O') { start_prompt(1); redraw_all(); }
                 else if (k == 'u' || k == 'U' || k == 26) { do_undo(); redraw_all(); }
                 else if (k == 'x' || k == 'X') { save_undo(); clear_canvas_buf(); redraw_all(); }
                 else if (k == 'p' || k == 'P') { g_tool = 'P'; redraw_all(); }
@@ -536,7 +720,11 @@ int main(int argc, char **argv) {
                         if (ui_hit(ev.x, ev.y, 3, tool_btn_y(i), TOOL_W - 6, bh)) {
                             char t = k_tools[i];
                             if (t == 'U') { do_undo(); redraw_all(); }
-                            else if (t == 'S') { save_ppm(); redraw_all(); }
+                            else if (t == 'S') {
+                                if (ev.buttons & 2u) start_prompt(2);
+                                else save_ppm();
+                                redraw_all();
+                            }
                             else if (t == 'X') { save_undo(); clear_canvas_buf(); redraw_all(); }
                             else if (t == 'B') { g_brush = (g_brush == 1) ? 3 : (g_brush == 3 ? 5 : 1); redraw_all(); }
                             else { g_tool = t; redraw_all(); }
