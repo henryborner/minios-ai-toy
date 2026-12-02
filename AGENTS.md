@@ -15,6 +15,7 @@ This repository builds **MiniOS 2.0** (`MiniOS-C.img`), a 32-bit x86 protected-m
 - QEMU: `C:/msys64/ucrt64/bin/qemu-system-i386.exe`
 - Full OS build: `python c/build_c.py`
 - Smoke + regression test: `python tools/smoke_test.py`
+- 86Box hardware test (Windows, optional): `python -u c/tests/run_86box.py --profile modern` (or `legacy`; see `docs/86box-testing.zh-CN.md` before touching 86Box)
 
 ## Key Architecture Facts
 - Ring 3 `UMP1` executables load at virtual base `0x00400000` (code window up to 944 KB, `0x400000..0x4EC000`), stack at `0x4F0000..0x500000` (64 KB, with a 16 KB unmapped guard at `0x4EC000..0x4F0000`), heap at `0x500000..0x700000` (1 MB initial, growable to 2 MB via `SYS_BRK` syscall 20).
