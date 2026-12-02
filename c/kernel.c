@@ -18,6 +18,8 @@
 #include "blk.h"
 #include "fat32.h"
 #include "umpz.h"
+#include "e1000.h"
+#include "net.h"
 
 typedef unsigned char  u8;
 typedef unsigned short u16;
@@ -7378,6 +7380,32 @@ static int user_str_ok(u32 ptr, u32 max) {
     return 0;
 }
 
+struct user_netinfo {
+    u32 present;
+    u32 link_up;
+    u32 ip;
+    u32 gateway;
+    u32 netmask;
+    u32 tx_pkts;
+    u32 rx_pkts;
+    u8  mac[6];
+    u8  pad[2];
+};
+
+struct user_udp_req {
+    u32 dst_ip;
+    u16 src_port;
+    u16 dst_port;
+    u32 tx_ptr;
+    u32 tx_len;
+    u32 rx_ptr;
+    u32 rx_cap;
+    u32 timeout_ms;
+};
+
+static u8 k_net_tx[1408];
+static u8 k_net_rx[1408];
+
 void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
     static u8 cpl_reported;
     if (!cpl_reported) {
@@ -8117,6 +8145,95 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
         } else {
             SYS_RET(frame) = 0xFFFFFFFFu;
         }
+    } else if (number == 45) {
+        /* SYS_NET: EBX = op, ECX = arg1, EDX = arg2. */
+        u32 op = SYS_ARG1(frame);
+        if (op == 0) {
+            /* NET_OP_INFO: ECX = struct user_netinfo *. */
+            u32 out = SYS_ARG2(frame);
+            if (user_ptr_writable(out, sizeof(struct user_netinfo))) {
+                struct net_info ni;
+                struct user_netinfo ui;
+                u32 i;
+                net_get_info(&ni);
+                ui.present = ni.present;
+                ui.link_up = ni.link_up;
+                ui.ip = ni.ip;
+                ui.gateway = ni.gateway;
+                ui.netmask = ni.netmask;
+                ui.tx_pkts = ni.tx_pkts;
+                ui.rx_pkts = ni.rx_pkts;
+                for (i = 0; i < 6; i++)
+                    ui.mac[i] = ni.mac[i];
+                ui.pad[0] = 0;
+                ui.pad[1] = 0;
+                for (i = 0; i < sizeof(ui); i++)
+                    ((u8 *)out)[i] = ((u8 *)&ui)[i];
+                SYS_RET(frame) = 0;
+            } else {
+                SYS_RET(frame) = 0xFFFFFFFFu;
+            }
+        } else if (op == 1) {
+            /* NET_OP_PING: ECX = dst_ip, EDX = timeout_ms. */
+            u32 dst_ip = SYS_ARG2(frame);
+            u32 timeout_ms = SYS_ARG3(frame);
+            unsigned int rtt = 0;
+            int ok;
+            __asm__ __volatile__("sti");
+            ok = net_ping(dst_ip, timeout_ms, &rtt);
+            __asm__ __volatile__("cli");
+            SYS_RET(frame) = ok ? rtt : 0xFFFFFFFFu;
+        } else if (op == 2) {
+            /* NET_OP_SET_CFG: ECX = const u32 cfg[3] = {ip, gateway, netmask}. */
+            u32 cfg = SYS_ARG2(frame);
+            if (user_ptr_ok(cfg, 12u)) {
+                u32 c0 = ((const u32 *)cfg)[0];
+                u32 c1 = ((const u32 *)cfg)[1];
+                u32 c2 = ((const u32 *)cfg)[2];
+                int r = net_set_cfg(c0, c1, c2);
+                SYS_RET(frame) = (r == 0) ? 0u : 0xFFFFFFFFu;
+            } else {
+                SYS_RET(frame) = 0xFFFFFFFFu;
+            }
+        } else if (op == 3) {
+            /* NET_OP_UDP: ECX = struct user_udp_req *. */
+            u32 reqp = SYS_ARG2(frame);
+            if (user_ptr_ok(reqp, sizeof(struct user_udp_req))) {
+                struct user_udp_req req;
+                u32 i;
+                for (i = 0; i < sizeof(req); i++)
+                    ((u8 *)&req)[i] = ((u8 *)reqp)[i];
+                if (req.tx_len <= 1400u &&
+                    user_ptr_ok(req.tx_ptr, req.tx_len) &&
+                    user_ptr_writable(req.rx_ptr, req.rx_cap)) {
+                    int n;
+                    for (i = 0; i < req.tx_len; i++)
+                        k_net_tx[i] = ((u8 *)req.tx_ptr)[i];
+                    __asm__ __volatile__("sti");
+                    n = net_udp_exchange(req.dst_ip, req.src_port, req.dst_port,
+                                         k_net_tx, req.tx_len,
+                                         k_net_rx, sizeof(k_net_rx),
+                                         req.timeout_ms);
+                    __asm__ __volatile__("cli");
+                    if (n < 0) {
+                        SYS_RET(frame) = 0xFFFFFFFFu;
+                    } else {
+                        u32 m = (u32)n;
+                        if (m > req.rx_cap)
+                            m = req.rx_cap;
+                        for (i = 0; i < m; i++)
+                            ((u8 *)req.rx_ptr)[i] = k_net_rx[i];
+                        SYS_RET(frame) = m;
+                    }
+                } else {
+                    SYS_RET(frame) = 0xFFFFFFFFu;
+                }
+            } else {
+                SYS_RET(frame) = 0xFFFFFFFFu;
+            }
+        } else {
+            SYS_RET(frame) = 0xFFFFFFFFu;
+        }
     } else {
         gui_sys_print("[ring3] unknown syscall.\n");
     }
@@ -8217,6 +8334,8 @@ void kmain(void) {
     kernel_protections_on();
     savefs_restore();
     (void)xhci_init();
+    if (e1000_init())
+        net_init();
     if (blk_init())
         (void)fat32_mount();
     gui_shell_boot(ctrl_seen || ctrl_down);

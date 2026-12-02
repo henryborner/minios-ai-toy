@@ -232,6 +232,8 @@ def main() -> int:
     nvme_o = BUILD / "nvme.o"
     blk_o = BUILD / "blk.o"
     fat32_o = BUILD / "fat32.o"
+    e1000_o = BUILD / "e1000.o"
+    net_o = BUILD / "net.o"
     kernel_o = BUILD / "kernel.o"
     umpz_o = BUILD / "umpz.o"
     kernel_elf = BUILD / "kernel.elf"
@@ -307,6 +309,8 @@ def main() -> int:
         ("nvme.c", nvme_o),
         ("blk.c", blk_o),
         ("fat32.c", fat32_o),
+        ("e1000.c", e1000_o),
+        ("net.c", net_o),
     ]:
         run([
             clang, "--target=i386-unknown-none-elf", "-m32", "-march=i586",
@@ -323,6 +327,7 @@ def main() -> int:
         str(usermode_o), str(sched_o), str(user_blob_o),
         str(kernel_o), str(umpz_o), str(gui_o), str(fdc_o),
         str(pci_o), str(xhci_o), str(ata_o), str(ahci_o), str(nvme_o), str(blk_o), str(fat32_o),
+        str(e1000_o), str(net_o),
     ])
     run([objcopy, "-O", "binary", str(kernel_elf), str(kernel_bin)])
     kernel_data = kernel_bin.read_bytes()
@@ -396,6 +401,7 @@ def main() -> int:
     notepad_mex = BUILD / "notepad.mex"
     calc_mex = BUILD / "calc.mex"
     clock_mex = BUILD / "clock.mex"
+    net_mex = BUILD / "net.mex"
     for src_rel, out_path, app_name, extra in [
         ("sdk/apps/edit/main.c", edit_mex, "MiniOS Edit", []),
         ("sdk/apps/xxd/main.c", xxd_mex, "MiniOS Hex", []),
@@ -409,6 +415,7 @@ def main() -> int:
         ("sdk/apps/notepad/main.c", notepad_mex, "MiniOS Notepad", ["--gui"]),
         ("sdk/apps/calc/main.c", calc_mex, "MiniOS Calc", ["--gui"]),
         ("sdk/apps/clock/main.c", clock_mex, "MiniOS Clock", ["--gui"]),
+        ("sdk/apps/net/main.c", net_mex, "MiniOS Net", []),
     ]:
         run([
             sys.executable, str(ROOT / "sdk" / "minios-sdk.py"), "build",
@@ -483,6 +490,7 @@ def main() -> int:
         ("NOTEPAD.MEX", notepad_mex),
         ("CALC.MEX", calc_mex),
         ("CLOCK.MEX", clock_mex),
+        ("NET.MEX", net_mex),
         ("CC.MEX", cc_mex),
         ("HELLO.C", CDIR / "minicc" / "examples" / "HELLO.C"),
         ("DRAW.C", CDIR / "minicc" / "examples" / "DRAW.C"),

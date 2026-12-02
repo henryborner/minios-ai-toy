@@ -92,6 +92,9 @@ jobs:
       - name: Run q35 + OVMF UEFI + USB xHCI Mass Storage (D: FAT32) suite
         run: python3 c/tests/xhci_msc_test.py
 
+      - name: Run q35 + OVMF UEFI + PCI e1000 Network (ARP/ICMP/UDP) suite
+        run: python3 c/tests/net_test.py
+
       - name: Convert QEMU screenshots to PNG
         if: always()
         run: |
