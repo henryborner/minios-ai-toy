@@ -187,6 +187,8 @@ def main() -> int:
     ])
 
     boot = BUILD / "boot.bin"
+    boot_mbr = BUILD / "boot_mbr.bin"
+    boot_hybrid15 = BUILD / "boot_hybrid15.bin"
     stage2 = BUILD / "stage2.bin"
     entry = BUILD / "entry.o"
     interrupts_o = BUILD / "interrupts.o"
@@ -228,6 +230,8 @@ def main() -> int:
     kernel_bin = BUILD / "kernel.bin"
 
     run([nasm, "-f", "bin", "-o", str(boot), "boot.asm"])
+    run([nasm, "-f", "bin", "-o", str(boot_mbr), "boot_mbr.asm"])
+    run([nasm, "-f", "bin", "-o", str(boot_hybrid15), "boot_hybrid15.asm"])
     run([nasm, "-f", "bin", "-o", str(stage2), "stage2.asm"])
     run([nasm, "-f", "elf32", "-o", str(entry), "entry.asm"])
     run([nasm, "-f", "elf32", "-o", str(interrupts_o), "interrupts.asm"])
@@ -470,6 +474,11 @@ def main() -> int:
         ("HELLO.C", CDIR / "minicc" / "examples" / "HELLO.C"),
         ("DRAW.C", CDIR / "minicc" / "examples" / "DRAW.C"),
     ])
+    pack_bin = BUILD / "pack.bin"
+    minifs_bin = BUILD / "minifs.bin"
+    pack_bin.write_bytes(pack)
+    minifs_bin.write_bytes(fs)
+
     image[PACK_OFFSET:PACK_OFFSET + len(pack)] = pack
     image[STAGE2_OFFSET:STAGE2_OFFSET + STAGE2_SIZE] = stage2_data
     image[FS_OFFSET:FS_OFFSET + len(fs)] = fs
@@ -482,6 +491,19 @@ def main() -> int:
         raise SystemExit(
             f"[image] {IMAGE.name} is {IMAGE.stat().st_size} bytes, "
             f"expected {FLOPPY_SIZE}")
+
+    iso_path = ROOT / "MiniOS-C.iso"
+    run([
+        sys.executable, str(ROOT / "tools" / "mkiso.py"),
+        "--mbr", str(boot_mbr),
+        "--stage15", str(boot_hybrid15),
+        "--kernel", str(kernel_bin),
+        "--pack", str(pack_bin),
+        "--stage2", str(stage2),
+        "--minifs", str(minifs_bin),
+        "--base-lba", str(FS_LBA),
+        "-o", str(iso_path),
+    ], cwd=ROOT)
 
     digest = hashlib.sha256(image).hexdigest()
     print(f"[boot]   {len(boot_data):>6} bytes (LBA 0)")

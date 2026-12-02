@@ -32,6 +32,7 @@ except ImportError:
 
 REPO = Path(__file__).resolve().parents[2]
 IMAGE = REPO / "MiniOS-C.img"
+ISO = REPO / "MiniOS-C.iso"
 
 PROFILES = {
     "legacy": {
@@ -181,20 +182,80 @@ def inject_savefs_autoexec(floppy: Path, script_bytes: bytes) -> None:
     floppy.write_bytes(img)
 
 
-def prepare_vm(vm_dir: Path, prof: dict, pipe_name: str, script_bytes: bytes) -> tuple[Path, Path]:
+def prepare_vm(vm_dir: Path, prof: dict, pipe_name: str, script_bytes: bytes,
+               media: str = "floppy") -> tuple[Path | None, Path | None]:
     vm_dir.mkdir(parents=True, exist_ok=True)
-    floppy = vm_dir / "MiniOS-C.img"
-    shutil.copy2(IMAGE, floppy)
-    inject_savefs_autoexec(floppy, script_bytes)
+    floppy: Path | None = None
+    hdd: Path | None = None
 
-    hdd = vm_dir / "fat32_hd.img"
-    if hdd.exists():
-        hdd.unlink()
-    seed_fn = load_fat32_seeder()
-    seed_fn(hdd)
-    target_sz = 63 * 16 * prof["hdd_cyls"] * 512
-    with hdd.open("r+b") as f:
-        f.truncate(target_sz)
+    if media == "floppy":
+        floppy = vm_dir / "MiniOS-C.img"
+        shutil.copy2(IMAGE, floppy)
+        inject_savefs_autoexec(floppy, script_bytes)
+
+        hdd = vm_dir / "fat32_hd.img"
+        if hdd.exists():
+            hdd.unlink()
+        seed_fn = load_fat32_seeder()
+        seed_fn(hdd)
+        target_sz = 63 * 16 * prof["hdd_cyls"] * 512
+        with hdd.open("r+b") as f:
+            f.truncate(target_sz)
+
+        storage_cfg = f"""[Storage controllers]
+fdc = internal
+hdc_1 = internal
+
+[Floppy and CD-ROM drives]
+fdd_01_type = 35_2hd
+fdd_01_fn = {floppy.as_posix()}
+fdd_01_turbo = 1
+fdd_01_check_bpb = 0
+fdd_02_type = none
+
+[Hard disks]
+hdd_01_fn = {hdd.as_posix()}
+hdd_01_ide_channel = 0:0
+hdd_01_parameters = 63, 16, {prof['hdd_cyls']}, 0, ide
+hdd_01_speed = ramdisk
+"""
+    elif media == "hdd":
+        iso_hdd = vm_dir / "MiniOS-C-hdd.img"
+        raw = ISO.read_bytes()
+        # Pad raw hybrid ISO up to cylinder boundary (63*16*512 = 516,096 B/cyl)
+        cyl_bytes = 63 * 16 * 512
+        cyls = max(2, (len(raw) + cyl_bytes - 1) // cyl_bytes)
+        iso_hdd.write_bytes(raw + bytes(cyls * cyl_bytes - len(raw)))
+        storage_cfg = f"""[Storage controllers]
+fdc = internal
+hdc_1 = internal
+
+[Floppy and CD-ROM drives]
+fdd_01_type = 35_2hd
+fdd_02_type = none
+
+[Hard disks]
+hdd_01_fn = {iso_hdd.as_posix()}
+hdd_01_ide_channel = 0:0
+hdd_01_parameters = 63, 16, {cyls}, 0, ide
+hdd_01_speed = ramdisk
+"""
+    else:
+        iso_copy = vm_dir / "MiniOS-C.iso"
+        shutil.copy2(ISO, iso_copy)
+        storage_cfg = f"""[Storage controllers]
+fdc = internal
+hdc_1 = internal
+
+[Floppy and CD-ROM drives]
+fdd_01_type = 35_2hd
+fdd_02_type = none
+cdrom_01_speed = 24
+cdrom_01_parameters = 1, atapi
+cdrom_01_ide_channel = 1:0
+cdrom_01_image_path = {iso_copy.as_posix()}
+cdrom_01_type = 86BOX_CD-ROM_1.00
+"""
 
     cfg = f"""[General]
 emu_build_num = 8200
@@ -230,23 +291,7 @@ baudrate = 115200
 data_bits = 8
 stop_bits = 1
 
-[Storage controllers]
-fdc = internal
-hdc_1 = internal
-
-[Floppy and CD-ROM drives]
-fdd_01_type = 35_2hd
-fdd_01_fn = {floppy.as_posix()}
-fdd_01_turbo = 1
-fdd_01_check_bpb = 0
-fdd_02_type = none
-
-[Hard disks]
-hdd_01_fn = {hdd.as_posix()}
-hdd_01_ide_channel = 0:0
-hdd_01_parameters = 63, 16, {prof['hdd_cyls']}, 0, ide
-hdd_01_speed = ramdisk
-"""
+{storage_cfg}"""
     (vm_dir / "86box.cfg").write_text(cfg, encoding="utf-8")
     return floppy, hdd
 
@@ -358,7 +403,9 @@ def pipe_reader(pipe_name: str, stop_evt: threading.Event, out_log: Path, shared
 
 
 def run_boot(exe: Path, vm_dir: Path, pipe_name: str, label: str,
-             timeout_s: float, shot_out: Path | None) -> bytes:
+             timeout_s: float, shot_out: Path | None,
+             done_tokens: tuple[bytes, ...] = (b"86BOX_ALL_PASS", b"[86box-test] FAIL"),
+             post_wait: float = 1.5) -> bytes:
     serial_log = vm_dir / f"serial_{label}.log"
     if serial_log.exists():
         serial_log.unlink()
@@ -388,8 +435,8 @@ def run_boot(exe: Path, vm_dir: Path, pipe_name: str, label: str,
                 hwnd = find_hwnd_for_pid(proc.pid)
             if shared["bytes"] > 0:
                 txt = serial_log.read_bytes() if serial_log.exists() else b""
-                if b"86BOX_ALL_PASS" in txt or b"[86box-test] FAIL" in txt:
-                    time.sleep(1.5)
+                if any(tok in txt for tok in done_tokens):
+                    time.sleep(post_wait)
                     break
             time.sleep(0.3)
         if os.name == "nt" and hwnd and shot_out is not None:
@@ -427,6 +474,8 @@ def main() -> int:
         raise SystemExit("c/tests/run_86box.py currently targets Windows 86Box named pipes/Win32 capture")
     ap = argparse.ArgumentParser(description="Run unattended MiniOS 2.0 real-hardware test in 86Box")
     ap.add_argument("--profile", choices=sorted(PROFILES), default="modern")
+    ap.add_argument("--media", choices=["floppy", "cdrom", "hdd"], default="floppy",
+                    help="Boot media: floppy (MiniOS-C.img), cdrom (MiniOS-C.iso ATAPI), or hdd (MiniOS-C.iso raw MBR)")
     ap.add_argument("--86box", dest="exe", default=None, help="Path to 86Box.exe")
     ap.add_argument("--vm-dir", default=None, help="Persistent VM directory (reuses NVRAM across runs)")
     ap.add_argument("--script", default=None, help="Custom AUTOEXEC.PY file to inject into SaveFS")
@@ -434,31 +483,54 @@ def main() -> int:
     ap.add_argument("--shot", default=None, help="Output PNG screenshot path")
     args = ap.parse_args()
 
-    if not IMAGE.is_file() or IMAGE.stat().st_size != 1_474_560:
-        raise SystemExit(f"Invalid or missing {IMAGE}; run `python c/build_c.py` first.")
+    if args.media == "floppy":
+        if not IMAGE.is_file() or IMAGE.stat().st_size != 1_474_560:
+            raise SystemExit(f"Invalid or missing {IMAGE}; run `python c/build_c.py` first.")
+    else:
+        if not ISO.is_file() or ISO.stat().st_size < 65536:
+            raise SystemExit(f"Invalid or missing {ISO}; run `python c/build_c.py` first.")
 
     exe = find_86box(args.exe)
     prof = PROFILES[args.profile]
-    vm_dir = Path(args.vm_dir) if args.vm_dir else (Path(tempfile.gettempdir()) / f"minios-86box-{args.profile}")
+    suffix = args.profile if args.media == "floppy" else f"{args.profile}-{args.media}"
+    vm_dir = Path(args.vm_dir) if args.vm_dir else (Path(tempfile.gettempdir()) / f"minios-86box-{suffix}")
     script_bytes = Path(args.script).read_bytes() if args.script else DEFAULT_AUTOEXEC
-    pipe_name = rf"\\.\pipe\minios86_{args.profile}_{os.getpid()}"
-    shot_path = Path(args.shot) if args.shot else (vm_dir / f"final_{args.profile}.png")
+    pipe_name = rf"\\.\pipe\minios86_{suffix}_{os.getpid()}"
+    shot_path = Path(args.shot) if args.shot else (vm_dir / f"final_{suffix}.png")
 
-    print(f"[86box] profile={args.profile}: {prof['desc']}", flush=True)
+    print(f"[86box] profile={args.profile} media={args.media}: {prof['desc']}", flush=True)
     print(f"[86box] exe={exe} vm_dir={vm_dir}", flush=True)
-    _, hdd = prepare_vm(vm_dir, prof, pipe_name, script_bytes)
+    _, hdd = prepare_vm(vm_dir, prof, pipe_name, script_bytes, media=args.media)
 
-    out = run_boot(exe, vm_dir, pipe_name, f"{args.profile}_b1", min(args.timeout, 35.0), shot_path)
-    if b"86BOX_ALL_PASS" not in out and b"[mouse]" not in out:
-        # First boot on a fresh VM initializes & flushes AMIBIOS CMOS/Flash NVRAM via WM_CLOSE.
+    is_hybrid = args.media in ("cdrom", "hdd")
+    if is_hybrid:
+        done_toks = (b"[mouse]",)
+        post_wait = 6.0
+    else:
+        done_toks = (b"86BOX_ALL_PASS", b"[86box-test] FAIL")
+        post_wait = 1.5
+
+    out = run_boot(exe, vm_dir, pipe_name, f"{suffix}_b1", min(args.timeout, 35.0),
+                   shot_path, done_tokens=done_toks, post_wait=post_wait)
+    if (not is_hybrid and b"86BOX_ALL_PASS" not in out and b"[mouse]" not in out) or \
+       (is_hybrid and b"[mram]" not in out):
+        # First boot on a fresh VM initializes & flushes CMOS/Flash NVRAM via WM_CLOSE.
         print("[86box] NVRAM initialized on boot 1; running clean boot 2...", flush=True)
-        out = run_boot(exe, vm_dir, pipe_name, f"{args.profile}_b2", args.timeout, shot_path)
+        out = run_boot(exe, vm_dir, pipe_name, f"{suffix}_b2", args.timeout,
+                       shot_path, done_tokens=done_toks, post_wait=post_wait)
+
+    if is_hybrid:
+        if b"[mram] phys=" not in out or b"[mouse]" not in out:
+            print(f"\n[86box] FAIL ({args.media}): missing [mram]/[mouse] (serial_bytes={len(out)}, shot={shot_path})")
+            return 1
+        print(f"\n[86box] PASS ({args.profile} {args.media}): Hybrid ISO + MRAM desktop verified (shot={shot_path})")
+        return 0
 
     if b"86BOX_ALL_PASS" not in out:
         print(f"\n[86box] FAIL: missing 86BOX_ALL_PASS (serial_bytes={len(out)}, shot={shot_path})")
         return 1
 
-    if not audit_fat_mirror(hdd):
+    if hdd is not None and not audit_fat_mirror(hdd):
         print("\n[86box] FAIL: FAT1 != FAT2 on IDE disk image!")
         return 1
 

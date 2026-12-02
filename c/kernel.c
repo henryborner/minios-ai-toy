@@ -1507,6 +1507,49 @@ struct fs_entry {
 static u8 fs_dir[2048];
 static u8 fs_sector[512];
 
+/* -----------------------------------------------------------------------------
+ * Optional "MRAM" Ramdisk MiniFS handoff block at 0x00001820.
+ * Allows CD-ROM / USB-HDD / UEFI bootloaders to preload MiniFS into RAM (<2.5 GiB)
+ * so the kernel runs without any ISA floppy controller.
+ * ----------------------------------------------------------------------------- */
+#define MRAM_BOOT_ADDR      0x00001820u
+#define MRAM_FLAG_NO_FLOPPY 0x00000001u
+
+struct mram_boot_info {
+    u8  magic[4];   /* "MRAM" */
+    u32 phys_base;  /* 4K-aligned physical address, < LOWMEM_MAX */
+    u32 byte_len;   /* 512B-aligned MiniFS byte length */
+    u32 base_lba;   /* logical LBA mapped to offset 0 (default FS_LBA=584) */
+    u32 flags;      /* bit0: no floppy controller / skip SaveFS FDC probe */
+} __attribute__((packed));
+
+static u8  mram_active;
+static u32 mram_phys_base;
+static u32 mram_byte_len;
+static u32 mram_base_lba;
+static u32 mram_flags;
+
+static int mram_no_floppy(void) {
+    return mram_active && (mram_flags & MRAM_FLAG_NO_FLOPPY);
+}
+
+static int minifs_read_sector(u32 lba, u8 *dst) {
+    if (mram_active && lba >= mram_base_lba) {
+        u32 rel = lba - mram_base_lba;
+        if (rel <= (mram_byte_len >> 9) - 1u) {
+            const u8 *src = (const u8 *)(HIGH_BASE + mram_phys_base + (rel << 9));
+            for (u32 i = 0; i < 512u; i++)
+                dst[i] = src[i];
+            return 1;
+        }
+        if (mram_flags & MRAM_FLAG_NO_FLOPPY)
+            return 0;
+    }
+    if (mram_no_floppy())
+        return 0;
+    return fdc_read_sector(lba, dst);
+}
+
 static int fs_name_eq(const struct fs_entry *e, const char *name) {
     for (int i = 0; i < 16; i++) {
         u8 a = (u8)e->name[i];
@@ -1522,7 +1565,7 @@ static int fs_name_eq(const struct fs_entry *e, const char *name) {
 }
 
 static int fs_load_dir(void) {
-    if (!fdc_read_sector(FS_LBA, fs_dir))
+    if (!minifs_read_sector(FS_LBA, fs_dir))
         return 0;
     struct fs_header *h = (struct fs_header *)fs_dir;
     if (h->magic[0] != 'M' || h->magic[1] != 'F' ||
@@ -1534,7 +1577,7 @@ static int fs_load_dir(void) {
     if (dir_sectors > 4)
         return 0;
     for (u32 s = 1; s < dir_sectors; s++) {
-        if (!fdc_read_sector(FS_LBA + s, fs_sector))
+        if (!minifs_read_sector(FS_LBA + s, fs_sector))
             return 0;
         for (int i = 0; i < 512; i++)
             fs_dir[s * 512 + i] = fs_sector[i];
@@ -1651,7 +1694,7 @@ static int fs_load_file_to_locked(const char *name, u8 *dst, u32 max, u32 *out_s
         u32 sectors = (e->size + 511) / 512;
         u32 done = 0;
         for (u32 s = 0; s < sectors; s++) {
-            if (!fdc_read_sector(e->start_lba + s, fs_sector))
+            if (!minifs_read_sector(e->start_lba + s, fs_sector))
                 return 0;
             u32 chunk = e->size - done;
             if (chunk > 512)
@@ -2376,6 +2419,51 @@ static void frame_init(void) {
                                (bm_phys / 0x1000u) + bm_pages * 2u, entries, n);
     if (frame_total == 0)
         serial_puts("[mm] no usable E820 memory\n");
+
+    /* Optional "MRAM" Ramdisk MiniFS reservation (CD/USB/UEFI boot). */
+    const volatile struct mram_boot_info *mi =
+        (const volatile struct mram_boot_info *)MRAM_BOOT_ADDR;
+    if (mi->magic[0] == 'M' && mi->magic[1] == 'R' &&
+        mi->magic[2] == 'A' && mi->magic[3] == 'M' &&
+        (mi->phys_base & 0xFFFu) == 0u &&
+        mi->byte_len >= 512u && (mi->byte_len & 511u) == 0u &&
+        mi->byte_len <= 16u * 1024u * 1024u &&
+        mi->phys_base >= 0x00400000u &&
+        (u64)mi->phys_base + (u64)mi->byte_len <= LOWMEM_MAX) {
+        u32 bm_end = bm_phys + bm_pages * 2u * 0x1000u;
+        u32 mr_end = mi->phys_base + mi->byte_len;
+        int overlap_bm = !(mr_end <= bm_phys || mi->phys_base >= bm_end);
+        const u8 *hdr = (const u8 *)(HIGH_BASE + mi->phys_base);
+        if (!overlap_bm && hdr[0] == 'M' && hdr[1] == 'F' &&
+            hdr[2] == 'S' && hdr[3] == '1') {
+            mram_active = 1;
+            mram_phys_base = mi->phys_base;
+            mram_byte_len = mi->byte_len;
+            mram_base_lba = mi->base_lba;
+            mram_flags = mi->flags;
+            u32 first_pg = mram_phys_base >> 12;
+            u32 last_pg = (mram_phys_base + mram_byte_len + 0xFFFu) >> 12;
+            if (last_pg > frame_max_pages)
+                last_pg = frame_max_pages;
+            for (u32 pg = first_pg; pg < last_pg; pg++) {
+                u32 mask = 1u << (pg & 31u);
+                if (!(frame_bitmap[pg >> 5] & mask)) {
+                    frame_bitmap[pg >> 5] |= mask;
+                    if (frame_total > 0)
+                        frame_total--;
+                }
+            }
+            serial_puts("[mram] phys=");
+            serial_u32(mram_phys_base);
+            serial_puts(" len=");
+            serial_u32(mram_byte_len);
+            serial_puts(" lba=");
+            serial_u32(mram_base_lba);
+            serial_puts(" flags=");
+            serial_u32(mram_flags);
+            serial_puts("\r\n");
+        }
+    }
     frames_ready = 1;
 }
 
@@ -3774,6 +3862,10 @@ static void crash_disk_dump(u32 vector) {
         sector[16 + i] = (u8)crash_log[i];
     scheduler_active = 0;
     runtime_busy = 0;
+    if (mram_no_floppy()) {
+        serial_puts("BSOD disk dump skipped (ramdisk boot)\r\n");
+        return;
+    }
     outb(0x21, 0xB9);           /* IRQ0, cascade, IRQ6 only */
     outb(0xA1, 0xFF);
     __asm__ __volatile__("sti");
@@ -6253,6 +6345,8 @@ fail:
 }
 
 static int savefs_sync(void) {
+    if (mram_no_floppy())
+        return 0;
     if (fs_snapshot_busy)
         return 0;
     fs_snapshot_busy = 1;
@@ -6329,6 +6423,8 @@ fail:
 }
 
 static int savefs_restore(void) {
+    if (mram_no_floppy())
+        return 0;
     struct savefs_header a, b;
     int va = save3_read_header(SAVE3_HEADER_A, &a) && save3_check(&a, SAVE3_DATA_A);
     int vb = save3_read_header(SAVE3_HEADER_B, &b) && save3_check(&b, SAVE3_DATA_B);
@@ -6388,6 +6484,10 @@ static int savefs_restore(void) {
 }
 
 void sync_savefs(void) {
+    if (mram_no_floppy()) {
+        gui_sys_print("[savefs] disabled (ramdisk boot).\n");
+        return;
+    }
     if (savefs_sync())
         gui_sys_print("[savefs] snapshot written.\n");
     else
@@ -6573,7 +6673,7 @@ static int fd_read(int fd, u8 *buf, u32 len) {
     }
     while (done < len && f->offset < f->size) {
         u32 lba = f->start_lba + f->offset / 512;
-        if (!fdc_read_sector(lba, fs_sector)) {
+        if (!minifs_read_sector(lba, fs_sector)) {
             kernel_fdc_unlock();
             __asm__ __volatile__("cli");
             return -1;

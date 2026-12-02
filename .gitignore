@@ -13,10 +13,12 @@ __pycache__/
 /tools/*
 !/tools/push.py
 !/tools/smoke_test.py
+!/tools/mkiso.py
 
 # Scratch files
 /screenshots/*.bin
 /MiniOS-C-paintc.img
+/MiniOS-C.iso
 /platform.info
 *.log
 
