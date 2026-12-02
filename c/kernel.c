@@ -14,6 +14,7 @@
 #define SYS_RET(f)  (((u32 *)(f))[7]) /* EAX */
 #include "fdc.h"
 #include "pci.h"
+#include "xhci.h"
 #include "blk.h"
 #include "fat32.h"
 #include "umpz.h"
@@ -1040,6 +1041,31 @@ void irq12_handler(void) {
     outb(0x20, 0x20);
 }
 
+/* Input injection hooks for USB xHCI HID drivers (c/xhci.c). */
+void kernel_inject_scancode(u8 sc) {
+    u32 flags = irq_save_flags();
+    keyboard_scancode(sc);
+    irq_restore_flags(flags);
+}
+
+void kernel_inject_mouse(int dx, int dy, u8 buttons, int wheel) {
+    u32 flags = irq_save_flags();
+    int nx = mouse_x + dx;
+    int ny = mouse_y + dy; /* USB HID Boot Mouse: +dy is downward */
+    int max_y = scr_h - 1;
+    if (nx < 0) nx = 0;
+    if (nx >= scr_w) nx = scr_w - 1;
+    if (ny < 0) ny = 0;
+    if (ny > max_y) ny = max_y;
+    mouse_x = nx;
+    mouse_y = ny;
+    mouse_buttons = buttons & 7u;
+    mouse_event = 1;
+    if (wheel)
+        gui_mouse_wheel(wheel);
+    irq_restore_flags(flags);
+}
+
 /* -----------------------------------------------------------------------------
  * IDT / PIC / PIT
  * ----------------------------------------------------------------------------- */
@@ -1146,6 +1172,7 @@ static void gui_poll_runtime(void) {
 void irq0_handler(u32 *frame) {
     ticks++;
     outb(0x20, 0x20);
+    xhci_poll();
     if (runtime_busy)
         gui_poll_runtime();
     sched_timer_tick(frame);
@@ -8191,6 +8218,7 @@ void kmain(void) {
     savefs_restore();
     if (blk_init())
         (void)fat32_mount();
+    (void)xhci_init();
     gui_shell_boot(ctrl_seen || ctrl_down);
     int autoexec_pending = ramfile_find("AUTOEXEC.PY") >= 0;
     u32 autoexec_at = ticks + 300;

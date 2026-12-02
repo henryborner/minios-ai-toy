@@ -86,6 +86,9 @@ jobs:
       - name: Run q35 + OVMF UEFI + NVMe (512B + 4Kn) FAT32 disk suite
         run: python3 c/tests/nvme_test.py
 
+      - name: Run q35 + OVMF UEFI + USB xHCI HID keyboard & mouse suite
+        run: python3 c/tests/xhci_test.py
+
       - name: Convert QEMU screenshots to PNG
         if: always()
         run: |

@@ -49,7 +49,7 @@ CFLAGS = [
 
 OBJECTS = [
     "entry.o", "interrupts.o", "usermode.o", "sched.o", "user_blob.o",
-    "kernel.o", "umpz.o", "fdc.o", "pci.o", "ata.o", "ahci.o", "nvme.o", "blk.o", "fat32.o",
+    "kernel.o", "umpz.o", "fdc.o", "pci.o", "xhci.o", "ata.o", "ahci.o", "nvme.o", "blk.o", "fat32.o",
 ]
 
 
