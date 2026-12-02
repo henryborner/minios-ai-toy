@@ -10,6 +10,7 @@ extern volatile u32 ticks;
 #define FDC_DOR   0x3F2
 #define FDC_MSR   0x3F4
 #define FDC_FIFO  0x3F5
+#define FDC_CCR   0x3F7
 
 /* Low conventional memory, outside the kernel image/BSS and below 0x10000.
    One full 18-sector track fits below the 64 KB ISA DMA boundary. */
@@ -65,12 +66,13 @@ void fdc_inject_fault(void) {
 }
 
 static void fdc_reset_controller(void) {
+    fdc_irq_seen = 0;
     outb(FDC_DOR, 0x00);
     delay_ms(20);
     outb(FDC_DOR, 0x1C);
+    outb(FDC_CCR, 0x00);        /* 500 kbps MFM for 1.44 MB HD */
     fdc_ready = 0;
     cache_valid = 0;
-    fdc_irq_seen = 0;
     delay_ms(200);
 }
 
@@ -117,15 +119,19 @@ static int fdc_read_byte(void) {
     return inb(FDC_FIFO);
 }
 
-static void fdc_sense(void) {
-    fdc_write(0x08);
+static int fdc_sense(void) {
+    if (!fdc_write(0x08))
+        return -1;
+    int st0 = fdc_read_byte();
+    if (st0 < 0 || st0 == 0x80)
+        return st0;
     (void)fdc_read_byte();
-    (void)fdc_read_byte();
+    return st0;
 }
 
 static void dma_prepare(u32 bytes, int write) {
     u32 count = bytes - 1;
-    outb(0x0A, 0x04);           /* mask channel 2 */
+    outb(0x0A, 0x06);           /* mask channel 2 (0x04 | ch2) */
     outb(0x0C, 0xFF);           /* clear flip-flop */
     outb(0x04, (u8)(FDC_DMA_BUF & 0xFF));
     outb(0x04, (u8)((FDC_DMA_BUF >> 8) & 0xFF));
@@ -134,7 +140,7 @@ static void dma_prepare(u32 bytes, int write) {
     outb(0x05, (u8)(count & 0xFF));
     outb(0x05, (u8)((count >> 8) & 0xFF));
     outb(0x0B, write ? 0x4A : 0x46); /* memory read/write, single, ch2 */
-    outb(0x0A, 0x00);           /* unmask all channels */
+    outb(0x0A, 0x02);           /* unmask channel 2 (0x00 | ch2) */
 }
 
 static int fdc_recalibrate(void) {
@@ -174,12 +180,15 @@ int fdc_init(void) {
     outb(FDC_DOR, 0x00);
     delay_ms(30);
     outb(FDC_DOR, 0x1C);        /* motor 0, normal, DMA/IRQ */
+    outb(FDC_CCR, 0x00);        /* 500 kbps MFM for 1.44 MB HD */
     delay_ms(200);
 
     if (!wait_irq(3000))
         return 0;
-    for (int i = 0; i < 4; i++)
-        fdc_sense();
+    for (int i = 0; i < 4; i++) {
+        if (fdc_sense() == 0x80)
+            break;
+    }
 
     fdc_write(0x03);            /* specify */
     fdc_write(0xDF);
@@ -279,13 +288,13 @@ int fdc_read_sector_locked(u32 lba, u8 *dst) {
     dma_prepare(512, 0);
     fdc_irq_seen = 0;
 
-    if (!fdc_write(0xE6) ||
+    if (!fdc_write(0x46) ||
         !fdc_write(head ? 0x04 : 0x00) ||
         !fdc_write(cyl) ||
         !fdc_write(head) ||
         !fdc_write(sector) ||
         !fdc_write(0x02) ||
-        !fdc_write(0x12) ||
+        !fdc_write(sector) ||
         !fdc_write(0x1B) ||
         !fdc_write(0xFF))
         return 0;

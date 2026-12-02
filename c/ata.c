@@ -21,6 +21,9 @@ typedef unsigned int   u32;
 #define ATA_POLL_LIMIT 200000u
 
 static struct ata_info ata_dev;
+static u8  ata_use_lba;
+static u16 ata_heads;
+static u16 ata_spt;
 
 static inline u8 ata_inb(u16 port) {
     u8 v;
@@ -105,7 +108,7 @@ static int ata_probe_one(u16 io, u16 ctrl, u8 slave) {
     if (!ata_wait_ready(io, 1))
         return 0;
 
-    u16 w60 = 0, w61 = 0;
+    u16 w1 = 0, w3 = 0, w6 = 0, w49 = 0, w60 = 0, w61 = 0;
     char model[44];
     for (int i = 0; i < 44; i++)
         model[i] = 0;
@@ -118,6 +121,14 @@ static int ata_probe_one(u16 io, u16 ctrl, u8 slave) {
             u8 lo = (u8)(w & 0xFFu);
             model[idx] = (hi >= 32u && hi < 127u) ? (char)hi : ' ';
             model[idx + 1u] = (lo >= 32u && lo < 127u) ? (char)lo : ' ';
+        } else if (i == 1u) {
+            w1 = w;
+        } else if (i == 3u) {
+            w3 = w;
+        } else if (i == 6u) {
+            w6 = w;
+        } else if (i == 49u) {
+            w49 = w;
         } else if (i == 60u) {
             w60 = w;
         } else if (i == 61u) {
@@ -125,7 +136,16 @@ static int ata_probe_one(u16 io, u16 ctrl, u8 slave) {
         }
     }
 
-    u32 sectors = ((u32)w61 << 16) | (u32)w60;
+    u32 lba_secs = ((u32)w61 << 16) | (u32)w60;
+    u32 sectors = 0;
+    u8 use_lba = 0;
+    if ((w49 & 0x0200u) && lba_secs >= 64u) {
+        sectors = lba_secs;
+        use_lba = 1u;
+    } else if (w1 > 0u && w3 > 0u && w3 <= 16u && w6 > 0u && w6 <= 63u) {
+        sectors = (u32)w1 * (u32)w3 * (u32)w6;
+        use_lba = 0u;
+    }
     if (sectors > 0x0FFFFFFFu)
         sectors = 0x0FFFFFFFu;
     if (sectors < 64u)
@@ -135,6 +155,9 @@ static int ata_probe_one(u16 io, u16 ctrl, u8 slave) {
     while (len > 0 && (model[len - 1] == ' ' || model[len - 1] == 0))
         model[--len] = 0;
 
+    ata_use_lba = use_lba;
+    ata_heads = w3;
+    ata_spt = w6;
     ata_dev.present = 1u;
     ata_dev.sectors = sectors;
     ata_dev.io_base = io;
@@ -149,6 +172,9 @@ int ata_init(void) {
     static const u16 io_ports[2] = { 0x1F0u, 0x170u };
     static const u16 ctrl_ports[2] = { 0x3F6u, 0x376u };
 
+    ata_use_lba = 0u;
+    ata_heads = 0u;
+    ata_spt = 0u;
     ata_dev.present = 0u;
     ata_dev.sectors = 0u;
     ata_dev.io_base = 0u;
@@ -182,15 +208,33 @@ static int ata_setup_lba28(u32 lba, u8 cmd) {
     if (!ata_dev.present || lba >= ata_dev.sectors || lba >= 0x10000000u)
         return 0;
 
-    ata_outb(io + 6u, (u8)((ata_dev.slave ? 0xF0u : 0xE0u) | ((lba >> 24) & 0x0Fu)));
-    ata_io_delay(ctrl);
-    if (!ata_wait_not_bsy(io))
-        return 0;
+    if (ata_use_lba) {
+        ata_outb(io + 6u, (u8)((ata_dev.slave ? 0xF0u : 0xE0u) | ((lba >> 24) & 0x0Fu)));
+        ata_io_delay(ctrl);
+        if (!ata_wait_not_bsy(io))
+            return 0;
 
-    ata_outb(io + 2u, 1u);
-    ata_outb(io + 3u, (u8)(lba & 0xFFu));
-    ata_outb(io + 4u, (u8)((lba >> 8) & 0xFFu));
-    ata_outb(io + 5u, (u8)((lba >> 16) & 0xFFu));
+        ata_outb(io + 2u, 1u);
+        ata_outb(io + 3u, (u8)(lba & 0xFFu));
+        ata_outb(io + 4u, (u8)((lba >> 8) & 0xFFu));
+        ata_outb(io + 5u, (u8)((lba >> 16) & 0xFFu));
+    } else {
+        if (ata_heads == 0u || ata_spt == 0u)
+            return 0;
+        u32 track = lba / (u32)ata_spt;
+        u32 sect = (lba % (u32)ata_spt) + 1u;
+        u32 head = track % (u32)ata_heads;
+        u32 cyl = track / (u32)ata_heads;
+        ata_outb(io + 6u, (u8)((ata_dev.slave ? 0xB0u : 0xA0u) | (head & 0x0Fu)));
+        ata_io_delay(ctrl);
+        if (!ata_wait_not_bsy(io))
+            return 0;
+
+        ata_outb(io + 2u, 1u);
+        ata_outb(io + 3u, (u8)sect);
+        ata_outb(io + 4u, (u8)(cyl & 0xFFu));
+        ata_outb(io + 5u, (u8)((cyl >> 8) & 0xFFu));
+    }
     ata_outb(io + 7u, cmd);
     ata_io_delay(ctrl);
     return 1;
@@ -234,5 +278,12 @@ int ata_flush(void) {
     ata_io_delay(ctrl);
     ata_outb(io + 7u, ATA_CMD_CACHE_FLUSH);
     ata_io_delay(ctrl);
-    return ata_wait_ready(io, 0);
+    if (!ata_wait_not_bsy(io))
+        return 0;
+    u8 s = ata_inb(io + 7u);
+    if (s & ATA_SR_ERR) {
+        /* Pre-ATA-4 drives abort FLUSH CACHE (0xE7) with ABRT (bit 2). */
+        return (ata_inb(io + 1u) & 0x04u) ? 1 : 0;
+    }
+    return (s & ATA_SR_DF) ? 0 : 1;
 }

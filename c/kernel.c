@@ -2344,7 +2344,7 @@ static void frame_init(void) {
     memmap_entry entries[32];
     u64 top_phys = (u64)LOW_POOL_END;
     for (int i = 0; i < n; i++) {
-        volatile u32 *e = (volatile u32 *)(0x2000u + (u32)i * 24u);
+        volatile u32 *e = (volatile u32 *)(0x5000u + (u32)i * 24u);
         entries[i].base_lo = e[0];
         entries[i].base_hi = e[1];
         entries[i].len_lo = e[2];

@@ -34,10 +34,10 @@ Refresh with `python tools/codemap.py map`.
 ## `c/umpz.h` (50 lines)
 - (no top-level definitions parsed)
 
-## `c/ata.c` (238 lines)
-- `L25:ata_inb()` | `L31:ata_outb()` | `L35:ata_inw()` | `L41:ata_outw()` | `L45:ata_io_delay()`
-- `L52:ata_wait_not_bsy()` | `L63:ata_wait_ready()` | `L78:ata_probe_one()` | `L148:ata_init()` | `L169:ata_present()`
-- `L173:ata_get_info()` | `L179:ata_setup_lba28()` | `L199:ata_read_sector()` | `L214:ata_write_sector()` | `L228:ata_flush()`
+## `c/ata.c` (289 lines)
+- `L28:ata_inb()` | `L34:ata_outb()` | `L38:ata_inw()` | `L44:ata_outw()` | `L48:ata_io_delay()`
+- `L55:ata_wait_not_bsy()` | `L66:ata_wait_ready()` | `L81:ata_probe_one()` | `L171:ata_init()` | `L195:ata_present()`
+- `L199:ata_get_info()` | `L205:ata_setup_lba28()` | `L243:ata_read_sector()` | `L258:ata_write_sector()` | `L272:ata_flush()`
 
 ## `c/fat32.c` (1763 lines)
 - `L49:rd16()` | `L53:rd32()` | `L57:wr16()` | `L62:wr32()` | `L69:zero_bytes()`
@@ -53,12 +53,12 @@ Refresh with `python tools/codemap.py map`.
 - `L1292:fat32_open()` | `L1354:fat32_read()` | `L1386:fat32_write()` | `L1435:fat32_seek()` | `L1454:fat32_close()`
 - `L1467:fat32_unlink()` | `L1488:fat32_mkdir()` | `L1557:fat32_rmdir()` | `L1580:fat32_rename()`
 
-## `c/fdc.c` (367 lines)
-- `L30:inb()` | `L36:outb()` | `L40:fdc_on_irq()` | `L46:fdc_set_hold()` | `L52:fdc_release_hold()`
-- `L57:fdc_invalidate()` | `L63:fdc_inject_fault()` | `L67:fdc_reset_controller()` | `L77:delay_ms()` | `L85:wait_irq()`
-- `L99:wait_msr()` | `L107:fdc_write()` | `L114:fdc_read_byte()` | `L120:fdc_sense()` | `L126:dma_prepare()`
-- `L140:fdc_recalibrate()` | `L153:fdc_seek()` | `L169:fdc_init()` | `L194:fdc_read_track()` | `L236:fdc_read_sector()`
-- `L255:fdc_read_sector_locked()` | `L312:fdc_write_sector()` | `L321:fdc_write_sector_locked()`
+## `c/fdc.c` (376 lines)
+- `L31:inb()` | `L37:outb()` | `L41:fdc_on_irq()` | `L47:fdc_set_hold()` | `L53:fdc_release_hold()`
+- `L58:fdc_invalidate()` | `L64:fdc_inject_fault()` | `L68:fdc_reset_controller()` | `L79:delay_ms()` | `L87:wait_irq()`
+- `L101:wait_msr()` | `L109:fdc_write()` | `L116:fdc_read_byte()` | `L122:fdc_sense()` | `L132:dma_prepare()`
+- `L146:fdc_recalibrate()` | `L159:fdc_seek()` | `L175:fdc_init()` | `L203:fdc_read_track()` | `L245:fdc_read_sector()`
+- `L264:fdc_read_sector_locked()` | `L321:fdc_write_sector()` | `L330:fdc_write_sector_locked()`
 
 ## `c/gui.c` (5637 lines)
 - `L109:struct console` | `L130:struct window` | `L144:struct canvas_state` | `L164:list_show()` | `L168:list_count()`
