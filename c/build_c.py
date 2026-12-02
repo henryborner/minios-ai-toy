@@ -228,6 +228,7 @@ def main() -> int:
     pci_o = BUILD / "pci.o"
     ata_o = BUILD / "ata.o"
     ahci_o = BUILD / "ahci.o"
+    nvme_o = BUILD / "nvme.o"
     blk_o = BUILD / "blk.o"
     fat32_o = BUILD / "fat32.o"
     kernel_o = BUILD / "kernel.o"
@@ -301,6 +302,7 @@ def main() -> int:
         ("pci.c", pci_o),
         ("ata.c", ata_o),
         ("ahci.c", ahci_o),
+        ("nvme.c", nvme_o),
         ("blk.c", blk_o),
         ("fat32.c", fat32_o),
     ]:
@@ -318,7 +320,7 @@ def main() -> int:
         "--gc-sections", "--icf=all", "-Map", str(BUILD / "kernel.map"), "-o", str(kernel_elf), str(entry), str(interrupts_o),
         str(usermode_o), str(sched_o), str(user_blob_o),
         str(kernel_o), str(umpz_o), str(gui_o), str(fdc_o),
-        str(pci_o), str(ata_o), str(ahci_o), str(blk_o), str(fat32_o),
+        str(pci_o), str(ata_o), str(ahci_o), str(nvme_o), str(blk_o), str(fat32_o),
     ])
     run([objcopy, "-O", "binary", str(kernel_elf), str(kernel_bin)])
     kernel_data = kernel_bin.read_bytes()

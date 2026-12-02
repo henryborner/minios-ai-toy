@@ -4,10 +4,12 @@
 #include "blk.h"
 #include "ata.h"
 #include "ahci.h"
+#include "nvme.h"
 
 #define BLK_NONE 0
 #define BLK_ATA  1
 #define BLK_AHCI 2
+#define BLK_NVME 3
 
 static int blk_backend = BLK_NONE;
 
@@ -26,6 +28,10 @@ int blk_init(void) {
         blk_backend = BLK_ATA;
         return 1;
     }
+    if (nvme_init()) {
+        blk_backend = BLK_NVME;
+        return 1;
+    }
     if (ahci_init()) {
         blk_backend = BLK_AHCI;
         return 1;
@@ -38,6 +44,8 @@ int blk_present(void) {
         return ata_present();
     if (blk_backend == BLK_AHCI)
         return ahci_present();
+    if (blk_backend == BLK_NVME)
+        return nvme_present();
     return 0;
 }
 
@@ -63,6 +71,13 @@ void blk_get_info(struct blk_info *out) {
         out->sectors = hi.sectors;
         blk_copy_str("AHCI", out->backend, sizeof(out->backend));
         blk_copy_str(hi.model, out->model, sizeof(out->model));
+    } else if (blk_backend == BLK_NVME) {
+        struct nvme_info ni;
+        nvme_get_info(&ni);
+        out->present = ni.present;
+        out->sectors = ni.sectors;
+        blk_copy_str("NVME", out->backend, sizeof(out->backend));
+        blk_copy_str(ni.model, out->model, sizeof(out->model));
     }
 }
 
@@ -71,6 +86,8 @@ int blk_read_sector(unsigned int lba, unsigned char *dst) {
         return ata_read_sector(lba, dst);
     if (blk_backend == BLK_AHCI)
         return ahci_read_sector(lba, dst);
+    if (blk_backend == BLK_NVME)
+        return nvme_read_sector(lba, dst);
     return 0;
 }
 
@@ -79,6 +96,8 @@ int blk_write_sector(unsigned int lba, const unsigned char *src) {
         return ata_write_sector(lba, src);
     if (blk_backend == BLK_AHCI)
         return ahci_write_sector(lba, src);
+    if (blk_backend == BLK_NVME)
+        return nvme_write_sector(lba, src);
     return 0;
 }
 
@@ -87,5 +106,7 @@ int blk_flush(void) {
         return ata_flush();
     if (blk_backend == BLK_AHCI)
         return ahci_flush();
+    if (blk_backend == BLK_NVME)
+        return nvme_flush();
     return 0;
 }

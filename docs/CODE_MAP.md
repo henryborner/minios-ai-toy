@@ -37,6 +37,9 @@ Refresh with `python tools/codemap.py map`.
 ## `c/module_api.h` (29 lines)
 - `L10:struct minios_api` | `L21:struct minios_module_header`
 
+## `c/nvme.h` (20 lines)
+- `L5:struct nvme_info`
+
 ## `c/pci.h` (53 lines)
 - `L5:struct pci_dev`
 
@@ -53,9 +56,9 @@ Refresh with `python tools/codemap.py map`.
 - `L55:ata_wait_not_bsy()` | `L66:ata_wait_ready()` | `L81:ata_probe_one()` | `L171:ata_init()` | `L195:ata_present()`
 - `L199:ata_get_info()` | `L205:ata_setup_lba28()` | `L243:ata_read_sector()` | `L258:ata_write_sector()` | `L272:ata_flush()`
 
-## `c/blk.c` (91 lines)
-- `L14:blk_copy_str()` | `L23:blk_init()` | `L36:blk_present()` | `L44:blk_get_info()` | `L69:blk_read_sector()`
-- `L77:blk_write_sector()` | `L85:blk_flush()`
+## `c/blk.c` (112 lines)
+- `L16:blk_copy_str()` | `L25:blk_init()` | `L42:blk_present()` | `L52:blk_get_info()` | `L84:blk_read_sector()`
+- `L94:blk_write_sector()` | `L104:blk_flush()`
 
 ## `c/fat32.c` (1763 lines)
 - `L49:rd16()` | `L53:rd32()` | `L57:wr16()` | `L62:wr32()` | `L69:zero_bytes()`
@@ -191,6 +194,12 @@ Refresh with `python tools/codemap.py map`.
 - `L7270:fd_close()` | `L7289:user_page_present()` | `L7303:user_page_writable()` | `L7317:user_ptr_ok()` | `L7329:user_ptr_writable()`
 - `L7341:user_str_ok()` | `L7354:syscall_handler()` | `L8098:disk_test()` | `L8110:enter_ring3_demo()` | `L8123:cpu_vendor()`
 - `L8144:kernel_protections_on()` | `L8155:df_tss_init()` | `L8174:kmain()`
+
+## `c/nvme.c` (456 lines)
+- `L71:struct nvme_queue` | `L93:nvme_memzero()` | `L99:nvme_memcpy()` | `L106:nvme_rd32()` | `L110:nvme_wr32()`
+- `L114:nvme_ring_sq_db()` | `L120:nvme_ring_cq_db()` | `L126:nvme_wait_rdy()` | `L207:nvme_parse_model()` | `L219:nvme_rw_block()`
+- `L225:nvme_probe_controller()` | `L391:nvme_init()` | `L408:nvme_present()` | `L412:nvme_get_info()` | `L417:nvme_read_sector()`
+- `L435:nvme_write_sector()` | `L451:nvme_flush()`
 
 ## `c/paint_c.c` (105 lines)
 - `L11:ctl()` | `L29:line()` | `L33:present()` | `L37:text_len()` | `L44:banner()`
