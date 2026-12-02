@@ -226,7 +226,12 @@ static void canvas_tables_grow(void);
 static u8 *fb;
 static u32 *fb32;
 static u32 pal32[256];
-static const u8 *const FONT = (const u8 *)0x000FFA6E;
+
+const u8 *gui_font8_glyph(u8 ch) {
+    if (ch < 32u || ch > 126u)
+        ch = (u8)'?';
+    return gui_font_8x8[ch - 32u];
+}
 
 static int con_w = 296;
 static int con_h = 144;
@@ -648,7 +653,7 @@ static void draw_char(int x, int y, char ch, u8 color, int scale) {
             return;
         }
     }
-    const u8 *glyph = FONT + (u8)ch * 8;
+    const u8 *glyph = gui_font8_glyph((u8)ch);
     int yoff = UI_HI ? 4 * scale : 0;
     for (int r = 0; r < 8; r++) {
         u8 bits = glyph[r];
@@ -3981,7 +3986,7 @@ int gui_canvas_cmd(const struct gui_canvas_cmd *cmd) {
         int px = (int)cmd->x;
         int py = (int)cmd->y;
         for (u32 i = 0; i < cmd->len; i++) {
-            const u8 *glyph = FONT + (u8)cmd->text[i] * 8;
+            const u8 *glyph = gui_font8_glyph((u8)cmd->text[i]);
             for (int r = 0; r < 8; r++)
                 for (int c = 0; c < 8; c++)
                     if (glyph[r] & (0x80u >> c))

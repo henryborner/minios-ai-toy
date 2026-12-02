@@ -177,6 +177,9 @@ def main() -> int:
     ld = find_tool(["ld.lld", "ld.lld.exe"], [
         Path("C:/msys64/ucrt64/bin/ld.lld.exe"),
     ])
+    lld_link = find_tool(["lld-link", "lld-link.exe"], [
+        Path("C:/msys64/ucrt64/bin/lld-link.exe"),
+    ])
     objdump = find_tool(["objdump"], [
         Path("C:/msys64/ucrt64/bin/objdump.exe"),
         Path("C:/msys64/usr/bin/objdump.exe"),
@@ -492,6 +495,60 @@ def main() -> int:
             f"[image] {IMAGE.name} is {IMAGE.stat().st_size} bytes, "
             f"expected {FLOPPY_SIZE}")
 
+    # Build standalone 64-bit UEFI bootloader (BOOTX64.EFI) + FAT16 ESP image
+    uefi_dir = CDIR / "uefi"
+    tramp_bin = BUILD / "trampoline.bin"
+    tramp_inc = BUILD / "trampoline_inc.h"
+    bootx64_o = BUILD / "bootx64.o"
+    bootx64_efi = BUILD / "BOOTX64.EFI"
+    efiboot_img = BUILD / "efiboot.img"
+    esp_tree = BUILD / "esp"
+
+    run([nasm, "-f", "bin", "-o", str(tramp_bin), str(uefi_dir / "trampoline.asm")])
+    tramp_bytes = tramp_bin.read_bytes()
+    if len(tramp_bytes) == 0 or len(tramp_bytes) > 512:
+        raise SystemExit(f"[uefi] unexpected trampoline.bin size: {len(tramp_bytes)}")
+    tramp_hex = ", ".join(f"0x{b:02X}u" for b in tramp_bytes)
+    tramp_inc.write_text(
+        f"static const u8 uefi_trampoline_bin[{len(tramp_bytes)}] = {{ {tramp_hex} }};\n",
+        encoding="ascii",
+    )
+    run([
+        clang,
+        "--target=x86_64-unknown-windows",
+        "-ffreestanding",
+        "-fno-stack-protector",
+        "-mno-stack-arg-probe",
+        "-mno-red-zone",
+        "-fno-builtin",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-I", str(BUILD),
+        "-c", str(uefi_dir / "bootx64.c"),
+        "-o", str(bootx64_o),
+    ])
+    run([
+        lld_link,
+        "/subsystem:efi_application",
+        "/entry:efi_main",
+        "/nodefaultlib",
+        f"/out:{bootx64_efi}",
+        str(bootx64_o),
+    ])
+    print(f"[uefi]   BOOTX64.EFI: {bootx64_efi.stat().st_size:,} bytes "
+          f"(trampoline {len(tramp_bytes)} bytes)")
+
+    run([
+        sys.executable, str(ROOT / "tools" / "mkesp.py"),
+        "--bootx64", str(bootx64_efi),
+        "--kernel", str(kernel_bin),
+        "--pack", str(pack_bin),
+        "--minifs", str(minifs_bin),
+        "--tree-dir", str(esp_tree),
+        "-o", str(efiboot_img),
+    ], cwd=ROOT)
+
     iso_path = ROOT / "MiniOS-C.iso"
     run([
         sys.executable, str(ROOT / "tools" / "mkiso.py"),
@@ -501,6 +558,7 @@ def main() -> int:
         "--pack", str(pack_bin),
         "--stage2", str(stage2),
         "--minifs", str(minifs_bin),
+        "--esp", str(efiboot_img),
         "--base-lba", str(FS_LBA),
         "-o", str(iso_path),
     ], cwd=ROOT)

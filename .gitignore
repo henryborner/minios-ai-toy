@@ -14,6 +14,7 @@ __pycache__/
 !/tools/push.py
 !/tools/smoke_test.py
 !/tools/mkiso.py
+!/tools/mkesp.py
 
 # Scratch files
 /screenshots/*.bin

@@ -414,7 +414,10 @@ void *kmalloc(u32 size) {
  * ----------------------------------------------------------------------------- */
 static int kbc_wait_input(void) {
     for (int i = 0; i < 100000; i++) {
-        if (!(inb(0x64) & 2))
+        u8 st = inb(0x64);
+        if (st == 0xFF)
+            return 0;
+        if (!(st & 2))
             return 1;
     }
     return 0;
@@ -422,7 +425,10 @@ static int kbc_wait_input(void) {
 
 static int kbc_wait_output(void) {
     for (int i = 0; i < 100000; i++) {
-        if (inb(0x64) & 1)
+        u8 st = inb(0x64);
+        if (st == 0xFF)
+            return 0;
+        if (st & 1)
             return 1;
     }
     return 0;
@@ -458,6 +464,10 @@ static void mouse_send(u8 b) {
 }
 
 static void mouse_init(void) {
+    if (inb(0x64) == 0xFF) {
+        serial_puts("[mouse] no 8042\r\n");
+        return;
+    }
     kbc_flush();
     kbc_cmd(0xA8);          /* enable auxiliary device */
 
@@ -465,8 +475,8 @@ static void mouse_init(void) {
     int cfg = kbc_read();
     if (cfg >= 0) {
         u8 c = (u8)cfg;
-        c |= 0x02;          /* IRQ12 on */
-        c &= (u8)~0x20;     /* aux clock on */
+        c |= 0x43;          /* IRQ1 + IRQ12 + Set1 translation on (UEFI-safe) */
+        c &= (u8)~0x30;     /* keyboard & aux clocks on */
         kbc_cmd(0x60);
         kbc_data(c);
     }
@@ -1237,6 +1247,18 @@ struct vbe_boot_info {
     u8  bpp;
     u8  active;
     u32 phys_base;
+} __attribute__((packed));
+
+struct vbe2_boot_info {
+    u8  magic[4];   /* "VBE2" (UEFI GOP 64-bit LFB handoff at 0x00000500) */
+    u16 width;
+    u16 height;
+    u16 pitch;
+    u8  bpp;
+    u8  flags;      /* bit0: reserved (0=BGRX/XRGB) */
+    u32 phys_lo;
+    u32 phys_hi;
+    u32 reserved;
 } __attribute__((packed));
 
 static void gdt_set(int n, u32 base, u32 limit, u8 access, u8 gran) {
@@ -2382,9 +2404,9 @@ static void frame_init(void) {
     if (*magic == 0x414D454Du && *version == 1 &&
         (*status == 1 || *status == 2) && *stride == 24) {
         n = *count;
-        if (n > 32) n = 32;
+        if (n > 64) n = 64;
     }
-    memmap_entry entries[32];
+    memmap_entry entries[64];
     u64 top_phys = (u64)LOW_POOL_END;
     for (int i = 0; i < n; i++) {
         volatile u32 *e = (volatile u32 *)(0x5000u + (u32)i * 24u);
@@ -3021,44 +3043,77 @@ static int task_fill_pd(int slot) {
 static void vbe_init(void) {
     const volatile struct vbe_boot_info *vi =
         (const volatile struct vbe_boot_info *)0x00000500u;
+    const volatile struct vbe2_boot_info *v2 =
+        (const volatile struct vbe2_boot_info *)0x00000500u;
     vbe_active = 0;
     vbe_bpp = 8;
     vbe_lfb = 0;
     vbe_pitch = 320;
     vbe_phys_base = 0x000A0000u;
-    for (u32 k = 0; k < 4; k++)
+    for (u32 k = 0; k < 8; k++)
         kern_pd3[VBE_PD3_INDEX + k] = 0;
     scr_w = 320;
     scr_h = 200;
 
-    if (vi->magic[0] == 'V' && vi->magic[1] == 'B' &&
-        vi->magic[2] == 'E' && vi->magic[3] == '1' &&
-        vi->width >= 640 && vi->width <= 1280 &&
-        vi->height >= 480 && vi->height <= 1024 &&
-        (vi->bpp == 32 || vi->bpp == 8) && vi->phys_base >= 0x00100000u) {
-        u32 bpp_bytes = (vi->bpp == 32) ? 4u : 1u;
-        u32 map_base = vi->phys_base & 0xFFE00000u;
-        u32 map_off = vi->phys_base - map_base;
-        u32 pitch = vi->pitch ? (u32)vi->pitch : (u32)vi->width * bpp_bytes;
-        u32 fb_bytes = pitch * (u32)vi->height;
-        u32 n2m = (map_off + fb_bytes + 0x001FFFFFu) >> 21;
-        if (n2m >= 1u && n2m <= 4u &&
-            (u64)map_base + ((u64)n2m << 21) <= 0x100000000ULL) {
-            vbe_wc = mtrr_wc_4m(map_base & 0xFFC00000u);
-            for (u32 k = 0; k < n2m; k++) {
-                u32 mb = map_base + (k << 21);
-                int wc = (k == 0) ? vbe_wc : mtrr_wc_4m(mb & 0xFFC00000u);
-                kern_pd3[VBE_PD3_INDEX + k] = (u64)mb | (wc ? 0x083ULL : 0x09BULL);
-            }
-            set_cr3((u32)sched_safe_pdpt);
+    int is_vbe1 = (vi->magic[0] == 'V' && vi->magic[1] == 'B' &&
+                   vi->magic[2] == 'E' && vi->magic[3] == '1');
+    int is_vbe2 = (v2->magic[0] == 'V' && v2->magic[1] == 'B' &&
+                   v2->magic[2] == 'E' && v2->magic[3] == '2');
 
-            vbe_active = 1;
-            vbe_bpp = vi->bpp;
-            vbe_lfb = (volatile u8 *)(VBE_VIRT_BASE + map_off);
-            vbe_pitch = pitch;
-            vbe_phys_base = vi->phys_base;
-            scr_w = (int)vi->width;
-            scr_h = (int)vi->height;
+    if (is_vbe1 || is_vbe2) {
+        u16 w = is_vbe2 ? v2->width : vi->width;
+        u16 h = is_vbe2 ? v2->height : vi->height;
+        u16 raw_pitch = is_vbe2 ? v2->pitch : vi->pitch;
+        u8 bpp = is_vbe2 ? v2->bpp : vi->bpp;
+        u64 phys64 = is_vbe2
+            ? (((u64)v2->phys_hi << 32) | (u64)v2->phys_lo)
+            : (u64)vi->phys_base;
+        u32 max_n2m = is_vbe2 ? 8u : 4u;
+
+        if (w >= 640 && w <= 1280 && h >= 480 && h <= 1024 &&
+            (bpp == 32 || bpp == 8) && phys64 >= 0x00100000ULL &&
+            phys64 < 0x0008000000000000ULL) {
+            u32 bpp_bytes = (bpp == 32) ? 4u : 1u;
+            u64 map_base64 = phys64 & ~0x1FFFFFULL;
+            u32 map_off = (u32)(phys64 - map_base64);
+            u32 pitch = raw_pitch ? (u32)raw_pitch : (u32)w * bpp_bytes;
+            u32 fb_bytes = pitch * (u32)h;
+            u32 n2m = (map_off + fb_bytes + 0x001FFFFFu) >> 21;
+            if (n2m >= 1u && n2m <= max_n2m &&
+                (is_vbe2 || map_base64 + ((u64)n2m << 21) <= 0x100000000ULL)) {
+                vbe_wc = (map_base64 < 0x100000000ULL)
+                    ? mtrr_wc_4m((u32)(map_base64 & 0xFFC00000ULL))
+                    : 0;
+                for (u32 k = 0; k < n2m; k++) {
+                    u64 mb = map_base64 + ((u64)k << 21);
+                    int wc = 0;
+                    if (mb < 0x100000000ULL)
+                        wc = (k == 0) ? vbe_wc : mtrr_wc_4m((u32)(mb & 0xFFC00000ULL));
+                    kern_pd3[VBE_PD3_INDEX + k] = mb | (wc ? 0x083ULL : 0x09BULL);
+                }
+                set_cr3((u32)sched_safe_pdpt);
+
+                vbe_active = 1;
+                vbe_bpp = bpp;
+                vbe_lfb = (volatile u8 *)(VBE_VIRT_BASE + map_off);
+                vbe_pitch = pitch;
+                vbe_phys_base = (u32)phys64;
+                scr_w = (int)w;
+                scr_h = (int)h;
+                if (is_vbe2) {
+                    serial_puts("[vbe2] ");
+                    serial_u32(w);
+                    serial_putc('x');
+                    serial_u32(h);
+                    serial_puts(" pitch=");
+                    serial_u32(pitch);
+                    serial_puts(" phys_hi=");
+                    serial_u32(v2->phys_hi);
+                    serial_puts(" phys_lo=");
+                    serial_u32(v2->phys_lo);
+                    serial_puts("\r\n");
+                }
+            }
         }
     }
     mouse_x = scr_w / 2;
@@ -3821,7 +3876,8 @@ static void bsod_putc(int *x, int *y, char ch) {
         return;
     if (ch < 32 || ch > 126)
         ch = '?';
-    const u8 *glyph = (const u8 *)0x000FFA6E + (u8)ch * 8;
+    extern const u8 *gui_font8_glyph(u8 ch);
+    const u8 *glyph = gui_font8_glyph((u8)ch);
     for (int r = 0; r < 8; r++)
         for (int c = 0; c < 8; c++)
             if (glyph[r] & (0x80u >> c)) {
