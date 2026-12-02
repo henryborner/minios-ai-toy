@@ -368,17 +368,19 @@ Refresh with `python tools/codemap.py map`.
 - `L32:ci_ext()` | `L43:load_file()` | `L91:save_file()` | `L106:render()` | `L175:insert_char()`
 - `L185:handle_enter()` | `L198:handle_backspace()` | `L220:handle_delete()` | `L238:run_current_file()` | `L275:main()`
 
-## `sdk/apps/files/main.c` (2085 lines)
-- `L42:struct file_item` | `L99:ends_ci()` | `L112:ci_eq_str()` | `L123:normalize_name_ex()` | `L157:normalize_name()`
-- `L161:is_text_file()` | `L168:is_rw_kind()` | `L172:make_full_path()` | `L189:file_matches_cat()` | `L199:file_type_label()`
-- `L211:fmt_u32()` | `L223:fmt_size()` | `L240:load_preview()` | `L291:rebuild_filter()` | `L304:update_win_title()`
-- `L314:reload_files()` | `L368:spawn_bg()` | `L384:go_drive()` | `L395:go_up()` | `L411:open_selected()`
-- `L450:create_new_file()` | `L469:create_new_dir()` | `L490:rename_selected()` | `L516:delete_selected_confirmed()` | `L535:trigger_rename()`
-- `L548:trigger_delete()` | `L560:copy_selected_to_desktop()` | `L637:struct desk_item` | `L643:struct desk_slot` | `L692:desk_item_key()`
-- `L708:desk_find_slot()` | `L716:desk_set_slot()` | `L732:desk_load_layout()` | `L793:desk_save_layout()` | `L821:desk_prune_slots()`
-- `L841:desk_assign_slots()` | `L904:desk_sync_slots_from_grid()` | `L914:desk_scan_dir()` | `L953:desk_tile_rect()` | `L958:desk_hit_tile()`
-- `L969:desk_cell_from_xy()` | `L980:desk_draw_wallpaper()` | `L1000:desk_draw_glyph()` | `L1056:desk_launch_tile()` | `L1086:run_desktop()`
-- `L1556:main()`
+## `sdk/apps/files/main.c` (2673 lines)
+- `L43:struct file_item` | `L133:ends_ci()` | `L146:ci_eq_str()` | `L157:normalize_name_ex()` | `L191:normalize_name()`
+- `L195:is_text_file()` | `L202:is_rw_kind()` | `L206:make_full_path()` | `L223:file_matches_cat()` | `L233:file_type_label()`
+- `L245:fmt_u32()` | `L257:fmt_size()` | `L275:ppm_getc()` | `L280:ppm_skip_ws()` | `L295:ppm_read_int()`
+- `L310:load_ppm_thumb()` | `L378:load_hex_preview()` | `L424:load_preview()` | `L491:ci_lower_ch()` | `L496:ci_contains()`
+- `L511:cmp_name_ci()` | `L524:cmp_file_idx()` | `L546:rebuild_filter()` | `L586:update_win_title()` | `L601:reload_files()`
+- `L655:spawn_bg()` | `L671:go_drive()` | `L682:go_up()` | `L698:open_selected()` | `L737:create_new_file()`
+- `L756:create_new_dir()` | `L777:rename_selected()` | `L803:delete_selected_confirmed()` | `L822:trigger_rename()` | `L835:trigger_delete()`
+- `L847:copy_str_bounded()` | `L854:copy_file_stream()` | `L874:make_copy_dest_name()` | `L925:trigger_copy()` | `L944:paste_clipboard()`
+- `L1033:copy_selected_to_desktop()` | `L1081:struct desk_item` | `L1087:struct desk_slot` | `L1136:desk_item_key()` | `L1152:desk_find_slot()`
+- `L1160:desk_set_slot()` | `L1176:desk_load_layout()` | `L1237:desk_save_layout()` | `L1265:desk_prune_slots()` | `L1285:desk_assign_slots()`
+- `L1348:desk_sync_slots_from_grid()` | `L1358:desk_scan_dir()` | `L1397:desk_tile_rect()` | `L1402:desk_hit_tile()` | `L1413:desk_cell_from_xy()`
+- `L1424:desk_draw_wallpaper()` | `L1444:desk_draw_glyph()` | `L1500:desk_launch_tile()` | `L1530:run_desktop()` | `L2000:main()`
 
 ## `sdk/apps/games/main.c` (291 lines)
 - `L18:rnd()` | `L34:load_hs()` | `L45:save_hs()` | `L54:snake_has()` | `L61:run_snake()`

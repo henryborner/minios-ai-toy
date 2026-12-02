@@ -38,6 +38,7 @@
 #define MODAL_DELETE 3
 #define MODAL_MKDIR  4
 #define MODAL_PROPS  5
+#define MODAL_SEARCH 6
 
 struct file_item {
     char name[128];
@@ -63,14 +64,43 @@ static int g_hd_mounted = 0;
 static uint32_t g_hd_free_kb = 0;
 static uint32_t g_hd_total_kb = 0;
 
+/* Clipboard state (copy / cut / paste) */
+#define CLIP_NONE 0
+#define CLIP_COPY 1
+#define CLIP_CUT  2
+static int      g_clip_mode = CLIP_NONE;
+static char     g_clip_path[256] = "";
+static char     g_clip_name[128] = "";
+static uint32_t g_clip_kind = 0;
+
+/* Sort / search state */
+static int  g_sort_col = 0;   /* 0=Name, 1=Size, 2=Kind */
+static int  g_sort_asc = 1;   /* 1=Asc, 0=Desc */
+static char g_search_buf[64] = "";
+
 /* Cached live preview for selected file */
 static char g_prev_name[256] = "";
 static int g_prev_is_text = 0;
 static int g_prev_nlines = 0;
 static char g_prev_lines[PREV_LINES][PREV_COLS];
 
+/* Preview modes: text, 128-byte hex dump, or P6-PPM thumbnail */
+#define PREV_NONE 0
+#define PREV_TEXT 1
+#define PREV_HEX  2
+#define PREV_PPM  3
+#define PPM_MAX_W 160
+#define PPM_MAX_H 120
+
+static int       g_prev_mode = PREV_NONE;
+static int       g_ppm_w = 0, g_ppm_h = 0;         /* thumbnail size */
+static int       g_ppm_src_w = 0, g_ppm_src_h = 0; /* original image size */
+static uint32_t *g_ppm_pix = NULL;                 /* PPM_MAX_W*PPM_MAX_H XRGB8888 */
+
+static const char k_hexd[17] = "0123456789ABCDEF";
+
 static const char *const k_menus[3] = { "File", "Filter", "View" };
-static const char *const k_menu_file[14] = {
+static const char *const k_menu_file[17] = {
     "Open\tEnter",
     "Edit in Notepad\tE",
     "Hex View\tX",
@@ -78,6 +108,9 @@ static const char *const k_menu_file[14] = {
     "New File...\tN",
     "New Folder...\tK",
     "Copy to Desktop",
+    "Copy\tC",
+    "Cut\tM",
+    "Paste\tV",
     "Properties...",
     "Rename...\tR",
     "Delete...\tDel",
@@ -90,9 +123,10 @@ static const char *const k_cats[CAT_COUNT] = {
     "All", "User RW", "Code", "Images", "Apps"
 };
 static const char *const k_tcols[3] = { "Name", "Size", "Kind" };
-static const char *const k_ctx_file[8] = {
+static const char *const k_ctx_file[11] = {
     "Open\tEnter", "Edit in Notepad\tE", "Hex View\tX", "---",
-    "Copy to Desktop", "Properties...", "Rename...\tR", "Delete...\tDel"
+    "Copy to Desktop", "Copy\tC", "Cut\tM", "Paste\tV",
+    "Properties...", "Rename...\tR", "Delete...\tDel"
 };
 static int g_ctx_x = 0, g_ctx_y = 0;
 
@@ -237,12 +271,163 @@ static const struct file_item *selected_item(void) {
     return &g_all[g_vis[g_sel]];
 }
 
+/* MiniCC stdio provides no fgetc(); emulate it with fread. */
+static int ppm_getc(FILE *fp) {
+    uint8_t b;
+    return fread(&b, 1, 1, fp) == 1 ? (int)b : -1;
+}
+
+static int ppm_skip_ws(FILE *fp) {
+    int c;
+    for (;;) {
+        c = ppm_getc(fp);
+        if (c == '#') {
+            while (c != EOF && c != '\n') c = ppm_getc(fp);
+        } else if (c == ' ' || c == '\t' || c == '\r' || c == '\n') {
+            continue;
+        } else {
+            return c;
+        }
+    }
+}
+
+/* Parse one decimal header field; *term receives the delimiter that ended it. */
+static int ppm_read_int(FILE *fp, int *out, int *term) {
+    int c = ppm_skip_ws(fp);
+    int v = 0;
+    if (c < '0' || c > '9') return 0;
+    while (c >= '0' && c <= '9') {
+        v = v * 10 + (c - '0');
+        if (v > 100000) v = 100000;
+        c = ppm_getc(fp);
+    }
+    *out = v;
+    if (term) *term = c;
+    return 1;
+}
+
+/* Build an aspect-fit P6 thumbnail (<=160x120) into g_ppm_pix. */
+static int load_ppm_thumb(const char *full_path) {
+    FILE *fp = fopen(full_path, "rb");
+    int sw = 0, sh = 0, mv = 0, term = 0;
+    if (!fp) return 0;
+    if (ppm_getc(fp) != 'P' || ppm_getc(fp) != '6') { fclose(fp); return 0; }
+    if (!ppm_read_int(fp, &sw, &term)) { fclose(fp); return 0; }
+    if (!ppm_read_int(fp, &sh, &term)) { fclose(fp); return 0; }
+    if (!ppm_read_int(fp, &mv, &term)) { fclose(fp); return 0; }
+    if (sw < 1 || sw > 2048 || sh < 1 || sh > 2048 || mv != 255) {
+        fclose(fp);
+        return 0;
+    }
+    if (term == '\r') (void)ppm_getc(fp); /* swallow LF of a CRLF header end */
+    long pix_off = ftell(fp);
+    if (pix_off < 0) { fclose(fp); return 0; }
+
+    int tw, th;
+    if (sw <= PPM_MAX_W && sh <= PPM_MAX_H) {
+        tw = sw; th = sh;                       /* small image: no upscale */
+    } else if (sw * PPM_MAX_H >= sh * PPM_MAX_W) {
+        tw = PPM_MAX_W;
+        th = (sh * PPM_MAX_W) / sw;
+    } else {
+        th = PPM_MAX_H;
+        tw = (sw * PPM_MAX_H) / sh;
+    }
+    if (tw < 1) tw = 1;
+    if (th < 1) th = 1;
+    if (tw > PPM_MAX_W) tw = PPM_MAX_W;
+    if (th > PPM_MAX_H) th = PPM_MAX_H;
+
+    if (!g_ppm_pix) {
+        g_ppm_pix = (uint32_t *)malloc((size_t)PPM_MAX_W * PPM_MAX_H * 4u);
+        if (!g_ppm_pix) { fclose(fp); return 0; }
+    }
+    uint8_t *line = (uint8_t *)malloc((size_t)sw * 3u);
+    if (!line) { fclose(fp); return 0; }
+
+    int ty;
+    for (ty = 0; ty < th; ty++) {
+        int sy = (ty * sh) / th;
+        size_t need = (size_t)sw * 3u;
+        if (fseek(fp, pix_off + (long)sy * (long)sw * 3L, SEEK_SET) != 0) break;
+        if (fread(line, 1, need, fp) != need) break;
+        uint32_t *rowp = g_ppm_pix + ty * tw;
+        for (int tx = 0; tx < tw; tx++) {
+            int p = ((tx * sw) / tw) * 3;
+            uint32_t r = line[p];
+            uint32_t g = line[p + 1];
+            uint32_t b = line[p + 2];
+            rowp[tx] = (r << 16) | (g << 8) | b;
+        }
+    }
+    /* Truncated file: paint the rest black instead of leaving garbage. */
+    for (; ty < th; ty++) {
+        uint32_t *rowp = g_ppm_pix + ty * tw;
+        for (int tx = 0; tx < tw; tx++) rowp[tx] = 0u;
+    }
+    free(line);
+    fclose(fp);
+    g_ppm_w = tw;
+    g_ppm_h = th;
+    g_ppm_src_w = sw;
+    g_ppm_src_h = sh;
+    return 1;
+}
+
+/* First 128 bytes as an 8-bytes-per-line hex + ASCII dump (16 lines max). */
+static void load_hex_preview(const char *full_path) {
+    uint8_t tmp[128];
+    int n = 0, rows, r, k;
+    FILE *fp = fopen(full_path, "rb");
+    g_prev_nlines = 0;
+    if (fp) {
+        n = (int)fread(tmp, 1, sizeof(tmp), fp);
+        fclose(fp);
+    }
+    rows = (n + 7) / 8;
+    if (rows > 16) rows = 16;
+    for (r = 0; r < rows; r++) {
+        char *ln = g_prev_lines[r];
+        int p = 0, off = r * 8;
+        ln[p++] = k_hexd[(off >> 12) & 15];
+        ln[p++] = k_hexd[(off >> 8) & 15];
+        ln[p++] = k_hexd[(off >> 4) & 15];
+        ln[p++] = k_hexd[off & 15];
+        ln[p++] = ':';
+        ln[p++] = ' ';
+        for (k = 0; k < 8; k++) {
+            int o = off + k;
+            if (o < n) {
+                uint32_t v = tmp[o];
+                ln[p++] = k_hexd[(v >> 4) & 15];
+                ln[p++] = k_hexd[v & 15];
+            } else {
+                ln[p++] = ' ';
+                ln[p++] = ' ';
+            }
+            ln[p++] = ' ';
+        }
+        ln[p++] = '|';
+        for (k = 0; k < 8; k++) {
+            int o = off + k;
+            char ch = '.';
+            if (o < n && tmp[o] >= 32 && tmp[o] < 127) ch = (char)tmp[o];
+            ln[p++] = ch;
+        }
+        ln[p++] = '|';
+        ln[p] = '\0';
+    }
+    g_prev_nlines = rows;
+    g_prev_is_text = 0;
+}
+
 static void load_preview(int force) {
     const struct file_item *it = selected_item();
     if (!it) {
         g_prev_name[0] = '\0';
         g_prev_is_text = 0;
         g_prev_nlines = 0;
+        g_prev_mode = PREV_NONE;
         return;
     }
     char full[256];
@@ -251,48 +436,145 @@ static void load_preview(int force) {
         return;
     strcpy(g_prev_name, full);
     g_prev_nlines = 0;
-    g_prev_is_text = (it->kind != 4u) && is_text_file(it->name);
-    if (!g_prev_is_text)
+    if (it->kind == 4u) {
+        g_prev_is_text = 0;
+        g_prev_mode = PREV_NONE;
         return;
+    }
+    if (is_text_file(it->name)) {
+        g_prev_is_text = 1;
+        g_prev_mode = PREV_TEXT;
 
-    FILE *fp = fopen(full, "rb");
-    if (!fp)
-        return;
-    static char buf[4096];
-    size_t n = fread(buf, 1, sizeof(buf), fp);
-    fclose(fp);
+        FILE *fp = fopen(full, "rb");
+        if (!fp)
+            return;
+        static char buf[4096];
+        size_t n = fread(buf, 1, sizeof(buf), fp);
+        fclose(fp);
 
-    int row = 0, col = 0;
-    g_prev_lines[0][0] = '\0';
-    for (size_t i = 0; i < n && row < PREV_LINES; i++) {
-        char ch = buf[i];
-        if (ch == '\r') continue;
-        if (ch == '\n') {
-            g_prev_lines[row][col] = '\0';
-            row++;
-            col = 0;
-            if (row < PREV_LINES) g_prev_lines[row][0] = '\0';
-        } else if (ch == '\t') {
-            for (int s = 0; s < 2 && col < PREV_COLS - 1; s++)
-                g_prev_lines[row][col++] = ' ';
-            g_prev_lines[row][col] = '\0';
-        } else if ((unsigned char)ch >= 32 && (unsigned char)ch < 127) {
-            if (col < PREV_COLS - 1) {
-                g_prev_lines[row][col++] = ch;
+        int row = 0, col = 0;
+        g_prev_lines[0][0] = '\0';
+        for (size_t i = 0; i < n && row < PREV_LINES; i++) {
+            char ch = buf[i];
+            if (ch == '\r') continue;
+            if (ch == '\n') {
                 g_prev_lines[row][col] = '\0';
+                row++;
+                col = 0;
+                if (row < PREV_LINES) g_prev_lines[row][0] = '\0';
+            } else if (ch == '\t') {
+                for (int s = 0; s < 2 && col < PREV_COLS - 1; s++)
+                    g_prev_lines[row][col++] = ' ';
+                g_prev_lines[row][col] = '\0';
+            } else if ((unsigned char)ch >= 32 && (unsigned char)ch < 127) {
+                if (col < PREV_COLS - 1) {
+                    g_prev_lines[row][col++] = ch;
+                    g_prev_lines[row][col] = '\0';
+                }
             }
         }
+        g_prev_nlines = (row < PREV_LINES) ? (row + 1) : PREV_LINES;
+        if (g_prev_nlines > 1 && g_prev_lines[g_prev_nlines - 1][0] == '\0')
+            g_prev_nlines--;
+        return;
     }
-    g_prev_nlines = (row < PREV_LINES) ? (row + 1) : PREV_LINES;
-    if (g_prev_nlines > 1 && g_prev_lines[g_prev_nlines - 1][0] == '\0')
-        g_prev_nlines--;
+
+    g_prev_is_text = 0;
+    if (ends_ci(it->name, ".PPM") && load_ppm_thumb(full)) {
+        g_prev_mode = PREV_PPM;
+        return;
+    }
+    load_hex_preview(full);
+    g_prev_mode = PREV_HEX;
+}
+
+static int ci_lower_ch(int c) {
+    if (c >= 'A' && c <= 'Z') return c + 32;
+    return c;
+}
+
+static int ci_contains(const char *hay, const char *needle) {
+    if (!needle || needle[0] == '\0') return 1;
+    int nlen = (int)strlen(needle);
+    if (nlen <= 0) return 1;
+    for (int i = 0; hay[i]; i++) {
+        int j = 0;
+        while (j < nlen && hay[i + j] &&
+               ci_lower_ch((unsigned char)hay[i + j]) ==
+               ci_lower_ch((unsigned char)needle[j]))
+            j++;
+        if (j == nlen) return 1;
+    }
+    return 0;
+}
+
+static int cmp_name_ci(const char *a, const char *b) {
+    while (*a && *b) {
+        int ca = ci_lower_ch((unsigned char)*a);
+        int cb = ci_lower_ch((unsigned char)*b);
+        if (ca != cb) return (ca < cb) ? -1 : 1;
+        a++; b++;
+    }
+    if (*a) return 1;
+    if (*b) return -1;
+    return 0;
+}
+
+/* Directories always sort first, regardless of ascending/descending. */
+static int cmp_file_idx(int ia, int ib) {
+    const struct file_item *a = &g_all[ia];
+    const struct file_item *b = &g_all[ib];
+    int da = (a->kind == 4u);
+    int db = (b->kind == 4u);
+    if (da != db) return da ? -1 : 1;
+    int r = 0;
+    if (g_sort_col == 0) {
+        r = cmp_name_ci(a->name, b->name);
+    } else if (g_sort_col == 1) {
+        if (a->size < b->size) r = -1;
+        else if (a->size > b->size) r = 1;
+        else r = cmp_name_ci(a->name, b->name);
+    } else {
+        r = strcmp(file_type_label(a->name, a->kind),
+                   file_type_label(b->name, b->kind));
+        if (r == 0) r = cmp_name_ci(a->name, b->name);
+    }
+    if (!g_sort_asc) r = -r;
+    return r;
 }
 
 static void rebuild_filter(void) {
+    char prev_name[128];
+    prev_name[0] = '\0';
+    if (g_vis_n > 0 && g_sel >= 0 && g_sel < g_vis_n)
+        strcpy(prev_name, g_all[g_vis[g_sel]].name);
+
     g_vis_n = 0;
     for (int i = 0; i < g_all_n; i++) {
-        if (file_matches_cat(&g_all[i], g_cat))
+        if (file_matches_cat(&g_all[i], g_cat) &&
+            ci_contains(g_all[i].name, g_search_buf))
             g_vis[g_vis_n++] = i;
+    }
+
+    /* Insertion sort by sort column (stable, folders first). */
+    for (int i = 1; i < g_vis_n; i++) {
+        int key = g_vis[i];
+        int j = i - 1;
+        while (j >= 0 && cmp_file_idx(g_vis[j], key) > 0) {
+            g_vis[j + 1] = g_vis[j];
+            j--;
+        }
+        g_vis[j + 1] = key;
+    }
+
+    g_sel = 0;
+    if (prev_name[0]) {
+        for (int i = 0; i < g_vis_n; i++) {
+            if (strcmp(g_all[g_vis[i]].name, prev_name) == 0) {
+                g_sel = i;
+                break;
+            }
+        }
     }
     if (g_sel >= g_vis_n) g_sel = g_vis_n - 1;
     if (g_sel < 0) g_sel = 0;
@@ -302,12 +584,17 @@ static void rebuild_filter(void) {
 }
 
 static void update_win_title(void) {
-    char title[48];
+    char title[160];
     strcpy(title, "Files - ");
     int len = (int)strlen(g_cwd);
     const char *p = g_cwd;
     if (len > 32) p += (len - 32);
     strcat(title, p);
+    if (g_search_buf[0]) {
+        strcat(title, " [? ");
+        strcat(title, g_search_buf);
+        strcat(title, "]");
+    }
     minios_canvas_set_title(title);
 }
 
@@ -557,6 +844,192 @@ static void trigger_delete(UiCtx *u) {
     u->dirty = 1;
 }
 
+static void copy_str_bounded(char *dst, int cap, const char *src) {
+    int i = 0;
+    if (cap <= 0) return;
+    while (src[i] && i < cap - 1) { dst[i] = src[i]; i++; }
+    dst[i] = '\0';
+}
+
+static int copy_file_stream(const char *src, const char *dst) {
+    FILE *in = fopen(src, "rb");
+    if (!in) return 0;
+    FILE *out = fopen(dst, "wb");
+    if (!out) { fclose(in); return 0; }
+    uint8_t *buf = (uint8_t *)malloc(4096);
+    if (!buf) { fclose(in); fclose(out); return 0; }
+    int ok = 1;
+    for (;;) {
+        size_t n = fread(buf, 1, 4096, in);
+        if (n == 0) break;
+        if (fwrite(buf, 1, n, out) != n) { ok = 0; break; }
+    }
+    free(buf);
+    fclose(in);
+    if (fclose(out) != 0) ok = 0;
+    return ok;
+}
+
+/* Build a non-clobbering destination file name in the current directory. */
+static void make_copy_dest_name(char *out, int cap, const char *base_name, int dst_drive) {
+    char cand[160];
+    char full[256];
+    struct minios_stat st;
+    int n;
+    if (cap <= 0) return;
+    out[0] = '\0';
+    if (dst_drive == 1) {
+        for (n = 1; n <= 9; n++) {
+            if (n == 1) snprintf(cand, sizeof(cand), "COPY_%s", base_name);
+            else snprintf(cand, sizeof(cand), "COPY%d_%s", n, base_name);
+            copy_str_bounded(out, cap, cand);
+            make_full_path(full, sizeof(full), out);
+            if (minios_stat(full, &st) < 0) return;
+        }
+        return;
+    }
+    {
+        char base[20], stem[20], ext[20], pre[8];
+        int bl, dot, i, el, p;
+        normalize_name_ex(base, sizeof(base), base_name, 0);
+        if (!base[0]) { copy_str_bounded(out, cap, "COPY"); return; }
+        bl = (int)strlen(base);
+        dot = -1;
+        for (i = bl - 1; i > 0; i--) {
+            if (base[i] == '.') { dot = i; break; }
+        }
+        if (dot > 0) {
+            for (i = 0; i < dot; i++) stem[i] = base[i];
+            stem[dot] = '\0';
+            for (i = dot; base[i]; i++) ext[i - dot] = base[i];
+            ext[bl - dot] = '\0';
+        } else {
+            copy_str_bounded(stem, sizeof(stem), base);
+            ext[0] = '\0';
+        }
+        for (n = 1; n <= 9; n++) {
+            snprintf(pre, sizeof(pre), "CP%d_", n);
+            el = (int)strlen(ext);
+            p = 0;
+            for (i = 0; pre[i] && p < 15; i++) cand[p++] = pre[i];
+            for (i = 0; stem[i] && p < 15 - el; i++) cand[p++] = stem[i];
+            for (i = 0; ext[i] && p < 15; i++) cand[p++] = ext[i];
+            cand[p] = '\0';
+            copy_str_bounded(out, cap, cand);
+            make_full_path(full, sizeof(full), out);
+            if (minios_stat(full, &st) < 0) return;
+        }
+    }
+}
+
+static void trigger_copy(int is_cut) {
+    const struct file_item *it = selected_item();
+    if (!it) { strcpy(g_status, "No file selected"); return; }
+    if (is_cut && !is_rw_kind(it->kind)) {
+        strcpy(g_status, "Read-only file cannot be cut");
+        return;
+    }
+    if (!is_cut && it->kind == 4u) {
+        strcpy(g_status, "Folder copy not supported (use Cut/Move)");
+        return;
+    }
+    g_clip_mode = is_cut ? CLIP_CUT : CLIP_COPY;
+    make_full_path(g_clip_path, (int)sizeof(g_clip_path), it->name);
+    copy_str_bounded(g_clip_name, (int)sizeof(g_clip_name), it->name);
+    g_clip_kind = it->kind;
+    snprintf(g_status, sizeof(g_status), "%s: %s (press V to paste)",
+             is_cut ? "Cut" : "Copied", it->name);
+}
+
+static void paste_clipboard(void) {
+    struct minios_stat st;
+    char dst_name[128];
+    char dst_full[256];
+    if (g_clip_mode == CLIP_NONE) { strcpy(g_status, "Clipboard is empty"); return; }
+    int src_drv = (g_clip_path[0] == 'D' && g_clip_path[1] == ':') ? 1 : 0;
+    int dst_drv = g_drive;
+
+    if (g_clip_kind == 4u && g_clip_mode == CLIP_CUT) {
+        int pl = (int)strlen(g_clip_path);
+        if (!(src_drv == 1 && dst_drv == 1)) {
+            strcpy(g_status, "Folder move requires the same drive");
+            return;
+        }
+        if (strncmp(g_cwd, g_clip_path, pl) == 0) {
+            strcpy(g_status, "Cannot move a folder into itself");
+            return;
+        }
+        copy_str_bounded(dst_name, (int)sizeof(dst_name), g_clip_name);
+        make_full_path(dst_full, (int)sizeof(dst_full), dst_name);
+        if (strcmp(g_clip_path, dst_full) == 0) {
+            g_clip_mode = CLIP_NONE;
+            strcpy(g_status, "Same location");
+            return;
+        }
+        if (minios_stat(dst_full, &st) == 0) {
+            strcpy(g_status, "Target already exists");
+            return;
+        }
+        if (rename(g_clip_path, dst_full) == 0) {
+            g_clip_mode = CLIP_NONE;
+            reload_files(dst_name);
+            snprintf(g_status, sizeof(g_status), "Moved: %s", dst_name);
+        } else {
+            strcpy(g_status, "Move failed");
+        }
+        return;
+    }
+
+    if (dst_drv == 0) normalize_name_ex(dst_name, 16, g_clip_name, 0);
+    else copy_str_bounded(dst_name, (int)sizeof(dst_name), g_clip_name);
+    if (!dst_name[0]) { strcpy(g_status, "Invalid destination name"); return; }
+    make_full_path(dst_full, (int)sizeof(dst_full), dst_name);
+
+    if (g_clip_mode == CLIP_CUT && src_drv == dst_drv) {
+        if (strcmp(g_clip_path, dst_full) == 0) {
+            g_clip_mode = CLIP_NONE;
+            strcpy(g_status, "Same location");
+            return;
+        }
+        if (minios_stat(dst_full, &st) == 0) {
+            strcpy(g_status, "Target already exists");
+            return;
+        }
+        if (rename(g_clip_path, dst_full) == 0) {
+            g_clip_mode = CLIP_NONE;
+            reload_files(dst_name);
+            snprintf(g_status, sizeof(g_status), "Moved: %s", dst_name);
+        } else {
+            strcpy(g_status, "Move failed");
+        }
+        return;
+    }
+
+    if (strcmp(g_clip_path, dst_full) == 0 || minios_stat(dst_full, &st) == 0) {
+        if (g_clip_mode == CLIP_COPY) {
+            make_copy_dest_name(dst_name, (int)sizeof(dst_name), g_clip_name, dst_drv);
+            if (!dst_name[0]) { strcpy(g_status, "Cannot create copy name"); return; }
+            make_full_path(dst_full, (int)sizeof(dst_full), dst_name);
+        } else {
+            strcpy(g_status, "Target already exists");
+            return;
+        }
+    }
+    if (!copy_file_stream(g_clip_path, dst_full)) {
+        strcpy(g_status, "Paste failed");
+        return;
+    }
+    if (g_clip_mode == CLIP_CUT) {
+        remove(g_clip_path);
+        g_clip_mode = CLIP_NONE;
+        reload_files(dst_name);
+        snprintf(g_status, sizeof(g_status), "Moved: %s", dst_name);
+    } else {
+        reload_files(dst_name);
+        snprintf(g_status, sizeof(g_status), "Pasted: %s", dst_name);
+    }
+}
+
 static void copy_selected_to_desktop(void) {
     const struct file_item *it = selected_item();
     if (!it) {
@@ -579,36 +1052,7 @@ static void copy_selected_to_desktop(void) {
         return;
     }
     (void)minios_mkdir("D:/DESKTOP");
-    FILE *in = fopen(src, "rb");
-    if (!in) {
-        strcpy(g_status, "Cannot open source file");
-        return;
-    }
-    FILE *out = fopen(dst, "wb");
-    if (!out) {
-        fclose(in);
-        strcpy(g_status, "Cannot create file in D:/DESKTOP");
-        return;
-    }
-    uint8_t *buf = (uint8_t *)malloc(4096);
-    if (!buf) {
-        fclose(in);
-        fclose(out);
-        strcpy(g_status, "Out of memory");
-        return;
-    }
-    int ok = 1;
-    for (;;) {
-        size_t n = fread(buf, 1, 4096, in);
-        if (n == 0) break;
-        if (fwrite(buf, 1, n, out) != n) {
-            ok = 0;
-            break;
-        }
-    }
-    free(buf);
-    fclose(in);
-    if (fclose(out) != 0) ok = 0;
+    int ok = copy_file_stream(src, dst);
     if (ok) {
         strcpy(g_status, "Copied to D:/DESKTOP/");
         strcat(g_status, it->name);
@@ -1666,10 +2110,17 @@ int main(int argc, char **argv) {
         if (g_drive == 0 && bx + 44 < w) {
             if (ui_tool_btn(&ui, 14, bx, ty, 44, 22, "Sync", 0)) {
                 if (minios_sync() == 0) strcpy(g_status, "Synced SaveFS to floppy");
-                else strcpy(g_status, "Sync failed");
+                else strcpy(g_status, "Sync skipped (no floppy / RAM mode)");
                 ui.dirty = 1;
             }
             bx += 47;
+        }
+        if (g_clip_mode != CLIP_NONE && bx + 54 < w) {
+            if (ui_tool_btn(&ui, 21, bx, ty, 50, 22, "Paste", 0)) {
+                paste_clipboard();
+                ui.dirty = 1;
+            }
+            bx += 53;
         }
         if (bx + 54 < w) {
             if (ui_tool_btn(&ui, 15, bx, ty, 54, 22, "Reload", 0)) {
@@ -1773,10 +2224,24 @@ int main(int argc, char **argv) {
                 ui.key = 0;
             } else if (k == 's' || k == 'S') {
                 if (minios_sync() == 0) strcpy(g_status, "Synced SaveFS to floppy");
-                else strcpy(g_status, "Sync failed");
+                else strcpy(g_status, "Sync skipped (no floppy / RAM mode)");
             } else if (k == 'f' || k == 'F') {
                 reload_files(NULL);
                 strcpy(g_status, "Reloaded directory");
+            } else if (k == '/') {
+                strcpy(g_prompt_buf, g_search_buf);
+                g_modal = MODAL_SEARCH;
+                ui.key = 0;
+                ui.dirty = 1;
+            } else if (k == 'c' || k == 'C') {
+                trigger_copy(0);
+                ui.dirty = 1;
+            } else if (k == 'm' || k == 'M') {
+                trigger_copy(1);
+                ui.dirty = 1;
+            } else if (k == 'v' || k == 'V') {
+                paste_clipboard();
+                ui.dirty = 1;
             } else if (k == MINIOS_KEY_ESC) {
                 ui.closed = 1;
             }
@@ -1785,7 +2250,32 @@ int main(int argc, char **argv) {
         int c1 = inner_w - 118;
         if (c1 < 80) c1 = 80;
         int col_w[3] = { c1, 58, 60 };
-        ui_table_header(lx + 2, body_y + 2, inner_w, HDR_H, k_tcols, col_w, 3);
+        char hdr_buf[3][24];
+        const char *hdrs[3];
+        for (int hc = 0; hc < 3; hc++) {
+            strcpy(hdr_buf[hc], k_tcols[hc]);
+            if (hc == g_sort_col)
+                strcat(hdr_buf[hc], g_sort_asc ? " ^" : " v");
+            hdrs[hc] = hdr_buf[hc];
+        }
+        ui_table_header(lx + 2, body_y + 2, inner_w, HDR_H,
+                        (const char *const *)hdrs, col_w, 3);
+        if (g_modal == MODAL_NONE && ui.open_popup_id == 0 && ui.mouse_pressed &&
+            ui_hit(ui.mx, ui.my, lx + 2, body_y + 2, inner_w, HDR_H)) {
+            int rx = ui.mx - (lx + 3);
+            int clicked = 0;
+            if (rx >= col_w[0]) {
+                clicked = 1;
+                if (rx >= col_w[0] + col_w[1]) clicked = 2;
+            }
+            if (clicked == g_sort_col) g_sort_asc = !g_sort_asc;
+            else { g_sort_col = clicked; g_sort_asc = 1; }
+            rebuild_filter();
+            strcpy(g_status, "Sorted by ");
+            strcat(g_status, k_tcols[g_sort_col]);
+            strcat(g_status, g_sort_asc ? " (asc)" : " (desc)");
+            ui.dirty = 1;
+        }
         ui_scrollbar_v(&ui, 72, lx + lw - SB_SIZE - 2, body_y + 2, body_h - 4,
                        g_vis_n, vis_rows, &g_scroll);
 
@@ -1851,7 +2341,7 @@ int main(int argc, char **argv) {
                 int prev_h = body_h - (py - body_y) - 36;
                 if (prev_h >= 40) {
                     ui_well(px, py, pw, prev_h);
-                    if (g_prev_is_text) {
+                    if (g_prev_mode == PREV_TEXT) {
                         int max_r = (prev_h - 8) / 12;
                         if (max_r > g_prev_nlines) max_r = g_prev_nlines;
                         if (g_prev_nlines == 0) {
@@ -1862,14 +2352,52 @@ int main(int argc, char **argv) {
                                              g_prev_lines[r], pw - 12, ui_pri());
                             }
                         }
+                    } else if (g_prev_mode == PREV_HEX) {
+                        int max_r = (prev_h - 8) / 12;
+                        if (max_r > g_prev_nlines) max_r = g_prev_nlines;
+                        if (g_prev_nlines == 0) {
+                            ui_text_clip(px + 6, py + 6, "(empty file)", pw - 12, ui_sec());
+                        } else {
+                            for (int r = 0; r < max_r; r++) {
+                                ui_text_clip(px + 6, py + 5 + r * 12,
+                                             g_prev_lines[r], pw - 12, ui_sec());
+                            }
+                        }
+                    } else if (g_prev_mode == PREV_PPM) {
+                        /* Strictly bounds-checked: only blit when the whole
+                         * thumbnail fits inside the well, never over borders. */
+                        int avail_w = pw - 8;
+                        int avail_h = prev_h - 22;
+                        int fits = (g_ppm_w > 0 && g_ppm_h > 0 &&
+                                    g_ppm_w <= avail_w && g_ppm_h <= avail_h);
+                        char dim[48], nb[16];
+                        if (g_ppm_pix && fits) {
+                            minios_canvas_blit32(px + (pw - g_ppm_w) / 2, py + 6,
+                                                 g_ppm_w, g_ppm_h, g_ppm_pix);
+                            strcpy(dim, "PPM ");
+                            fmt_u32(nb, (uint32_t)g_ppm_src_w);
+                            strcat(dim, nb);
+                            strcat(dim, "x");
+                            fmt_u32(nb, (uint32_t)g_ppm_src_h);
+                            strcat(dim, nb);
+                            ui_text_clip(px + 6, py + 6 + g_ppm_h + 4, dim,
+                                         pw - 12, ui_sec());
+                        } else {
+                            strcpy(dim, "PPM ");
+                            fmt_u32(nb, (uint32_t)g_ppm_src_w);
+                            strcat(dim, nb);
+                            strcat(dim, "x");
+                            fmt_u32(nb, (uint32_t)g_ppm_src_h);
+                            strcat(dim, nb);
+                            strcat(dim, " (widen pane)");
+                            ui_text_clip(px + 6, py + 8, dim, pw - 12, ui_sec());
+                        }
                     } else if (it->kind == 4u) {
                         ui_text_clip(px + 6, py + 8, "FAT32 Folder", pw - 12, ui_sec());
                         ui_text_clip(px + 6, py + 24, "Double-click or press", pw - 12, ui_sec());
                         ui_text_clip(px + 6, py + 38, "Enter to open.", pw - 12, ui_sec());
                     } else {
-                        ui_text_clip(px + 6, py + 8, "Binary / Media file", pw - 12, ui_sec());
-                        ui_text_clip(px + 6, py + 24, "Double-click or click", pw - 12, ui_sec());
-                        ui_text_clip(px + 6, py + 38, "Open / Hex below.", pw - 12, ui_sec());
+                        ui_text_clip(px + 6, py + 8, "No preview available", pw - 12, ui_sec());
                     }
                 }
 
@@ -1892,21 +2420,28 @@ int main(int argc, char **argv) {
         /* 5. Bottom Status Bar */
         int sy = h - STATUS_H;
         ui_statusbar(0, sy, w, STATUS_H, g_status);
-        char rinfo[48], nb[16];
+        char rinfo[64], nb[16];
+        rinfo[0] = '\0';
+        if (g_clip_mode != CLIP_NONE)
+            strcat(rinfo, (g_clip_mode == CLIP_CUT) ? "[CUT] " : "[COPY] ");
         if (g_drive == 1 && g_hd_mounted) {
-            strcpy(rinfo, "D: ");
+            strcat(rinfo, "D: ");
             fmt_u32(nb, g_hd_free_kb);
             strcat(rinfo, nb);
             strcat(rinfo, "/");
             fmt_u32(nb, g_hd_total_kb);
             strcat(rinfo, nb);
-            strcat(rinfo, " KB free");
+            strcat(rinfo, " KB free | ");
+            if (g_sort_col == 1) strcat(rinfo, "Size");
+            else if (g_sort_col == 2) strcat(rinfo, "Kind");
+            else strcat(rinfo, "Name");
+            strcat(rinfo, g_sort_asc ? "^" : "v");
         } else {
             int rw_cnt = 0;
             for (int i = 0; i < g_all_n; i++)
                 if (is_rw_kind(g_all[i].kind)) rw_cnt++;
             ui_fmt_i32(nb, g_vis_n);
-            strcpy(rinfo, nb);
+            strcat(rinfo, nb);
             strcat(rinfo, "/");
             ui_fmt_i32(nb, g_all_n);
             strcat(rinfo, nb);
@@ -1924,7 +2459,7 @@ int main(int argc, char **argv) {
 
         /* 6. Menu Bar Popups */
         if (open_menu == 0) {
-            int mi = ui_menu_popup(&ui, 500, menu_xs[0], MENU_H, 196, k_menu_file, 14);
+            int mi = ui_menu_popup(&ui, 500, menu_xs[0], MENU_H, 196, k_menu_file, 17);
             if (mi == 0) open_selected(0);
             else if (mi == 1) open_selected(1);
             else if (mi == 2) open_selected(2);
@@ -1935,28 +2470,46 @@ int main(int argc, char **argv) {
                 ui.dirty = 1;
             }
             else if (mi == 6) { copy_selected_to_desktop(); ui.dirty = 1; }
-            else if (mi == 7) { if (selected_item()) g_modal = MODAL_PROPS; ui.dirty = 1; }
-            else if (mi == 8) trigger_rename(&ui);
-            else if (mi == 9) trigger_delete(&ui);
-            else if (mi == 11) {
+            else if (mi == 7) { trigger_copy(0); ui.dirty = 1; }
+            else if (mi == 8) { trigger_copy(1); ui.dirty = 1; }
+            else if (mi == 9) { paste_clipboard(); ui.dirty = 1; }
+            else if (mi == 10) { if (selected_item()) g_modal = MODAL_PROPS; ui.dirty = 1; }
+            else if (mi == 11) trigger_rename(&ui);
+            else if (mi == 12) trigger_delete(&ui);
+            else if (mi == 14) {
                 if (minios_sync() == 0) strcpy(g_status, "Synced SaveFS to floppy");
-                else strcpy(g_status, "Sync failed");
+                else strcpy(g_status, "Sync skipped (no floppy / RAM mode)");
                 ui.dirty = 1;
-            } else if (mi == 12) { reload_files(NULL); strcpy(g_status, "Reloaded"); ui.dirty = 1; }
-            else if (mi == 13) ui.closed = 1;
+            } else if (mi == 15) { reload_files(NULL); strcpy(g_status, "Reloaded"); ui.dirty = 1; }
+            else if (mi == 16) ui.closed = 1;
         } else if (open_menu == 1) {
-            const char *fitems[5];
+            const char *fitems[8];
             fitems[0] = (g_cat == 0) ? "[x] All Files" : "[ ] All Files";
             fitems[1] = (g_cat == 1) ? "[x] User (RW)" : "[ ] User (RW)";
             fitems[2] = (g_cat == 2) ? "[x] Text & Code" : "[ ] Text & Code";
             fitems[3] = (g_cat == 3) ? "[x] Pictures" : "[ ] Pictures";
             fitems[4] = (g_cat == 4) ? "[x] Apps & Bins" : "[ ] Apps & Bins";
-            int mi = ui_menu_popup(&ui, 501, menu_xs[1], MENU_H, 168, fitems, 5);
+            fitems[5] = "---";
+            fitems[6] = "Search Name...\t/";
+            fitems[7] = "Clear Search";
+            int mi = ui_menu_popup(&ui, 501, menu_xs[1], MENU_H, 196, fitems, 8);
             if (mi >= 0 && mi < 5) {
                 g_cat = mi;
                 g_sel = 0;
                 g_scroll = 0;
                 rebuild_filter();
+                ui.dirty = 1;
+            } else if (mi == 6) {
+                strcpy(g_prompt_buf, g_search_buf);
+                g_modal = MODAL_SEARCH;
+                ui.dirty = 1;
+            } else if (mi == 7) {
+                g_search_buf[0] = '\0';
+                g_sel = 0;
+                g_scroll = 0;
+                rebuild_filter();
+                update_win_title();
+                strcpy(g_status, "Search cleared");
                 ui.dirty = 1;
             }
         } else if (open_menu == 2) {
@@ -1971,14 +2524,17 @@ int main(int argc, char **argv) {
         }
 
         if (ui.open_popup_id == 510) {
-            int ci = ui_menu_popup(&ui, 510, g_ctx_x, g_ctx_y, 196, k_ctx_file, 8);
+            int ci = ui_menu_popup(&ui, 510, g_ctx_x, g_ctx_y, 196, k_ctx_file, 11);
             if (ci == 0) open_selected(0);
             else if (ci == 1) open_selected(1);
             else if (ci == 2) open_selected(2);
             else if (ci == 4) copy_selected_to_desktop();
-            else if (ci == 5) { if (selected_item()) g_modal = MODAL_PROPS; }
-            else if (ci == 6) trigger_rename(&ui);
-            else if (ci == 7) trigger_delete(&ui);
+            else if (ci == 5) trigger_copy(0);
+            else if (ci == 6) trigger_copy(1);
+            else if (ci == 7) paste_clipboard();
+            else if (ci == 8) { if (selected_item()) g_modal = MODAL_PROPS; }
+            else if (ci == 9) trigger_rename(&ui);
+            else if (ci == 10) trigger_delete(&ui);
             if (ci >= 0) ui.dirty = 1;
         }
 
@@ -1986,7 +2542,9 @@ int main(int argc, char **argv) {
         ui.modal_active = 0;
         if (g_modal == MODAL_NEW) {
             int mres = ui_modal_prompt(&ui, 210, "New File",
-                                       "Enter filename (<= 15 chars, ASCII):",
+                                       g_drive == 1
+                                           ? "Enter filename (FAT32 LFN, spaces OK):"
+                                           : "Enter filename (<= 15 chars, ASCII):",
                                        g_prompt_buf, sizeof(g_prompt_buf),
                                        "Create", "Cancel");
             if (mres == 1) {
@@ -2002,7 +2560,9 @@ int main(int argc, char **argv) {
             }
         } else if (g_modal == MODAL_RENAME) {
             int mres = ui_modal_prompt(&ui, 220, "Rename File",
-                                       "Enter new filename (<= 15 chars):",
+                                       g_drive == 1
+                                           ? "Enter new name (FAT32 LFN):"
+                                           : "Enter new filename (<= 15 chars):",
                                        g_prompt_buf, sizeof(g_prompt_buf),
                                        "Rename", "Cancel");
             if (mres == 1) {
@@ -2018,7 +2578,7 @@ int main(int argc, char **argv) {
             }
         } else if (g_modal == MODAL_MKDIR) {
             int mres = ui_modal_prompt(&ui, 225, "New Folder (D:)",
-                                       "Enter folder name (8.3 ASCII):",
+                                       "Enter folder name (FAT32 LFN):",
                                        g_prompt_buf, sizeof(g_prompt_buf),
                                        "Create", "Cancel");
             if (mres == 1) {
@@ -2030,6 +2590,33 @@ int main(int argc, char **argv) {
                 g_modal = MODAL_NONE;
                 ui.focus_id = 0;
                 strcpy(g_status, "New folder cancelled");
+                ui.dirty = 1;
+            }
+        } else if (g_modal == MODAL_SEARCH) {
+            int mres = ui_modal_prompt(&ui, 240, "Filter by Name",
+                                       "Substring (empty clears):",
+                                       g_prompt_buf, sizeof(g_prompt_buf),
+                                       "Apply", "Cancel");
+            if (mres == 1) {
+                g_modal = MODAL_NONE;
+                ui.focus_id = 0;
+                strncpy(g_search_buf, g_prompt_buf, sizeof(g_search_buf) - 1);
+                g_search_buf[sizeof(g_search_buf) - 1] = '\0';
+                g_sel = 0;
+                g_scroll = 0;
+                rebuild_filter();
+                update_win_title();
+                if (g_search_buf[0]) {
+                    strcpy(g_status, "Search: ");
+                    strcat(g_status, g_search_buf);
+                } else {
+                    strcpy(g_status, "Search cleared");
+                }
+                ui.dirty = 1;
+            } else if (mres == -1) {
+                g_modal = MODAL_NONE;
+                ui.focus_id = 0;
+                strcpy(g_status, "Search cancelled");
                 ui.dirty = 1;
             }
         } else if (g_modal == MODAL_DELETE) {
@@ -2078,6 +2665,7 @@ int main(int argc, char **argv) {
         ui_ctx_end_frame(&ui);
     }
 
+    if (g_ppm_pix) { free(g_ppm_pix); g_ppm_pix = NULL; }
     minios_canvas_capture(0);
     minios_canvas_batch(0);
     minios_canvas_close();
