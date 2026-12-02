@@ -41,7 +41,7 @@ static void normalize_name(const char *src, char *out, size_t cap) {
             if (c == '/' && i > 3 && out[i - 1] == '/') {
                 continue;
             }
-            out[i++] = (char)toupper((unsigned char)c);
+            out[i++] = c;
         }
         while (i > 3 && out[i - 1] == '/') {
             i--;
@@ -211,7 +211,7 @@ mp_obj_t mp_builtin_open(size_t n_args, const mp_obj_t *args, mp_map_t *kwargs) 
     const char *raw_path = mp_obj_str_get_str(args[0]);
     const char *mode = (n_args >= 2) ? mp_obj_str_get_str(args[1]) : "r";
 
-    char name[128];
+    char name[256];
     normalize_name(raw_path, name, sizeof(name));
 
     bool is_binary = false;
@@ -244,7 +244,7 @@ MP_DEFINE_CONST_FUN_OBJ_KW(mp_builtin_open_obj, 1, mp_builtin_open);
  * Module import stat & file lexer (RAMFS + MiniFS overlay)
  * ----------------------------------------------------------------------------- */
 mp_import_stat_t mp_import_stat(const char *path) {
-    char name[128];
+    char name[256];
     normalize_name(path, name, sizeof(name));
     if (name[0] == '\0') {
         return MP_IMPORT_STAT_NO_EXIST;
@@ -285,7 +285,7 @@ static void minios_reader_close(void *data) {
 }
 
 mp_lexer_t *mp_lexer_new_from_file(qstr filename) {
-    char name[128];
+    char name[256];
     normalize_name(qstr_str(filename), name, sizeof(name));
     int fd = sys_open_ex(name, 0);
     if (fd < 0) {
@@ -306,7 +306,7 @@ mp_lexer_t *mp_lexer_new_from_file(qstr filename) {
  * ----------------------------------------------------------------------------- */
 static mp_obj_t os_listdir(size_t n_args, const mp_obj_t *args) {
     const char *path = NULL;
-    char norm[128];
+    char norm[256];
     if (n_args >= 1 && args[0] != mp_const_none) {
         const char *raw = mp_obj_str_get_str(args[0]);
         if (raw[0] != '\0') {
@@ -326,7 +326,7 @@ static mp_obj_t os_listdir(size_t n_args, const mp_obj_t *args) {
         if (ok <= 0) {
             break;
         }
-        size_t len = strnlen(de.name, 16);
+        size_t len = strnlen(de.name, sizeof(de.name));
         mp_obj_list_append(list, mp_obj_new_str(de.name, len));
     }
     return list;
@@ -334,7 +334,7 @@ static mp_obj_t os_listdir(size_t n_args, const mp_obj_t *args) {
 static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(os_listdir_obj, 0, 1, os_listdir);
 
 static mp_obj_t os_stat_fn(mp_obj_t path_in) {
-    char name[128];
+    char name[256];
     normalize_name(mp_obj_str_get_str(path_in), name, sizeof(name));
     struct minios_stat st;
     if (sys_stat_file(name, &st) != 0) {
@@ -359,7 +359,7 @@ static mp_obj_t os_stat_fn(mp_obj_t path_in) {
 static MP_DEFINE_CONST_FUN_OBJ_1(os_stat_obj, os_stat_fn);
 
 static mp_obj_t os_unlink_fn(mp_obj_t path_in) {
-    char name[128];
+    char name[256];
     normalize_name(mp_obj_str_get_str(path_in), name, sizeof(name));
     if (sys_unlink(name) != 0) {
         mp_raise_OSError(MP_ENOENT);
@@ -369,7 +369,7 @@ static mp_obj_t os_unlink_fn(mp_obj_t path_in) {
 static MP_DEFINE_CONST_FUN_OBJ_1(os_unlink_obj, os_unlink_fn);
 
 static mp_obj_t os_mkdir_fn(mp_obj_t path_in) {
-    char name[128];
+    char name[256];
     normalize_name(mp_obj_str_get_str(path_in), name, sizeof(name));
     if (sys_mkdir(name) != 0) {
         mp_raise_OSError(MP_EIO);
@@ -379,7 +379,7 @@ static mp_obj_t os_mkdir_fn(mp_obj_t path_in) {
 static MP_DEFINE_CONST_FUN_OBJ_1(os_mkdir_obj, os_mkdir_fn);
 
 static mp_obj_t os_rmdir_fn(mp_obj_t path_in) {
-    char name[128];
+    char name[256];
     normalize_name(mp_obj_str_get_str(path_in), name, sizeof(name));
     if (sys_rmdir(name) != 0) {
         mp_raise_OSError(MP_EIO);
@@ -389,7 +389,7 @@ static mp_obj_t os_rmdir_fn(mp_obj_t path_in) {
 static MP_DEFINE_CONST_FUN_OBJ_1(os_rmdir_obj, os_rmdir_fn);
 
 static mp_obj_t os_rename_fn(mp_obj_t old_in, mp_obj_t new_in) {
-    char on[128], nn[128];
+    char on[256], nn[256];
     normalize_name(mp_obj_str_get_str(old_in), on, sizeof(on));
     normalize_name(mp_obj_str_get_str(new_in), nn, sizeof(nn));
     if (sys_rename(on, nn) != 0) {

@@ -67,7 +67,7 @@ struct minios_stat {
 };
 
 struct minios_dirent {
-    char name[16];
+    char name[128];
     uint32_t size;
     uint32_t kind;
 };

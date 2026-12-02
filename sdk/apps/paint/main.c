@@ -39,14 +39,23 @@ static int g_sw_x, g_sw_y, g_sw_step;
 static char g_tool = 'P';
 static int  g_brush = 3;                 /* 1, 3, or 5 px */
 static uint32_t g_color = 0x000078D4u;   /* 24-bit 0x00RRGGBB */
-static char g_path[128];
+static char g_path[256];
 static char g_status[48];
 static int  g_hover_tool = -1;
 static int  g_has_undo = 0;
 
-/* Inline path prompt overlay (0=none, 1=Open, 2=Save As) */
+/* Inline path prompt overlay (0=none, 1=Open, 2=Save As, 3=Saving) */
 static int  g_prompt_mode = 0;
-static char g_prompt_buf[128];
+static int  g_prompt_fresh = 0;
+static char g_prompt_buf[256];
+
+/* Incremental (non-blocking) PPM save state */
+static FILE *g_save_fp = NULL;
+static int  g_save_y = 0;
+static int  g_save_ok = 0;
+static int  g_save_from_prompt = 0;
+
+static void redraw_all(void);
 
 static const char k_tools[] = { 'P', 'L', 'R', 'C', 'F', 'E', 'B', 'U', 'X', 'S' };
 #define N_TOOLS 10
@@ -75,12 +84,29 @@ static void normalize_path(char *dst, int cap, const char *src) {
         return;
     }
     while (*src == ' ' || *src == '\t') src++;
+    int is_d = ((src[0] == 'D' || src[0] == 'd') && src[1] == ':');
     while (*src && p < cap - 1) {
         char c = *src++;
         if (c == '\\') c = '/';
-        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
-        if (c >= 33 && c <= 126)
-            dst[p++] = c;
+        if (is_d) {
+            if (p == 0) {
+                if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+                dst[p++] = c;
+                continue;
+            }
+            if (p == 1) {
+                dst[p++] = c;
+                continue;
+            }
+            if (c >= 32 && c <= 126 &&
+                c != '*' && c != '?' && c != '"' && c != '<' &&
+                c != '>' && c != '|' && c != ':')
+                dst[p++] = c;
+        } else {
+            if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+            if (c >= 33 && c <= 126)
+                dst[p++] = c;
+        }
     }
     while (p > 0 && dst[p - 1] == ' ') p--;
     dst[p] = '\0';
@@ -252,34 +278,68 @@ static void do_undo(void) {
     strcpy(g_status, "Undo");
 }
 
-static void save_ppm(void) {
+static void start_save_ppm(int from_prompt) {
+    if (g_save_fp) return;
     FILE *fp = fopen(g_path, "wb");
     if (!fp) {
         strcpy(g_status, "Save err");
+        if (from_prompt) g_prompt_mode = 0;
+        redraw_all();
         return;
     }
     char hdr[32];
     int hn = snprintf(hdr, sizeof(hdr), "P6\n%d %d\n255\n", g_cw, g_ch);
-    int ok = (fwrite(hdr, 1, (size_t)hn, fp) == (size_t)hn);
+    if (fwrite(hdr, 1, (size_t)hn, fp) != (size_t)hn) {
+        fclose(fp);
+        strcpy(g_status, "Save err");
+        if (from_prompt) g_prompt_mode = 0;
+        redraw_all();
+        return;
+    }
+    g_save_fp = fp;
+    g_save_y = 0;
+    g_save_ok = 1;
+    g_save_from_prompt = from_prompt;
+    strcpy(g_status, "Saving 0%");
+    if (from_prompt) g_prompt_mode = 3;
+    redraw_all();
+}
+
+static void step_save_ppm(void) {
+    if (!g_save_fp) return;
     uint8_t row[MAX_W * 3];
-    for (int y = 0; ok && y < g_ch; y++) {
+    int n = 0;
+    while (n < 16 && g_save_y < g_ch && g_save_ok) {
+        int y = g_save_y;
         for (int x = 0; x < g_cw; x++) {
             uint32_t c = g_pix[y * g_cw + x];
             row[x * 3 + 0] = (uint8_t)((c >> 16) & 255u);
             row[x * 3 + 1] = (uint8_t)((c >> 8) & 255u);
             row[x * 3 + 2] = (uint8_t)(c & 255u);
         }
-        if (fwrite(row, 1, (size_t)(g_cw * 3), fp) != (size_t)(g_cw * 3))
-            ok = 0;
+        if (fwrite(row, 1, (size_t)(g_cw * 3), g_save_fp) != (size_t)(g_cw * 3))
+            g_save_ok = 0;
+        g_save_y++;
+        n++;
     }
-    if (fclose(fp) != 0)
-        ok = 0;
-    if (ok) {
-        snprintf(g_status, sizeof(g_status), "Saved %s", path_basename(g_path));
-        update_title();
+    if (g_save_y >= g_ch || !g_save_ok) {
+        if (fclose(g_save_fp) != 0)
+            g_save_ok = 0;
+        g_save_fp = NULL;
+        if (g_save_from_prompt) {
+            g_prompt_mode = 0;
+            g_save_from_prompt = 0;
+        }
+        if (g_save_ok) {
+            snprintf(g_status, sizeof(g_status), "Saved %s", path_basename(g_path));
+            update_title();
+        } else {
+            strcpy(g_status, "Save err");
+        }
     } else {
-        strcpy(g_status, "Save err");
+        snprintf(g_status, sizeof(g_status), "Saving %d%%", (g_save_y * 100) / g_ch);
     }
+    redraw_all();
 }
 
 static int ppm_getc(FILE *fp) {
@@ -471,13 +531,17 @@ static void draw_prompt_overlay(void) {
                           : "Save PPM As (C: or D:/...)";
     ui_text_clip(px + 8, py + 6, hdr, pw - 16, UI_COL_WHITE);
     ui_card(px + 8, py + 28, pw - 16, 22, UI_COL_BG, UI_COL_BDR);
-    char disp[132];
+    char disp[264];
     snprintf(disp, sizeof(disp), "%s_", g_prompt_buf);
     int len = (int)strlen(disp);
     int maxc = (pw - 28) / 8;
     const char *shown = (maxc > 0 && len > maxc) ? (disp + len - maxc) : disp;
     ui_text_clip(px + 12, py + 35, shown, pw - 24, UI_COL_PRI);
-    ui_text_clip(px + 8, py + 60, "Enter: Confirm   Esc: Cancel", pw - 16, UI_COL_SEC);
+    if (g_prompt_mode == 3)
+        ui_text_clip(px + 8, py + 60, g_status, pw - 16, UI_COL_SEC);
+    else
+        ui_text_clip(px + 8, py + 60, "Enter: OK  Ctrl+U: Clear  Esc: Cancel",
+                     pw - 16, UI_COL_SEC);
 }
 
 static void redraw_all(void) {
@@ -560,6 +624,7 @@ static void pick_spectrum(int mx, int my) {
 
 static void start_prompt(int mode) {
     g_prompt_mode = mode;
+    g_prompt_fresh = 1;
     if (mode == 2 && strchr(g_path, '/') == NULL) {
         struct minios_diskinfo di;
         if (minios_disk_info(&di) == 0 && di.mounted) {
@@ -662,39 +727,55 @@ int main(int argc, char **argv) {
                 running = 0;
                 break;
             }
+            if (g_save_fp)
+                continue;
             if (g_prompt_mode) {
-                if (ev.type == MINIOS_EV_KEY) {
+                if (ev.type == MINIOS_EV_KEY &&
+                    (g_prompt_mode == 1 || g_prompt_mode == 2)) {
                     uint32_t k = ev.key;
                     int len = (int)strlen(g_prompt_buf);
                     if (k == 27) {
                         g_prompt_mode = 0;
                         redraw_all();
+                    } else if (k == 21) {
+                        g_prompt_buf[0] = '\0';
+                        g_prompt_fresh = 0;
+                        redraw_all();
                     } else if (k == '\r' || k == '\n') {
-                        char clean[128];
+                        char clean[256];
                         normalize_path(clean, (int)sizeof(clean), g_prompt_buf);
                         int mode = g_prompt_mode;
-                        g_prompt_mode = 0;
                         if (clean[0]) {
                             strcpy(g_path, clean);
                             if (mode == 1) {
+                                g_prompt_mode = 0;
                                 save_undo();
                                 load_ppm(1);
                             } else {
                                 if (strncmp(g_path, "D:/DESKTOP/", 11) == 0)
                                     (void)minios_mkdir("D:/DESKTOP");
-                                save_ppm();
+                                start_save_ppm(1);
                             }
+                        } else {
+                            g_prompt_mode = 0;
                         }
                         redraw_all();
                     } else if (k == 8 || k == 127) {
+                        g_prompt_fresh = 0;
                         if (len > 0) g_prompt_buf[len - 1] = '\0';
                         redraw_all();
-                    } else if (k >= 33 && k <= 126 && len < (int)sizeof(g_prompt_buf) - 1) {
+                    } else if (k >= 32 && k <= 126) {
                         char ch = (char)k;
                         if (ch == '\\') ch = '/';
-                        if (ch >= 'a' && ch <= 'z') ch = (char)(ch - 32);
-                        g_prompt_buf[len] = ch;
-                        g_prompt_buf[len + 1] = '\0';
+                        if (g_prompt_fresh) {
+                            len = 0;
+                            g_prompt_buf[0] = '\0';
+                            g_prompt_fresh = 0;
+                        }
+                        if (len < (int)sizeof(g_prompt_buf) - 1) {
+                            g_prompt_buf[len] = ch;
+                            g_prompt_buf[len + 1] = '\0';
+                        }
                         redraw_all();
                     }
                 }
@@ -704,7 +785,7 @@ int main(int argc, char **argv) {
                 uint32_t k = ev.key;
                 g_status[0] = 0;
                 if (k == 'q' || k == 'Q' || k == 27 || k == 3) { running = 0; break; }
-                else if (k == 's' || k == 'S') { save_ppm(); redraw_all(); }
+                else if (k == 's' || k == 'S') { start_save_ppm(0); redraw_all(); }
                 else if (k == 'a' || k == 'A') { start_prompt(2); redraw_all(); }
                 else if (k == 'o' || k == 'O') { start_prompt(1); redraw_all(); }
                 else if (k == 'u' || k == 'U' || k == 26) { do_undo(); redraw_all(); }
@@ -732,7 +813,7 @@ int main(int argc, char **argv) {
                             if (t == 'U') { do_undo(); redraw_all(); }
                             else if (t == 'S') {
                                 if (ev.buttons & 2u) start_prompt(2);
-                                else save_ppm();
+                                else start_save_ppm(0);
                                 redraw_all();
                             }
                             else if (t == 'X') { save_undo(); clear_canvas_buf(); redraw_all(); }
@@ -826,12 +907,18 @@ int main(int argc, char **argv) {
                 dragging = 0;
             }
         }
+        if (g_save_fp)
+            step_save_ppm();
         if (minios_poll_ctrl_c())
             break;
-        if (!got_ev)
+        if (!got_ev && !g_save_fp)
             minios_sleep_ms(16);
     }
 
+    if (g_save_fp) {
+        fclose(g_save_fp);
+        g_save_fp = NULL;
+    }
     minios_canvas_capture(0);
     minios_canvas_batch(0);
     minios_canvas_close();

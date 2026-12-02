@@ -60,9 +60,9 @@ static int g_show_ln = 1;
 static int g_hi_line = 1;
 static int g_modal = MODAL_NONE;
 static int g_pending = PEND_NONE;
-static char g_name[128] = "NOTES.TXT";
-static char g_prompt_buf[96] = "";
-static char g_status[160] = "Ready";
+static char g_name[256] = "NOTES.TXT";
+static char g_prompt_buf[256] = "";
+static char g_status[256] = "Ready";
 
 static const char *const k_menus[3] = { "File", "Edit", "View" };
 static const char *const k_menu_file[9] = {
@@ -134,14 +134,14 @@ static void normalize_name(char *dst, int cap, const char *src) {
         while (*src && p < cap - 1) {
             char c = *src++;
             if (c == '\\') c = '/';
-            if (c >= 'a' && c <= 'z') c = (char)(c - 32);
             if (c == '/' && p > 3 && dst[p - 1] == '/') continue;
-            if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                c == '.' || c == '_' || c == '-' || c == '/') {
+            if (c >= 32 && c <= 126 &&
+                c != ':' && c != '*' && c != '?' && c != '"' &&
+                c != '<' && c != '>' && c != '|') {
                 dst[p++] = c;
             }
         }
-        while (p > 3 && dst[p - 1] == '/') p--;
+        while (p > 3 && (dst[p - 1] == '/' || dst[p - 1] == ' ')) p--;
         dst[p] = '\0';
         return;
     }
@@ -187,7 +187,7 @@ static void reset_buffer(const char *name) {
 }
 
 static void load_file(const char *raw_name) {
-    char clean[128];
+    char clean[256];
     normalize_name(clean, sizeof(clean), raw_name);
     if (clean[0] == '\0')
         strcpy(clean, "NOTES.TXT");
@@ -1002,7 +1002,7 @@ int main(int argc, char **argv) {
                 }
             }
             if (llen > g_left) {
-                char tmp[128];
+                char tmp[256];
                 int n = llen - g_left;
                 if (n > vis_cols) n = vis_cols;
                 if (n > 127) n = 127;
@@ -1014,7 +1014,7 @@ int main(int argc, char **argv) {
                     if (va < 0) va = 0;
                     if (vb > n) vb = n;
                     if (vb > va) {
-                        char stmp[128];
+                        char stmp[256];
                         int sn = vb - va;
                         memcpy(stmp, tmp + va, (size_t)sn);
                         stmp[sn] = '\0';
@@ -1168,7 +1168,7 @@ int main(int argc, char **argv) {
                                        g_prompt_buf, sizeof(g_prompt_buf),
                                        "Save", "Cancel");
             if (mres == 1) {
-                char clean[128];
+                char clean[256];
                 normalize_name(clean, sizeof(clean), g_prompt_buf);
                 g_modal = MODAL_NONE;
                 ui.focus_id = 0;

@@ -40,7 +40,7 @@
 #define MODAL_PROPS  5
 
 struct file_item {
-    char name[16];
+    char name[128];
     uint32_t size;
     uint32_t kind; /* 1 = MiniFS (RO), 2 = RAMFS (RW), 3 = FAT32 file, 4 = FAT32 dir */
 };
@@ -55,16 +55,16 @@ static int g_scroll = 0;
 static int g_split_x = 310;
 static int g_split_init = 0;
 static int g_modal = MODAL_NONE;
-static char g_prompt_buf[24] = "";
-static char g_status[128] = "Ready";
+static char g_prompt_buf[128] = "";
+static char g_status[256] = "Ready";
 static int g_drive = 0; /* 0 = C:, 1 = D: (FAT32) */
-static char g_cwd[96] = "C:/";
+static char g_cwd[256] = "C:/";
 static int g_hd_mounted = 0;
 static uint32_t g_hd_free_kb = 0;
 static uint32_t g_hd_total_kb = 0;
 
 /* Cached live preview for selected file */
-static char g_prev_name[128] = "";
+static char g_prev_name[256] = "";
 static int g_prev_is_text = 0;
 static int g_prev_nlines = 0;
 static char g_prev_lines[PREV_LINES][PREV_COLS];
@@ -109,19 +109,53 @@ static int ends_ci(const char *s, const char *suf) {
     return 1;
 }
 
-static void normalize_name(char *dst, int cap, const char *src) {
-    int p = 0;
-    if (!src) { dst[0] = '\0'; return; }
-    while (*src == ' ') src++;
-    while (*src && p < cap - 1 && p < 15) {
-        char c = *src++;
-        if (c >= 'a' && c <= 'z') c = (char)(c - 32);
-        if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-            c == '.' || c == '_' || c == '-') {
-            dst[p++] = c;
-        }
+static int ci_eq_str(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = *a++;
+        char cb = *b++;
+        if (ca >= 'a' && ca <= 'z') ca = (char)(ca - 32);
+        if (cb >= 'a' && cb <= 'z') cb = (char)(cb - 32);
+        if (ca != cb) return 0;
     }
+    return *a == '\0' && *b == '\0';
+}
+
+static void normalize_name_ex(char *dst, int cap, const char *src, int allow_lfn) {
+    int p = 0;
+    if (!src || cap <= 0) { if (cap > 0) dst[0] = '\0'; return; }
+    while (*src == ' ') src++;
+    if (!allow_lfn) {
+        while (*src && p < cap - 1 && p < 15) {
+            char c = *src++;
+            if (c >= 'a' && c <= 'z') c = (char)(c - 32);
+            if ((c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                c == '.' || c == '_' || c == '-') {
+                dst[p++] = c;
+            }
+        }
+        dst[p] = '\0';
+        return;
+    }
+    while (*src && p < cap - 1) {
+        char c = *src++;
+        if (c < 32 || c > 126) continue;
+        if (c == '\\' || c == '/' || c == ':' || c == '*' || c == '?' ||
+            c == '"' || c == '<' || c == '>' || c == '|') continue;
+        dst[p++] = c;
+    }
+    while (p > 0 && dst[p - 1] == ' ') p--;
     dst[p] = '\0';
+    if (dst[0] == '.' && (dst[1] == '\0' || (dst[1] == '.' && dst[2] == '\0'))) {
+        dst[0] = '\0';
+        return;
+    }
+    while (p > 0 && dst[p - 1] == '.') p--;
+    while (p > 0 && dst[p - 1] == ' ') p--;
+    dst[p] = '\0';
+}
+
+static void normalize_name(char *dst, int cap, const char *src) {
+    normalize_name_ex(dst, cap, src, 0);
 }
 
 static int is_text_file(const char *name) {
@@ -211,7 +245,7 @@ static void load_preview(int force) {
         g_prev_nlines = 0;
         return;
     }
-    char full[128];
+    char full[256];
     make_full_path(full, sizeof(full), it->name);
     if (!force && strcmp(g_prev_name, full) == 0)
         return;
@@ -300,8 +334,8 @@ static void reload_files(const char *select_name) {
         int r = (g_drive == 1) ? minios_readdir_path(g_cwd, i, &de)
                                : minios_readdir(i, &de);
         if (r <= 0) break;
-        memcpy(g_all[g_all_n].name, de.name, 16);
-        g_all[g_all_n].name[15] = '\0';
+        memcpy(g_all[g_all_n].name, de.name, 128);
+        g_all[g_all_n].name[127] = '\0';
         g_all[g_all_n].size = de.size;
         g_all[g_all_n].kind = de.kind;
         g_all_n++;
@@ -371,13 +405,13 @@ static void go_up(void) {
     g_sel = 0;
     g_scroll = 0;
     reload_files(NULL);
-    strcpy(g_status, "Dir: "); strcat(g_status, g_cwd);
+    snprintf(g_status, sizeof(g_status), "Dir: %s", g_cwd);
 }
 
 static void open_selected(int mode) {
     const struct file_item *it = selected_item();
     if (!it) return;
-    char full[128];
+    char full[256];
     make_full_path(full, sizeof(full), it->name);
     if (it->kind == 4u) {
         strcpy(g_cwd, full);
@@ -385,51 +419,51 @@ static void open_selected(int mode) {
         g_sel = 0;
         g_scroll = 0;
         reload_files(NULL);
-        strcpy(g_status, "Dir: "); strcat(g_status, g_cwd);
+        snprintf(g_status, sizeof(g_status), "Dir: %s", g_cwd);
         return;
     }
     if (mode == 2) {
         spawn_bg("XXD.MEX", full);
-        strcpy(g_status, "Hex view: "); strcat(g_status, full);
+        snprintf(g_status, sizeof(g_status), "Hex view: %s", full);
         return;
     }
     if (mode == 1) {
         spawn_bg("NOTEPAD.MEX", full);
-        strcpy(g_status, "Opened in Notepad: "); strcat(g_status, full);
+        snprintf(g_status, sizeof(g_status), "Opened in Notepad: %s", full);
         return;
     }
     if (ends_ci(it->name, ".PPM")) {
         spawn_bg("PAINT.MEX", full);
-        strcpy(g_status, "Opened in Paint: "); strcat(g_status, full);
+        snprintf(g_status, sizeof(g_status), "Opened in Paint: %s", full);
     } else if (ends_ci(it->name, ".MEX")) {
         spawn_bg(full, NULL);
-        strcpy(g_status, "Launched: "); strcat(g_status, full);
+        snprintf(g_status, sizeof(g_status), "Launched: %s", full);
     } else if (is_text_file(it->name)) {
         spawn_bg("NOTEPAD.MEX", full);
-        strcpy(g_status, "Opened in Notepad: "); strcat(g_status, full);
+        snprintf(g_status, sizeof(g_status), "Opened in Notepad: %s", full);
     } else {
         spawn_bg("XXD.MEX", full);
-        strcpy(g_status, "Hex view: "); strcat(g_status, full);
+        snprintf(g_status, sizeof(g_status), "Hex view: %s", full);
     }
 }
 
 static void create_new_file(const char *raw) {
-    char clean[16];
-    normalize_name(clean, sizeof(clean), raw);
+    char clean[128];
+    normalize_name_ex(clean, sizeof(clean), raw, g_drive == 1);
     if (!clean[0]) {
         strcpy(g_status, "Invalid filename");
         return;
     }
-    char full[128];
+    char full[256];
     make_full_path(full, sizeof(full), clean);
     FILE *fp = fopen(full, "wb");
     if (!fp) {
-        strcpy(g_status, "Create failed: "); strcat(g_status, full);
+        snprintf(g_status, sizeof(g_status), "Create failed: %s", full);
         return;
     }
     fclose(fp);
     reload_files(clean);
-    strcpy(g_status, "Created "); strcat(g_status, full);
+    snprintf(g_status, sizeof(g_status), "Created %s", full);
 }
 
 static void create_new_dir(const char *raw) {
@@ -437,20 +471,20 @@ static void create_new_dir(const char *raw) {
         strcpy(g_status, "Folders are only supported on D: (FAT32)");
         return;
     }
-    char clean[16];
-    normalize_name(clean, sizeof(clean), raw);
+    char clean[128];
+    normalize_name_ex(clean, sizeof(clean), raw, 1);
     if (!clean[0]) {
         strcpy(g_status, "Invalid folder name");
         return;
     }
-    char full[128];
+    char full[256];
     make_full_path(full, sizeof(full), clean);
     if (minios_mkdir(full) != 0) {
-        strcpy(g_status, "Mkdir failed: "); strcat(g_status, full);
+        snprintf(g_status, sizeof(g_status), "Mkdir failed: %s", full);
         return;
     }
     reload_files(clean);
-    strcpy(g_status, "Created folder "); strcat(g_status, full);
+    snprintf(g_status, sizeof(g_status), "Created folder %s", full);
 }
 
 static void rename_selected(const char *raw_new) {
@@ -460,14 +494,15 @@ static void rename_selected(const char *raw_new) {
         strcpy(g_status, "Cannot rename read-only MiniFS file");
         return;
     }
-    char dst[16];
-    normalize_name(dst, sizeof(dst), raw_new);
+    char dst[128];
+    normalize_name_ex(dst, sizeof(dst), raw_new, g_drive == 1);
     if (!dst[0] || strcmp(dst, it->name) == 0) {
         strcpy(g_status, "Rename unchanged");
         return;
     }
-    char src_full[128], dst_full[128];
-    make_full_path(src_full, sizeof(src_full), it->name);
+    char old_nm[128], src_full[256], dst_full[256];
+    strcpy(old_nm, it->name);
+    make_full_path(src_full, sizeof(src_full), old_nm);
     make_full_path(dst_full, sizeof(dst_full), dst);
 
     if (rename(src_full, dst_full) != 0) {
@@ -475,10 +510,7 @@ static void rename_selected(const char *raw_new) {
         return;
     }
     reload_files(dst);
-    strcpy(g_status, "Renamed ");
-    strcat(g_status, it->name);
-    strcat(g_status, " -> ");
-    strcat(g_status, dst);
+    snprintf(g_status, sizeof(g_status), "Renamed %s -> %s", old_nm, dst);
 }
 
 static void delete_selected_confirmed(void) {
@@ -487,14 +519,14 @@ static void delete_selected_confirmed(void) {
         strcpy(g_status, "Read-only MiniFS file");
         return;
     }
-    char nm[16], full[128];
+    char nm[128], full[256];
     uint32_t k = it->kind;
     strcpy(nm, it->name);
     make_full_path(full, sizeof(full), nm);
     int r = (k == 4u) ? minios_rmdir(full) : remove(full);
     if (r == 0) {
         reload_files(NULL);
-        strcpy(g_status, "Deleted "); strcat(g_status, nm);
+        snprintf(g_status, sizeof(g_status), "Deleted %s", nm);
     } else {
         strcpy(g_status, k == 4u ? "Rmdir failed (not empty?)" : "Delete failed");
     }
@@ -539,10 +571,9 @@ static void copy_selected_to_desktop(void) {
         strcpy(g_status, "Cannot copy folder to Desktop");
         return;
     }
-    char src[128], dst[128];
+    char src[256], dst[256];
     make_full_path(src, (int)sizeof(src), it->name);
-    strcpy(dst, "D:/DESKTOP/");
-    strcat(dst, it->name);
+    snprintf(dst, sizeof(dst), "D:/DESKTOP/%s", it->name);
     if (strcmp(src, dst) == 0) {
         strcpy(g_status, "File is already on Desktop");
         return;
@@ -604,13 +635,13 @@ static void copy_selected_to_desktop(void) {
 #define DESK_LAYOUT_PATH "D:/DESKTOP/LAYOUT.CFG"
 
 struct desk_item {
-    char name[16];
+    char name[128];
     uint32_t size;
     uint32_t kind; /* 3 = FAT32 file, 4 = FAT32 dir */
 };
 
 struct desk_slot {
-    char key[16];
+    char key[128];
     int col;
     int row;
 };
@@ -666,8 +697,8 @@ static void desk_item_key(int idx, char *out) {
     } else {
         int di = idx - DESK_SYS_COUNT;
         if (di >= 0 && di < g_desk_n) {
-            memcpy(out, g_desk[di].name, 16);
-            out[15] = '\0';
+            memcpy(out, g_desk[di].name, 128);
+            out[127] = '\0';
         } else {
             out[0] = '\0';
         }
@@ -690,8 +721,8 @@ static void desk_set_slot(const char *key, int col, int row) {
         return;
     }
     if (g_slots_n < DESK_MAX_SLOTS) {
-        strncpy(g_slots[g_slots_n].key, key, 15);
-        g_slots[g_slots_n].key[15] = '\0';
+        strncpy(g_slots[g_slots_n].key, key, 127);
+        g_slots[g_slots_n].key[127] = '\0';
         g_slots[g_slots_n].col = col;
         g_slots[g_slots_n].row = row;
         g_slots_n++;
@@ -706,7 +737,7 @@ static int desk_load_layout(int *out_theme) {
     FILE *fp = fopen(DESK_LAYOUT_PATH, "rb");
     if (!fp) return 0;
     int got_theme = 0;
-    char line[64];
+    char line[192];
     while (fgets(line, (int)sizeof(line), fp)) {
         char *p = line;
         while (*p == ' ' || *p == '\t') p++;
@@ -745,8 +776,8 @@ static int desk_load_layout(int *out_theme) {
                 if (sp_col) {
                     *sp_col = '\0';
                     int nlen = (int)strlen(q);
-                    if (nlen > 0 && nlen < 16) {
-                        char key[16];
+                    if (nlen > 0 && nlen < 128) {
+                        char key[128];
                         memcpy(key, q, (size_t)nlen);
                         key[nlen] = '\0';
                         desk_set_slot(key, atoi(sp_col + 1), atoi(sp_row + 1));
@@ -766,7 +797,7 @@ static void desk_save_layout(int theme) {
     (void)minios_mkdir("D:/DESKTOP");
     FILE *fp = fopen(DESK_LAYOUT_PATH, "wb");
     if (!fp) return;
-    char line[64];
+    char line[192];
     int n = snprintf(line, sizeof(line), "T %d\n", theme & 3);
     (void)fwrite(line, 1, (size_t)n, fp);
     int total = DESK_SYS_COUNT + g_desk_n;
@@ -793,7 +824,7 @@ static void desk_prune_slots(void) {
     for (int i = 0; i < g_slots_n; i++) {
         int alive = 0;
         for (int k = 0; k < total && !alive; k++) {
-            char key[16];
+            char key[128];
             desk_item_key(k, key);
             if (key[0] && strcmp(key, g_slots[i].key) == 0)
                 alive = 1;
@@ -829,7 +860,7 @@ static void desk_assign_slots(int w, int h) {
 
     /* Pass 1: honor saved positions if valid & unoccupied */
     for (int i = 0; i < total; i++) {
-        char key[16];
+        char key[128];
         desk_item_key(i, key);
         int si = desk_find_slot(key);
         if (si >= 0) {
@@ -873,7 +904,7 @@ static void desk_assign_slots(int w, int h) {
 static void desk_sync_slots_from_grid(void) {
     int total = DESK_SYS_COUNT + g_desk_n;
     for (int i = 0; i < total; i++) {
-        char key[16];
+        char key[128];
         desk_item_key(i, key);
         if (key[0])
             desk_set_slot(key, g_item_col[i], g_item_row[i]);
@@ -892,12 +923,12 @@ static uint32_t desk_scan_dir(void) {
     for (uint32_t i = 0; i < DESK_MAX_ITEMS + 4u; i++) {
         if (minios_readdir_path("D:/DESKTOP", i, &de) <= 0)
             break;
-        if (strcmp(de.name, "LAYOUT.CFG") == 0)
+        if (ci_eq_str(de.name, "LAYOUT.CFG"))
             continue;
         if (n >= DESK_MAX_ITEMS)
             break;
-        memcpy(g_desk[n].name, de.name, 16);
-        g_desk[n].name[15] = '\0';
+        memcpy(g_desk[n].name, de.name, 128);
+        g_desk[n].name[127] = '\0';
         g_desk[n].size = de.size;
         g_desk[n].kind = de.kind;
         for (int k = 0; g_desk[n].name[k]; k++)
@@ -1037,9 +1068,8 @@ static void desk_launch_tile(int idx, int edit_mode) {
     int di = idx - DESK_SYS_COUNT;
     if (di < 0 || di >= g_desk_n) return;
     const struct desk_item *it = &g_desk[di];
-    char full[64];
-    strcpy(full, "D:/DESKTOP/");
-    strcat(full, it->name);
+    char full[256];
+    snprintf(full, sizeof(full), "D:/DESKTOP/%s", it->name);
     if (it->kind == 4u) {
         spawn_bg("FILES.MEX", full);
     } else if (edit_mode || is_text_file(it->name)) {
@@ -1352,11 +1382,10 @@ static int run_desktop(void) {
                                        g_prompt_buf, sizeof(g_prompt_buf),
                                        "Create", "Cancel");
             if (mres == 1) {
-                char clean[16], full[64];
-                normalize_name(clean, sizeof(clean), g_prompt_buf);
-                if (clean[0] && strcmp(clean, "LAYOUT.CFG") != 0) {
-                    strcpy(full, "D:/DESKTOP/");
-                    strcat(full, clean);
+                char clean[128], full[256];
+                normalize_name_ex(clean, sizeof(clean), g_prompt_buf, 1);
+                if (clean[0] && !ci_eq_str(clean, "LAYOUT.CFG")) {
+                    snprintf(full, sizeof(full), "D:/DESKTOP/%s", clean);
                     FILE *fp = fopen(full, "wb");
                     if (fp) fclose(fp);
                     g_desk_sig = desk_scan_dir();
@@ -1376,11 +1405,10 @@ static int run_desktop(void) {
                                        g_prompt_buf, sizeof(g_prompt_buf),
                                        "Create", "Cancel");
             if (mres == 1) {
-                char clean[16], full[64];
-                normalize_name(clean, sizeof(clean), g_prompt_buf);
-                if (clean[0] && strcmp(clean, "LAYOUT.CFG") != 0) {
-                    strcpy(full, "D:/DESKTOP/");
-                    strcat(full, clean);
+                char clean[128], full[256];
+                normalize_name_ex(clean, sizeof(clean), g_prompt_buf, 1);
+                if (clean[0] && !ci_eq_str(clean, "LAYOUT.CFG")) {
+                    snprintf(full, sizeof(full), "D:/DESKTOP/%s", clean);
                     (void)minios_mkdir(full);
                     g_desk_sig = desk_scan_dir();
                     desk_assign_slots(w, h);
@@ -1400,14 +1428,14 @@ static int run_desktop(void) {
                                        g_prompt_buf, sizeof(g_prompt_buf),
                                        "Rename", "Cancel");
             if (mres == 1 && di >= 0 && di < g_desk_n) {
-                char clean[16], src[64], dst[64];
-                normalize_name(clean, sizeof(clean), g_prompt_buf);
-                if (clean[0] && strcmp(clean, g_desk[di].name) != 0 &&
-                    strcmp(clean, "LAYOUT.CFG") != 0) {
+                char clean[128], src[256], dst[256];
+                normalize_name_ex(clean, sizeof(clean), g_prompt_buf, 1);
+                if (clean[0] && !ci_eq_str(clean, g_desk[di].name) &&
+                    !ci_eq_str(clean, "LAYOUT.CFG")) {
                     int oc = g_item_col[d_ctx_idx];
                     int orow = g_item_row[d_ctx_idx];
-                    strcpy(src, "D:/DESKTOP/"); strcat(src, g_desk[di].name);
-                    strcpy(dst, "D:/DESKTOP/"); strcat(dst, clean);
+                    snprintf(src, sizeof(src), "D:/DESKTOP/%s", g_desk[di].name);
+                    snprintf(dst, sizeof(dst), "D:/DESKTOP/%s", clean);
                     if (rename(src, dst) == 0) {
                         desk_set_slot(clean, oc, orow);
                         g_desk_sig = desk_scan_dir();
@@ -1425,7 +1453,7 @@ static int run_desktop(void) {
             }
         } else if (d_modal == MODAL_DELETE) {
             int di = d_ctx_idx - DESK_SYS_COUNT;
-            char l1[64];
+            char l1[192];
             strcpy(l1, "Delete ");
             strcat(l1, (di >= 0 && di < g_desk_n) ? g_desk[di].name : "item");
             strcat(l1, " from D:/DESKTOP?");
@@ -1433,8 +1461,8 @@ static int run_desktop(void) {
                                         l1, "This action cannot be undone.",
                                         "Delete", "Cancel");
             if (mres == 1 && di >= 0 && di < g_desk_n) {
-                char full[64];
-                strcpy(full, "D:/DESKTOP/"); strcat(full, g_desk[di].name);
+                char full[256];
+                snprintf(full, sizeof(full), "D:/DESKTOP/%s", g_desk[di].name);
                 if (g_desk[di].kind == 4u) (void)minios_rmdir(full);
                 else (void)remove(full);
                 g_desk_sig = desk_scan_dir();
@@ -1449,7 +1477,7 @@ static int run_desktop(void) {
                 ui.dirty = 1;
             }
         } else if (d_modal == MODAL_PROPS) {
-            char l1[64], l2[64];
+            char l1[192], l2[192];
             if (d_ctx_idx >= 0 && d_ctx_idx < DESK_SYS_COUNT) {
                 snprintf(l1, sizeof(l1), "%s (%s)", k_sys_names[d_ctx_idx], k_sys_bins[d_ctx_idx]);
                 snprintf(l2, sizeof(l2), "System Shortcut | Grid (%d, %d)",
@@ -1469,7 +1497,7 @@ static int run_desktop(void) {
                     strcpy(l2, "Not available");
                 }
             }
-            int mres = ui_modal_confirm(&ui, 624, "Properties", l1, l2, "OK", "Close");
+            int mres = ui_modal_confirm(&ui, 624, "Properties", l1, l2, "OK", NULL);
             if (mres != 0) {
                 d_modal = MODAL_NONE;
                 ui.focus_id = 0;
@@ -1967,7 +1995,7 @@ int main(int argc, char **argv) {
             }
         } else if (g_modal == MODAL_DELETE) {
             const struct file_item *it = selected_item();
-            char l1[64];
+            char l1[192];
             strcpy(l1, "Delete ");
             strcat(l1, it ? it->name : "item");
             strcat(l1, g_drive == 1 ? " from D: (FAT32)?" : " from RAMFS?");
@@ -1987,7 +2015,7 @@ int main(int argc, char **argv) {
             }
         } else if (g_modal == MODAL_PROPS) {
             const struct file_item *it = selected_item();
-            char l1[96], l2[96], szb[16];
+            char l1[192], l2[192], szb[16];
             if (it) {
                 make_full_path(l1, (int)sizeof(l1), it->name);
                 if (it->kind == 4u) strcpy(szb, "<DIR>");
@@ -2000,7 +2028,7 @@ int main(int argc, char **argv) {
                 strcpy(l1, "No item selected");
                 strcpy(l2, "");
             }
-            int mres = ui_modal_confirm(&ui, 235, "File Properties", l1, l2, "OK", "Close");
+            int mres = ui_modal_confirm(&ui, 235, "File Properties", l1, l2, "OK", NULL);
             if (mres != 0) {
                 g_modal = MODAL_NONE;
                 ui.focus_id = 0;

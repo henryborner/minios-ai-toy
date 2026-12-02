@@ -20,7 +20,7 @@
 
 #include <minios.h>
 
-#define LINE_MAX        256
+#define LINE_MAX        384
 #define HIST_MAX        16
 #define JOBS_MAX        16
 #define ARGV_MAX        32
@@ -86,7 +86,7 @@ static struct bg_job g_jobs[JOBS_MAX];
 static int g_last_status;
 static int g_should_exit;
 static int g_exit_code;
-static char g_cwd[128] = "C:/";
+static char g_cwd[256] = "C:/";
 
 static char g_mem_pipe_a[MEM_PIPE_CAP];
 static char g_mem_pipe_b[MEM_PIPE_CAP];
@@ -138,6 +138,15 @@ static void upper_name(const char *in, char out[16]) {
     out[n] = 0;
 }
 
+static void copy_lfn_comp(const char *in, char *out, int cap) {
+    int n = 0;
+    while (in[n] && n < cap - 1) {
+        out[n] = in[n];
+        n++;
+    }
+    out[n] = 0;
+}
+
 static const char *shell_path_base(const char *s) {
     if (!s)
         return "";
@@ -162,10 +171,10 @@ static void shell_format_prompt(char *out, int cap) {
     out[o] = 0;
 }
 
-static void shell_resolve_path(const char *arg, char out[128]) {
+static void shell_resolve_path(const char *arg, char out[256]) {
     if (!arg || !arg[0]) {
-        strncpy(out, g_cwd, 127);
-        out[127] = 0;
+        strncpy(out, g_cwd, 255);
+        out[255] = 0;
         return;
     }
 
@@ -206,20 +215,20 @@ static void shell_resolve_path(const char *arg, char out[128]) {
         return;
     }
 
-    char segs[16][16];
+    static char segs[24][128];
     int nseg = 0;
     const char *p = arg;
 
     if (!is_d && arg[0] != '/' && arg[0] != '\\') {
         const char *cur = g_cwd + 3;
-        while (*cur && nseg < 16) {
+        while (*cur && nseg < 24) {
             while (*cur == '/')
                 cur++;
             if (!*cur)
                 break;
             int k = 0;
             while (*cur && *cur != '/') {
-                if (k < 15)
+                if (k < 127)
                     segs[nseg][k++] = *cur;
                 cur++;
             }
@@ -236,10 +245,10 @@ static void shell_resolve_path(const char *arg, char out[128]) {
             p++;
         if (!*p)
             break;
-        char tok[32];
+        char tok[128];
         int k = 0;
         while (*p && *p != '/' && *p != '\\') {
-            if (k < 31)
+            if (k < 127)
                 tok[k++] = *p;
             p++;
         }
@@ -251,8 +260,8 @@ static void shell_resolve_path(const char *arg, char out[128]) {
                 nseg--;
             continue;
         }
-        if (nseg < 16) {
-            upper_name(tok, segs[nseg]);
+        if (nseg < 24) {
+            copy_lfn_comp(tok, segs[nseg], 128);
             nseg++;
         }
     }
@@ -263,7 +272,7 @@ static void shell_resolve_path(const char *arg, char out[128]) {
     out[o++] = '/';
     for (int i = 0; i < nseg; i++) {
         int sl = (int)strlen(segs[i]);
-        if (o + (i > 0 ? 1 : 0) + sl >= 127)
+        if (o + (i > 0 ? 1 : 0) + sl >= 255)
             break;
         if (i > 0)
             out[o++] = '/';
@@ -274,7 +283,7 @@ static void shell_resolve_path(const char *arg, char out[128]) {
 }
 
 static FILE *shell_fopen(const char *path, const char *mode) {
-    char rpath[128];
+    char rpath[256];
     shell_resolve_path(path, rpath);
     return fopen(rpath, mode);
 }
@@ -295,19 +304,19 @@ static int shell_is_dir_path(const char *resolved) {
     return 0;
 }
 
-static int shell_join_dir_base(const char *dir, const char *base, char out[128]) {
+static int shell_join_dir_base(const char *dir, const char *base, char out[256]) {
     if (strcmp(dir, "C:/") == 0) {
         upper_name(base, out);
         return out[0] != 0;
     }
-    char ubase[16];
-    upper_name(base, ubase);
-    if (!ubase[0])
+    char lbase[128];
+    copy_lfn_comp(base, lbase, sizeof(lbase));
+    if (!lbase[0])
         return 0;
     if (strcmp(dir, "D:/") == 0)
-        snprintf(out, 128, "D:/%s", ubase);
+        snprintf(out, 256, "D:/%s", lbase);
     else
-        snprintf(out, 128, "%s/%s", dir, ubase);
+        snprintf(out, 256, "%s/%s", dir, lbase);
     return 1;
 }
 
@@ -960,7 +969,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
             sink_printf(out, "%s\n", g_cwd);
             return 0;
         }
-        char target[128];
+        char target[256];
         shell_resolve_path(argv[1], target);
         if (!shell_is_dir_path(target)) {
             sink_printf(out, "cd: %s: no such directory\n", argv[1]);
@@ -976,7 +985,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         }
         int rc = 0;
         for (int i = 1; i < argc; i++) {
-            char target[128];
+            char target[256];
             shell_resolve_path(argv[i], target);
             if (strncmp(target, "D:/", 3) != 0 || strcmp(target, "D:/") == 0 ||
                 minios_mkdir(target) != 0) {
@@ -993,7 +1002,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         }
         int rc = 0;
         for (int i = 1; i < argc; i++) {
-            char target[128];
+            char target[256];
             shell_resolve_path(argv[i], target);
             if (strncmp(target, "D:/", 3) != 0 || strcmp(target, "D:/") == 0 ||
                 minios_rmdir(target) != 0) {
@@ -1008,7 +1017,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
             sink_puts(out, "usage: mv SRC DST\n");
             return 1;
         }
-        char src[128], dst[128];
+        char src[256], dst[256];
         shell_resolve_path(argv[1], src);
         shell_resolve_path(argv[2], dst);
         if (strcmp(src, "C:/") == 0 || strcmp(src, "D:/") == 0) {
@@ -1016,7 +1025,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
             return 1;
         }
         if (shell_is_dir_path(dst)) {
-            char joined[128];
+            char joined[256];
             if (!shell_join_dir_base(dst, shell_path_base(src), joined)) {
                 sink_puts(out, "mv: invalid destination\n");
                 return 1;
@@ -1069,7 +1078,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         return 0;
     }
     if (ci_eq(cmd, "ls") || ci_eq(cmd, "dir")) {
-        char target[128];
+        char target[256];
         if (argc >= 2)
             shell_resolve_path(argv[1], target);
         else
@@ -1245,11 +1254,11 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
             sink_puts(out, "usage: cp SRC DST\n");
             return 1;
         }
-        char spath[128], dpath[128];
+        char spath[256], dpath[256];
         shell_resolve_path(argv[1], spath);
         shell_resolve_path(argv[2], dpath);
         if (shell_is_dir_path(dpath)) {
-            char joined[128];
+            char joined[256];
             if (!shell_join_dir_base(dpath, shell_path_base(spath), joined)) {
                 sink_puts(out, "cp: invalid destination\n");
                 return 1;
@@ -1281,7 +1290,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         }
         int rc = 0;
         for (int i = 1; i < argc; i++) {
-            char rpath[128];
+            char rpath[256];
             shell_resolve_path(argv[i], rpath);
             if (remove(rpath) != 0) {
                 sink_printf(out, "rm: failed to remove %s\n", argv[i]);
@@ -1296,7 +1305,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
             return 1;
         }
         for (int i = 1; i < argc; i++) {
-            char rpath[128];
+            char rpath[256];
             shell_resolve_path(argv[i], rpath);
             struct minios_stat st_f;
             if (minios_stat(rpath, &st_f) == 0)
@@ -1558,7 +1567,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
             sink_puts(out, "usage: sh SCRIPT.SH\n");
             return 1;
         }
-        char spath[128];
+        char spath[256];
         shell_resolve_path(argv[1], spath);
         return run_script(spath, depth + 1, out);
     }
@@ -1576,7 +1585,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
 
 struct resolved_exec {
     int is_script;
-    char bin_name[128];
+    char bin_name[256];
     const char *argv[ARGV_MAX];
     int argc;
     char expr_buf[LINE_MAX];
@@ -1706,7 +1715,7 @@ static int resolve_external(struct stage *st, struct resolved_exec *rx) {
     static const char *const exts[] = { "", ".MEX", ".BIN", ".PY", ".SH", NULL };
     struct minios_stat fst;
     int explicit_path = (strchr(cmd, ':') || strchr(cmd, '/') || strchr(cmd, '\\'));
-    char bases[2][128];
+    char bases[2][256];
     int nbases = 0;
     if (explicit_path) {
         shell_resolve_path(cmd, bases[nbases++]);
@@ -1718,11 +1727,11 @@ static int resolve_external(struct stage *st, struct resolved_exec *rx) {
     }
     for (int bi = 0; bi < nbases; bi++) {
         for (int e = 0; exts[e]; e++) {
-            char cand[140];
+            char cand[264];
             snprintf(cand, sizeof(cand), "%s%s", bases[bi], exts[e]);
             if (strncmp(cand, "D:/", 3) != 0 && strlen(cand) > 15)
                 continue;
-            if (strlen(cand) >= 127)
+            if (strlen(cand) >= 255)
                 continue;
             if (minios_stat(cand, &fst) == 0 && fst.kind != MINIOS_FS_FAT32_DIR) {
                 if (ci_has_ext(cand, ".SH")) {

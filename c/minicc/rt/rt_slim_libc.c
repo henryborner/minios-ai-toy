@@ -552,11 +552,35 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *fp) {
     if (nmemb > (size_t)0xFFFFFFFFu / size)
         return 0;
     total = size * nmemb;
-    while (got < total) {
-        int c = rt_getc(fp);
-        if (c == EOF)
-            break;
-        dst[got++] = (unsigned char)c;
+    if (fp->has_unget) {
+        dst[got++] = (unsigned char)fp->unget_ch;
+        fp->has_unget = 0;
+    }
+    if (rt_raw_fd(fp) >= 0) {
+        int raw = rt_raw_fd(fp);
+        while (got < total) {
+            size_t chunk = total - got;
+            int r;
+            if (chunk > 4096u)
+                chunk = 4096u;
+            r = sys_read(raw, dst + got, chunk);
+            if (r < 0) {
+                fp->flags |= RT_F_ERR;
+                break;
+            }
+            if (r == 0) {
+                fp->flags |= RT_F_EOF;
+                break;
+            }
+            got += (size_t)r;
+        }
+    } else {
+        while (got < total) {
+            int c = rt_getc(fp);
+            if (c == EOF)
+                break;
+            dst[got++] = (unsigned char)c;
+        }
     }
     return got / size;
 }
@@ -564,16 +588,24 @@ size_t fread(void *ptr, size_t size, size_t nmemb, FILE *fp) {
 size_t fwrite(const void *ptr, size_t size, size_t nmemb, FILE *fp) {
     const unsigned char *src = (const unsigned char *)ptr;
     size_t total;
-    size_t i;
+    size_t done = 0;
 
     if (!ptr || !fp || !(fp->flags & RT_F_WRITE) || size == 0 || nmemb == 0)
         return 0;
     if (nmemb > (size_t)0xFFFFFFFFu / size)
         return 0;
     total = size * nmemb;
-    for (i = 0; i < total; i++) {
-        if (fputc(src[i], fp) == EOF)
-            return i / size;
+    while (done < total) {
+        size_t chunk = total - done;
+        int r;
+        if (chunk > 4096u)
+            chunk = 4096u;
+        r = rt_out_raw(fp, src + done, chunk);
+        if (r <= 0) {
+            fp->flags |= RT_F_ERR;
+            return done / size;
+        }
+        done += (size_t)r;
     }
     return nmemb;
 }
@@ -1017,8 +1049,6 @@ static void rt_norm_path(const char *in, char *out, size_t cap) {
                 c = '/';
             if (c == '/' && n > 3 && out[n - 1] == '/')
                 continue;
-            if (c >= 'a' && c <= 'z')
-                c = (char)(c - 'a' + 'A');
             out[n++] = c;
         }
         while (n > 3 && out[n - 1] == '/')
@@ -1048,7 +1078,7 @@ static void rt_norm_path(const char *in, char *out, size_t cap) {
 }
 
 int open(const char *path, int flags, ...) {
-    char name[128];
+    char name[256];
     int fd;
 
     rt_norm_path(path, name, sizeof(name));
@@ -1106,7 +1136,7 @@ off_t lseek(int fd, off_t offset, int whence) {
 }
 
 int unlink(const char *path) {
-    char name[128];
+    char name[256];
 
     rt_norm_path(path, name, sizeof(name));
     if (!name[0])
@@ -1119,7 +1149,7 @@ int remove(const char *path) {
 }
 
 int rename(const char *oldpath, const char *newpath) {
-    char on[128], nn[128];
+    char on[256], nn[256];
     struct minios_stat st;
     char buf[128];
     int in, out;

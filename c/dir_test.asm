@@ -55,12 +55,12 @@ start:
         cmp     dword [dirent], 0x54534554  ; "TEST"
         jne     .not_test
         inc     dword [test_count]
-        cmp     dword [dirent + 20], 2
+        cmp     dword [dirent + 132], 2
         jne     fail
 .not_test:
         cmp     dword [dirent], 0x422E4446  ; "FD.B"
         jne     .next
-        cmp     dword [dirent + 20], 1
+        cmp     dword [dirent + 132], 1
         jne     fail
         mov     byte [seen_fd], 1
 .next:
@@ -97,7 +97,7 @@ fd:         dd 0
 test_count: dd 0
 seen_fd:    db 0
 statbuf:    times 8 db 0
-dirent:     times 24 db 0
+dirent:     times 136 db 0
 ok:         db 'stat/readdir: PASS (RAMFS overrides MiniFS).', 10
 ok_end:
 bad:        db 'stat/readdir: FAIL.', 10

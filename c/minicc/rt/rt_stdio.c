@@ -419,7 +419,7 @@ FILE *fopen(const char *path, const char *mode) {
     if (mode[0] == 'w') {
         for (const char *p = mode + 1; *p; p++) {
             if (*p == 'x') {
-                char name[128];
+                char name[256];
                 struct minios_stat st;
                 rt_norm_path(path, name, sizeof(name));
                 if (name[0] && sys_stat_file(name, &st) == 0) {
@@ -543,8 +543,8 @@ int remove(const char *path) {
 }
 
 int rename(const char *oldpath, const char *newpath) {
-    char on[128];
-    char nn[128];
+    char on[256];
+    char nn[256];
     struct minios_stat st;
     char buf[128];
     int in;
@@ -655,8 +655,6 @@ static void rt_norm_path(const char *in, char *out, size_t cap) {
                 c = '/';
             if (c == '/' && n > 3 && out[n - 1] == '/')
                 continue;
-            if (c >= 'a' && c <= 'z')
-                c = (char)(c - 'a' + 'A');
             out[n++] = c;
         }
         while (n > 3 && out[n - 1] == '/')
@@ -700,7 +698,7 @@ static void rt_norm_path(const char *in, char *out, size_t cap) {
 /* ------------------------------------------------------------------------- */
 
 int open(const char *path, int flags, ...) {
-    char name[128];
+    char name[256];
     rt_norm_path(path, name, sizeof(name));
     if (!name[0])
         return -1;
@@ -756,7 +754,7 @@ off_t lseek(int fd, off_t offset, int whence) {
 }
 
 int unlink(const char *path) {
-    char name[128];
+    char name[256];
     rt_norm_path(path, name, sizeof(name));
     if (!name[0])
         return -1;

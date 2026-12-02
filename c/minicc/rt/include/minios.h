@@ -92,8 +92,14 @@ struct minios_diskinfo {
 
 #ifndef MINIOS_DIRENT_DEFINED
 #define MINIOS_DIRENT_DEFINED
+#ifndef MINIOS_NAME_MAX
+#define MINIOS_NAME_MAX 128
+#endif
+#ifndef MINIOS_PATH_MAX
+#define MINIOS_PATH_MAX 256
+#endif
 struct minios_dirent {
-    char name[16];
+    char name[128];
     uint32_t size;
     uint32_t kind;
 };

@@ -166,6 +166,40 @@ def make_dirent(name11: bytes, attr: int, clus: int, size: int) -> bytes:
     return de
 
 
+def _lfn_checksum(name11: bytes) -> int:
+    """Exact 8-bit VFAT short-name checksum used by LFN entries."""
+    assert len(name11) == 11
+    s = 0
+    for b in name11:
+        s = (((s & 1) << 7) + (s >> 1) + b) & 0xFF
+    return s
+
+
+def make_lfn_entries(long_name: str, short11: bytes) -> bytes:
+    """Encode long_name into descending VFAT LFN entries for short11."""
+    units = [ord(ch) for ch in long_name] + [0x0000]
+    while len(units) % 13:
+        units.append(0xFFFF)
+    chunks = [units[i:i + 13] for i in range(0, len(units), 13)]
+    total = len(chunks)
+    chk = _lfn_checksum(short11)
+    slots = (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30)
+    out = bytearray()
+    for idx, chunk in enumerate(reversed(chunks)):
+        ordv = total - idx  # physical order: highest ordinal first
+        de = bytearray(32)
+        de[0] = ordv | (0x40 if idx == 0 else 0)
+        de[11] = 0x0F
+        de[12] = 0
+        de[13] = chk
+        struct.pack_into("<H", de, 26, 0)
+        for slot, unit in zip(slots, chunk):
+            struct.pack_into("<H", de, slot, unit)
+        out.extend(de)
+    assert len(out) == total * 32
+    return bytes(out)
+
+
 def create_seeded_fat32_disk(img_path: Path) -> dict[str, int]:
     """Create a 40 MB MBR-partitioned FAT32 image with host seed files."""
     disk_mb = 40
@@ -201,10 +235,74 @@ def create_seeded_fat32_disk(img_path: Path) -> dict[str, int]:
     buf[voff:voff + 512] = vbr
     buf[voff + 6 * 512:voff + 7 * 512] = vbr
 
+    lfn_script = "\n".join([
+        "import os",
+        "try:",
+        "    def rd(p):",
+        '        f=open(p,"rb"); d=f.read(); f.close(); return d',
+        "    def wr(p,d):",
+        '        f=open(p,"wb"); f.write(d); f.close()',
+        '    print("B1")',
+        '    assert b"Host-seeded VFAT" in rd("D:/Host Long Report v1.2.txt")',
+        '    assert "Host Long Report v1.2.txt" in os.listdir("D:/")',
+        '    wr("D:/My Notes v2.tar.gz",b"lfn-notes-ok")',
+        '    assert rd("D:/My Notes v2.tar.gz")==b"lfn-notes-ok"',
+        '    wr("D:/LongCollision Alpha.txt",b"alpha")',
+        '    wr("D:/LongCollision Beta.txt",b"beta")',
+        '    assert rd("D:/LongCollision Alpha.txt")==b"alpha"',
+        '    assert rd("D:/LongCollision Beta.txt")==b"beta"',
+        '    print("B2")',
+        '    os.mkdir("D:/DEVNAMES")',
+        '    for n in ("CON","NUL","PRN","AUX","COM1","LPT1"):',
+        '        wr("D:/DEVNAMES/"+n,b"dev-"+n.encode())',
+        '    for n in ("CON","NUL","PRN","AUX","COM1","LPT1"):',
+        '        assert rd("D:/DEVNAMES/"+n)==b"dev-"+n.encode()',
+        '    print("B3")',
+        '    for p in ("D:/bad:name.txt","D:/bad*name.txt","D:/bad?name.txt","D:/bad<name.txt","D:/bad|name.txt"):',
+        "        try:",
+        '            open(p,"w")',
+        "        except OSError:",
+        "            pass",
+        "        else:",
+        '            raise AssertionError("noerr "+p)',
+        "    try:",
+        '        os.mkdir("D:/bad>dir")',
+        "    except OSError:",
+        "        pass",
+        "    else:",
+        '        raise AssertionError("mkdir noerr")',
+        '    print("B4")',
+        '    wr("D:/Temp Delete Very Long Filename.txt",b"tmp")',
+        '    os.unlink("D:/Temp Delete Very Long Filename.txt")',
+        '    assert "Temp Delete Very Long Filename.txt" not in os.listdir("D:/")',
+        '    os.mkdir("D:/LFN Folder")',
+        '    wr("D:/Rename Source Long Name.txt",b"rename-lfn-ok")',
+        '    os.rename("D:/Rename Source Long Name.txt","D:/LFN Folder/Renamed Target Mixed.v2.txt")',
+        '    assert rd("D:/LFN Folder/Renamed Target Mixed.v2.txt")==b"rename-lfn-ok"',
+        '    wr("D:/LFN Folder/CaseTest.txt",b"case-ok")',
+        '    os.rename("D:/LFN Folder/CaseTest.txt","D:/LFN Folder/CaseTest.TXT")',
+        '    assert "CaseTest.TXT" in os.listdir("D:/LFN Folder")',
+        '    print("B5")',
+        '    p="D:"',
+        "    for i in range(1,13):",
+        '        p=p+"/Level%02d_Dir"%i',
+        "        os.mkdir(p)",
+        '    f=p+"/Deep Document Final.txt"',
+        "    assert len(f)>150",
+        '    wr(f,b"deep-12-levels-ok")',
+        '    assert rd(f)==b"deep-12-levels-ok"',
+        '    print("LFN_ALL_PASS")',
+        "except Exception as e:",
+        '    print("LFN_ERR", repr(e))',
+    ]).encode("ascii") + b"\n"
+    t5b_nclus = (len(lfn_script) + spc * 512 - 1) // (spc * 512)
+    t5b_start = 7
+
     # FSInfo
     fsi = bytearray(512)
     struct.pack_into("<I", fsi, 0, 0x41615252)
-    struct.pack_into("<IIII", fsi, 484, 0x61417272, data_secs - 4, 6, 0xAA550000)
+    struct.pack_into("<IIII", fsi, 484, 0x61417272,
+                     data_secs - (5 + t5b_nclus), t5b_start + t5b_nclus, 0xAA550000)
     # Set final signature word at offset 508 properly (0xAA550000 == bytes 00 00 55 AA)
     struct.pack_into("<I", fsi, 508, 0xAA550000)
     buf[voff + 512:voff + 1024] = fsi
@@ -223,16 +321,27 @@ def create_seeded_fat32_disk(img_path: Path) -> dict[str, int]:
     set_fat(1, 0x0FFFFFFF)
     for c in (2, 3, 4, 5):
         set_fat(c, 0x0FFFFFFF)
+    set_fat(6, 0x0FFFFFFF)
+    for i in range(t5b_nclus):
+        c = t5b_start + i
+        set_fat(c, (c + 1) if i + 1 < t5b_nclus else 0x0FFFFFFF)
+        chunk = lfn_script[i * spc * 512:(i + 1) * spc * 512]
+        put_clus(c, chunk)
 
     seed_data = b"Host-created FAT32 seed payload!\n"
     welcome_data = b"Welcome to MiniOS D:/DESKTOP!\n"
+    lfn_seed_data = b"Host-seeded VFAT LFN payload!\n"
     put_clus(4, seed_data)
     put_clus(5, welcome_data)
+    put_clus(6, lfn_seed_data)
 
     root_dir = (
         make_dirent(b"MINIOS_HD  ", 0x08, 0, 0)
         + make_dirent(b"SEED    TXT", 0x20, 4, len(seed_data))
         + make_dirent(b"DESKTOP    ", 0x10, 3, 0)
+        + make_lfn_entries("Host Long Report v1.2.txt", b"HOSTLO~1TXT")
+        + make_dirent(b"HOSTLO~1TXT", 0x20, 6, len(lfn_seed_data))
+        + make_dirent(b"T5B     PY ", 0x20, t5b_start, len(lfn_script))
     )
     put_clus(2, root_dir)
 
@@ -294,23 +403,123 @@ def audit_fat32_disk(img_path: Path, info: dict[str, int]) -> None:
             c = next_clus(c)
         return bytes(out[:size]) if size is not None else bytes(out)
 
-    def read_dir(start: int) -> dict[str, tuple[int, int, int, int]]:
+    def audit_and_read_dir(
+        start: int, path_label: str
+    ) -> dict[str, tuple[int, int, int, int, str]]:
+        """Strict VFAT walk: validate every LFN run and forbid orphan LFNs."""
         raw = read_chain(start)
-        entries: dict[str, tuple[int, int, int, int]] = {}
+        entries: dict[str, tuple[int, int, int, int, str]] = {}
+        lfn_active = False
+        lfn_sum = 0
+        expected_ord = 0
+        chunks: dict[int, str] = {}
+
+        def lfn_reset() -> None:
+            nonlocal lfn_active, lfn_sum, expected_ord, chunks
+            lfn_active = False
+            lfn_sum = 0
+            expected_ord = 0
+            chunks = {}
+
+        slots = (1, 3, 5, 7, 9, 14, 16, 18, 20, 22, 24, 28, 30)
         for off in range(0, len(raw), 32):
             de = raw[off:off + 32]
             if de[0] == 0x00:
+                if lfn_active:
+                    raise AssertionError(f"orphan LFN in {path_label}")
                 break
-            if de[0] == 0xE5 or de[11] == 0x0F or (de[11] & 0x08):
+            if de[0] == 0xE5:
+                if lfn_active:
+                    raise AssertionError(f"orphan LFN in {path_label}")
                 continue
-            name = _name_from_83(de[:11])
             attr = de[11]
+            if attr == 0x0F:
+                assert de[12] == 0, f"bad LFN type in {path_label}"
+                assert struct.unpack_from("<H", de, 26)[0] == 0, (
+                    f"LFN first_clus != 0 in {path_label}"
+                )
+                ordv = de[0] & 0x1F
+                assert 1 <= ordv <= 20, f"bad LFN ordinal in {path_label}"
+                if not lfn_active:
+                    assert de[0] & 0x40, f"LFN missing 0x40 start in {path_label}"
+                    lfn_active = True
+                    lfn_sum = de[13]
+                    expected_ord = ordv
+                    chunks = {}
+                else:
+                    assert not (de[0] & 0x40), f"extra 0x40 LFN in {path_label}"
+                assert de[13] == lfn_sum, f"LFN checksum mismatch in {path_label}"
+                assert ordv == expected_ord, (
+                    f"LFN ordinal {ordv} != {expected_ord} in {path_label}"
+                )
+                expected_ord -= 1
+                units = [struct.unpack_from("<H", de, p)[0] for p in slots]
+                seen_nul = False
+                piece = bytearray()
+                for u in units:
+                    if seen_nul:
+                        assert u == 0xFFFF, f"bad LFN pad in {path_label}"
+                    elif u == 0x0000:
+                        seen_nul = True
+                    else:
+                        piece.extend(struct.pack("<H", u))
+                chunks[ordv] = bytes(piece).decode("utf-16-le")
+                continue
+            if attr & 0x08:
+                if lfn_active:
+                    raise AssertionError(f"orphan LFN in {path_label}")
+                continue
+            s83 = _name_from_83(de[:11])
+            if lfn_active:
+                assert expected_ord == 0, (
+                    f"broken/orphan LFN before {s83} in {path_label}"
+                )
+                assert lfn_sum == _lfn_checksum(de[:11]), (
+                    f"broken/orphan LFN before {s83} in {path_label}"
+                )
+                name = "".join(chunks[k] for k in sorted(chunks))
+            else:
+                name = s83
             chi, wdate, clo, sz = struct.unpack_from("<H2xHHI", de, 20)
             clus = (chi << 16) | clo
-            entries[name] = (attr, clus, sz, wdate)
+            entries[name] = (attr, clus, sz, wdate, s83)
+            lfn_reset()
+        if lfn_active:
+            raise AssertionError(f"orphan LFN in {path_label}")
         return entries
 
-    root = read_dir(info["root_clus"])
+    walked: dict[int, dict[str, tuple[int, int, int, int, str]]] = {}
+
+    def walk(
+        start: int, path_label: str
+    ) -> dict[str, tuple[int, int, int, int, str]]:
+        assert start not in walked, f"directory loop at {path_label}"
+        ents = audit_and_read_dir(start, path_label)
+        walked[start] = ents
+        for nm, rec in ents.items():
+            if (rec[0] & 0x10) and nm not in (".", "..") and rec[1] >= 2:
+                walk(rec[1], f"{path_label}/{nm}")
+        return ents
+
+    def _lookup(
+        ents: dict[str, tuple[int, int, int, int, str]], want: str, where: str
+    ) -> tuple[str, tuple[int, int, int, int, str]]:
+        if want in ents:
+            return want, ents[want]
+        wn = "".join(c for c in want.upper() if c.isalnum())
+        for nm, rec in ents.items():
+            if "".join(c for c in nm.upper() if c.isalnum()) == wn:
+                return nm, rec
+        head = "".join(
+            c for c in want.split(".")[0].split()[0].upper() if c.isalnum()
+        )[:6]
+        for nm, rec in ents.items():
+            s83 = rec[4].upper()
+            if "~" in s83 and s83.startswith(head):
+                return nm, rec
+        raise AssertionError(f"missing {want} in {where}: {list(ents.keys())}")
+
+    root = walk(info["root_clus"], "D:")
     for req in ("SEED.TXT", "DESKTOP", "TESTDIR", "BIG140K.BIN", "BIN", "PYOUT.TXT", "PYDIR"):
         assert req in root, f"missing root entry {req}: got {list(root.keys())}"
     assert "EMPTYD" not in root and "DELETEME.TXT" not in root, (
@@ -320,7 +529,7 @@ def audit_fat32_disk(img_path: Path, info: dict[str, int]) -> None:
     pyout = read_chain(root["PYOUT.TXT"][1], root["PYOUT.TXT"][2])
     assert pyout == b"mpy-fat32-ok", f"unexpected PYOUT.TXT: {pyout!r}"
 
-    attr, big_clus, big_sz, big_date = root["BIG140K.BIN"]
+    attr, big_clus, big_sz, big_date, _big_s83 = root["BIG140K.BIN"]
     assert big_sz == 143360, f"expected 143360 B, got {big_sz}"
     year = ((big_date >> 9) & 0x7F) + 1980
     assert year >= 2026, f"unexpected DOS year {year} (raw 0x{big_date:04x})"
@@ -328,21 +537,74 @@ def audit_fat32_disk(img_path: Path, info: dict[str, int]) -> None:
     expected = bytes(((i * 73 + 19) & 0xFF) for i in range(143360))
     assert big_bytes == expected, "BIG140K.BIN payload mismatch on host disk image!"
 
-    testdir = read_dir(root["TESTDIR"][1])
+    testdir = walked[root["TESTDIR"][1]]
     assert "A.TXT" not in testdir and "B.TXT" not in testdir, (
         f"renamed files still in TESTDIR: {list(testdir.keys())}"
     )
     assert "SUB" in testdir and "H.C" in testdir and "CKT" not in testdir, (
         f"TESTDIR bad: {list(testdir.keys())}"
     )
-    subdir = read_dir(testdir["SUB"][1])
+    subdir = walked[testdir["SUB"][1]]
     assert "B.TXT" in subdir, f"TESTDIR/SUB missing B.TXT: {list(subdir.keys())}"
     btxt = read_chain(subdir["B.TXT"][1], subdir["B.TXT"][2])
     assert b"FAT32_HELLO" in btxt, f"unexpected SUB/B.TXT bytes: {btxt!r}"
 
-    bindir = read_dir(root["BIN"][1])
+    bindir = walked[root["BIN"][1]]
     assert "CLK.MEX" in bindir and bindir["CLK.MEX"][2] > 4096
-    print("[PASS] 6. Host FAT32 audit: FAT1==FAT2, 140 KB chain exact, 2026 RTC date, dirs clean")
+
+    # ---- VFAT LFN, deep path, device names and zero-orphan coverage ----
+    assert "Host Long Report v1.2.txt" in root, f"missing host LFN: {list(root.keys())}"
+    hl = root["Host Long Report v1.2.txt"]
+    assert read_chain(hl[1], hl[2]) == b"Host-seeded VFAT LFN payload!\n"
+
+    assert "My Notes v2.tar.gz" in root, f"missing mixed-case LFN: {list(root.keys())}"
+    notes = root["My Notes v2.tar.gz"]
+    assert read_chain(notes[1], notes[2]) == b"lfn-notes-ok"
+
+    assert "LongCollision Alpha.txt" in root and "LongCollision Beta.txt" in root, (
+        f"missing collision LFNs: {list(root.keys())}"
+    )
+    ca = root["LongCollision Alpha.txt"]
+    cb = root["LongCollision Beta.txt"]
+    assert ca[4].upper().endswith(".TXT") and cb[4].upper().endswith(".TXT")
+    assert "~" in ca[4] and "~" in cb[4] and ca[4] != cb[4], (
+        f"bad collision short aliases: {ca[4]!r} vs {cb[4]!r}"
+    )
+    assert read_chain(ca[1], ca[2]) == b"alpha"
+    assert read_chain(cb[1], cb[2]) == b"beta"
+
+    assert "DEVNAMES" in root, f"missing DEVNAMES: {list(root.keys())}"
+    devd = walked[root["DEVNAMES"][1]]
+    for dn in ("CON", "NUL", "PRN", "AUX", "COM1", "LPT1"):
+        assert dn in devd, f"missing device-named file {dn}: {list(devd.keys())}"
+        rec = devd[dn]
+        assert read_chain(rec[1], rec[2]) == b"dev-" + dn.encode()
+
+    assert "LFN Folder" in root, f"missing LFN Folder: {list(root.keys())}"
+    lfnd = walked[root["LFN Folder"][1]]
+    assert "Renamed Target Mixed.v2.txt" in lfnd, f"missing renamed LFN: {list(lfnd.keys())}"
+    rt = lfnd["Renamed Target Mixed.v2.txt"]
+    assert read_chain(rt[1], rt[2]) == b"rename-lfn-ok"
+    assert "CaseTest.TXT" in lfnd, f"case-only rename did not update LFN: {list(lfnd.keys())}"
+    ct = lfnd["CaseTest.TXT"]
+    assert ct[4].upper().endswith(".TXT"), f"bad case-only alias {ct[4]}"
+    assert read_chain(ct[1], ct[2]) == b"case-ok"
+
+    all_names = {nm for ents in walked.values() for nm in ents}
+    assert "Temp Delete Very Long Filename.txt" not in all_names
+    assert "Rename Source Long Name.txt" not in all_names
+
+    cur = root
+    for lvl in range(1, 13):
+        want_dir = "Level%02d_Dir" % lvl
+        assert want_dir in cur, f"missing deep dir {want_dir}: {list(cur.keys())}"
+        cur = walked[cur[want_dir][1]]
+    assert "Deep Document Final.txt" in cur, f"missing 12-level deep file: {list(cur.keys())}"
+    drec = cur["Deep Document Final.txt"]
+    assert read_chain(drec[1], drec[2]) == b"deep-12-levels-ok"
+
+    print("[PASS] 6. Host FAT32 audit: FAT1==FAT2, 140 KB chain exact, 2026 RTC date, "
+          "LFN zero-orphan all dirs, deep path, device names")
 
 
 def boot_qemu(td_path: Path, disk_img: Path, log: Path, name: str) -> tuple[subprocess.Popen[bytes], Hmp]:
@@ -508,10 +770,19 @@ def main() -> int:
             )
             print("[PASS] 5. MicroPython open()/os.mkdir()/os.listdir() on D:")
 
+            # 5b. VFAT LFN, deep paths, illegal chars, device names (script seeded on D:/T5B.PY).
+            off = log_size(log1)
+            h.type("py D:/T5B.PY > C:O5B.TXT ; rm D:/T5B.PY ; download O5B.TXT\n")
+            d5b = wait_for(log1, b"<<<END>>>", off, 60.0)
+            assert b"LFN_ALL_PASS" in d5b and b"B5" in d5b, (
+                f"VFAT LFN/deep-path test failed: {d5b!r}"
+            )
+            print("[PASS] 5b. VFAT LFN, 12-level deep path, illegal chars, device names")
+
             # Clean temp C: files, then verify warmed 0-frame-leak across a full
             # FAT32 + MPY + MEX cycle.  Download a sentinel file so the sample
             # is only taken after the shell finished `rm` and `sync`.
-            h.type("C: ; rm O1.TXT O2.TXT O2LS.TXT O2R.TXT O3.TXT O4.TXT O5.TXT FROMHD.TXT BIGTEST.C BIGTEST.MEX T5.PY\n")
+            h.type("C: ; rm O1.TXT O2.TXT O2LS.TXT O2R.TXT O3.TXT O4.TXT O5.TXT O5B.TXT FROMHD.TXT BIGTEST.C BIGTEST.MEX T5.PY\n")
             h.type("sync\n")
             off = log_size(log1)
             h.type("echo S1 > C:OS1.TXT ; download OS1.TXT ; rm OS1.TXT\n")
@@ -549,9 +820,10 @@ def main() -> int:
         p2, h2 = boot_qemu(td_path, disk_img, log2, "MiniOS-fat32-s2")
         try:
             off = log_size(log2)
-            h2.type("cat D:/PYOUT.TXT > C:P.TXT ; ls D:/DESKTOP >> C:P.TXT ; ls D:/ >> C:P.TXT ; D:/BIN/CLK.MEX --selftest >> C:P.TXT ; download P.TXT\n")
+            h2.type("cat D:/PYOUT.TXT > C:P.TXT ; cat \"D:/My Notes v2.tar.gz\" >> C:P.TXT ; ls D:/DESKTOP >> C:P.TXT ; ls D:/ >> C:P.TXT ; D:/BIN/CLK.MEX --selftest >> C:P.TXT ; download P.TXT\n")
             s2 = wait_for(log2, b"<<<END>>>", off, 20.0)
             assert b"mpy-fat32-ok" in s2, f"Session 2 PYOUT.TXT lost: {s2!r}"
+            assert b"lfn-notes-ok" in s2, f"Session 2 LFN file lost: {s2!r}"
             assert b"WELCOME.TXT" in s2, f"Session 2 D:/DESKTOP bad: {s2!r}"
             assert b"BIG140K.BIN" in s2, f"Session 2 BIG140K.BIN missing: {s2!r}"
             assert b"[clock-mex] PASS" in s2, f"Session 2 CLK.MEX failed: {s2!r}"

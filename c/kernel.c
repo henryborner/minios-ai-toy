@@ -4374,7 +4374,7 @@ static int name_is_py(const char *name) {
 static int task_spawn_user(const char *name) {
     if (!scheduler_active || current_task < 0 || current_task >= task_cap)
         return 0;
-    char kpath[128];
+    char kpath[256];
     copy_cstr(name, kpath, sizeof(kpath));
     if (name_is_py(kpath)) {
         const char *argv[2] = { "py", kpath };
@@ -4722,7 +4722,7 @@ static int warm_cache_eligible(const char *name) {
 static int stage_module_for_spawn(const char *name, u32 *out_size) {
     u32 size = 0;
     int from_ramfs = 0;
-    char kpath[128];
+    char kpath[256];
     copy_cstr(name, kpath, sizeof(kpath));
     if (is_hd_path(kpath)) {
         __asm__ __volatile__("sti");
@@ -6459,7 +6459,7 @@ static int fd_alloc_slot(void);
 static int fd_open(const char *name) {
     if (current_task < 0 || current_task >= task_cap || !tasks[current_task].fds)
         return -1;
-    char kpath[128];
+    char kpath[256];
     copy_cstr(name, kpath, sizeof(kpath));
     if (is_hd_path(kpath)) {
         struct fat32_file tmp;
@@ -6612,7 +6612,7 @@ static int fd_alloc_slot(void) {
 static int fd_open_ex(const char *name, u32 flags) {
     if (current_task < 0 || current_task >= task_cap || !tasks[current_task].fds)
         return -1;
-    char kpath[128];
+    char kpath[256];
     copy_cstr(name, kpath, sizeof(kpath));
     if (is_hd_path(kpath)) {
         struct fat32_file tmp;
@@ -6763,7 +6763,7 @@ struct user_stat {
 };
 
 struct user_dirent {
-    char name[16];
+    char name[128];
     u32 size;
     u32 kind;
 };
@@ -6788,7 +6788,7 @@ struct user_diskinfo {
 };
 
 static int sys_stat(const char *name, struct user_stat *out) {
-    char kpath[128];
+    char kpath[256];
     copy_cstr(name, kpath, sizeof(kpath));
     if (is_hd_path(kpath)) {
         __asm__ __volatile__("sti");
@@ -6840,6 +6840,8 @@ static int sys_readdir(u32 index, struct user_dirent *out) {
         if (!ramfiles[i].used)
             continue;
         if (pos == index) {
+            for (int j = 0; j < 128; j++)
+                out->name[j] = 0;
             for (int j = 0; j < 16; j++)
                 out->name[j] = ramfiles[i].name[j];
             out->size = ramfiles[i].size;
@@ -6859,6 +6861,8 @@ static int sys_readdir(u32 index, struct user_dirent *out) {
                 if (ramfile_find(entries[i].name) >= 0)
                     continue;
                 if (pos == index) {
+                    for (int j = 0; j < 128; j++)
+                        out->name[j] = 0;
                     for (int j = 0; j < 16; j++)
                         out->name[j] = entries[i].name[j];
                     out->size = entries[i].size;
@@ -6964,7 +6968,7 @@ static u32 task_brk(u32 addr) {
 }
 
 static int fd_unlink(const char *name) {
-    char kpath[128];
+    char kpath[256];
     copy_cstr(name, kpath, sizeof(kpath));
     if (is_hd_path(kpath)) {
         __asm__ __volatile__("sti");
@@ -6989,7 +6993,7 @@ static int fd_unlink(const char *name) {
 static int fd_rename(const char *old_name, const char *new_name) {
     if (!old_name || !old_name[0] || !new_name || !new_name[0])
         return -1;
-    char kold[128], knew[128];
+    char kold[256], knew[256];
     copy_cstr(old_name, kold, sizeof(kold));
     copy_cstr(new_name, knew, sizeof(knew));
     int ohd = is_hd_path(kold);
@@ -7219,7 +7223,7 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
         u32 size = 0;
         if (user_str_ok(name, 256) && max <= BIG_HEAP_SIZE &&
             user_ptr_writable(dst, max)) {
-            char kpath[128];
+            char kpath[256];
             copy_cstr((const char *)name, kpath, sizeof(kpath));
             __asm__ __volatile__("sti");
             int ok = fs_load_file_to_raw(kpath, (u8 *)dst, max, &size);
@@ -7801,7 +7805,7 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
         u32 p = SYS_ARG1(frame);
         int r = -1;
         if (user_str_ok(p, 256)) {
-            char kpath[128];
+            char kpath[256];
             copy_cstr((const char *)p, kpath, sizeof(kpath));
             if (is_hd_path(kpath)) {
                 __asm__ __volatile__("sti");
@@ -7821,7 +7825,7 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
         int r = 0;
         if ((p == 0 || user_str_ok(p, 256)) &&
             user_ptr_writable(out, sizeof(struct user_dirent))) {
-            char kpath[128];
+            char kpath[256];
             if (p == 0)
                 kpath[0] = 0;
             else
@@ -7833,7 +7837,7 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
                 __asm__ __volatile__("sti");
                 if (kernel_ata_lock()) {
                     unsigned int sz = 0, kind = 0;
-                    if (fat32_readdir(kpath, index, de.name, &sz, &kind)) {
+                    if (fat32_readdir(kpath, index, de.name, sizeof(de.name), &sz, &kind)) {
                         de.size = sz;
                         de.kind = kind;
                         r = 1;

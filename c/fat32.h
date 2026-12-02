@@ -6,6 +6,8 @@
 #define FAT32_O_WRITE  4u
 #define FAT32_O_APPEND 8u
 
+#define FAT32_NAME_MAX 255u
+
 #define FAT32_KIND_FILE 3u
 #define FAT32_KIND_DIR  4u
 
@@ -45,8 +47,8 @@ int fat32_mkdir(const char *path);
 int fat32_rmdir(const char *path);
 int fat32_rename(const char *old_path, const char *new_path);
 int fat32_readdir(const char *dir_path, unsigned int index,
-                  char out_name[16], unsigned int *out_size,
-                  unsigned int *out_kind);
+                  char *out_name, unsigned int out_cap,
+                  unsigned int *out_size, unsigned int *out_kind);
 int fat32_load_file_to(const char *path, unsigned char *dst,
                        unsigned int max, unsigned int *out_size);
 
