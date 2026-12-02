@@ -154,6 +154,11 @@ typedef struct UiCtx {
     int mouse_rpressed;
     int mouse_released;
     int key;
+    int key_mods;
+    int key_q[16];
+    int key_mods_q[16];
+    int key_qhead;
+    int key_qtail;
     int closed;
     int close_requested;
     int wheel_dy;
@@ -178,6 +183,20 @@ static inline void ui_ctx_init(UiCtx *u) {
     u->my = -1;
     u->dirty = 1;
     minios_canvas_size(&u->w, &u->h);
+}
+
+static inline int ui_ctx_next_key(UiCtx *u) {
+    if (!u)
+        return 0;
+    if (u->key_qtail != u->key_qhead) {
+        u->key = u->key_q[u->key_qtail];
+        u->key_mods = u->key_mods_q[u->key_qtail];
+        u->key_qtail = (u->key_qtail + 1) & 15;
+        return 1;
+    }
+    u->key = 0;
+    u->key_mods = 0;
+    return 0;
 }
 
 static inline void ui_ctx_event(UiCtx *u, const struct minios_canvas_event *ev) {
@@ -215,11 +234,23 @@ static inline void ui_ctx_event(UiCtx *u, const struct minios_canvas_event *ev) 
     } else if (ev->type == MINIOS_EV_MOUSE_UP) {
         u->mx = (int)ev->x;
         u->my = (int)ev->y;
-        u->mouse_down = 0;
-        u->mouse_released = 1;
+        if (!(ev->buttons & 1u) && u->mouse_down) {
+            u->mouse_down = 0;
+            u->mouse_released = 1;
+        }
         u->dirty = 1;
     } else if (ev->type == MINIOS_EV_KEY) {
-        u->key = (int)ev->key;
+        if (u->key == 0) {
+            u->key = (int)ev->key;
+            u->key_mods = (int)ev->buttons;
+        } else {
+            int next = (u->key_qhead + 1) & 15;
+            if (next != u->key_qtail) {
+                u->key_q[u->key_qhead] = (int)ev->key;
+                u->key_mods_q[u->key_qhead] = (int)ev->buttons;
+                u->key_qhead = next;
+            }
+        }
         u->dirty = 1;
     } else if (ev->type == MINIOS_EV_WHEEL) {
         u->wheel_dy += (int)ev->y;
@@ -241,7 +272,8 @@ static inline void ui_ctx_end_frame(UiCtx *u) {
     u->mouse_pressed = 0;
     u->mouse_rpressed = 0;
     u->mouse_released = 0;
-    u->key = 0;
+    if (ui_ctx_next_key(u))
+        u->dirty = 1;
     u->wheel_dy = 0;
     u->close_requested = 0;
     minios_canvas_present();

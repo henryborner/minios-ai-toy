@@ -35,6 +35,22 @@
 #define MINIOS_KEY_DEL    0xFD
 #define MINIOS_KEY_PGUP   0xFE
 #define MINIOS_KEY_PGDN   0xFF
+#define MINIOS_KEY_F1     0xE1
+#define MINIOS_KEY_F2     0xE2
+#define MINIOS_KEY_F3     0xE3
+#define MINIOS_KEY_F4     0xE4
+#define MINIOS_KEY_F5     0xE5
+#define MINIOS_KEY_F6     0xE6
+#define MINIOS_KEY_F7     0xE7
+#define MINIOS_KEY_F8     0xE8
+#define MINIOS_KEY_F9     0xE9
+#define MINIOS_KEY_F10    0xEA
+#define MINIOS_KEY_F11    0xEB
+#define MINIOS_KEY_F12    0xEC
+
+#define MINIOS_MOD_SHIFT  1u
+#define MINIOS_MOD_CTRL   2u
+#define MINIOS_MOD_ALT    4u
 
 /* ---- Standard 16-colour VGA palette ---- */
 #define MINIOS_COL_BLACK        0

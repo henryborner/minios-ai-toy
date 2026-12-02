@@ -250,6 +250,7 @@ static int last_console;
 static struct console *sys_output;
 
 static int menu_open;
+static int menu_sel = -1;
 static int list_open;
 static int list_sel;
 static int ctx_open;
@@ -324,6 +325,7 @@ static int prev_buttons, prev_pressed_hit, prev_hover_hit;
 static int prev_focus_win = -1;
 static int prev_icon_sel = -1;
 static int prev_menu_open, prev_list_open, prev_ctx_open;
+static int prev_menu_sel = -1;
 static int prev_list_sel;
 static int prev_list_y, prev_list_h, prev_win_live;
 static int prev_ctx_x, prev_ctx_y, prev_ctx_count;
@@ -3078,8 +3080,9 @@ static void draw_menu(void) {
                 fill_rect32(MENU_X + 8, iy - 1, MENU_W - 16, 1, 0x00FFFFFFu);
             }
             int hov = inside(pointer_x, pointer_y, MENU_X + 6, iy, MENU_W - 12, MENU_ITEM_H);
+            int active_row = hov || (i == menu_sel);
             int hit = HIT_MENU_BASE + i;
-            if (is_pressed(hit) || hov) {
+            if (is_pressed(hit) || active_row) {
                 if (vbe_bpp == 32 && fb32)
                     fill_rect32(MENU_X + 6, iy, MENU_W - 12, MENU_ITEM_H, 0x00000080u);
                 else
@@ -3113,12 +3116,13 @@ static void draw_menu(void) {
             if (i == 9 || i == 11)
                 fill_rect(MENU_X + 10, iy - 1, MENU_W - 20, 1, sep);
             int hov = inside(pointer_x, pointer_y, MENU_X + 6, iy, MENU_W - 12, MENU_ITEM_H);
+            int active_row = hov || (i == menu_sel);
             int hit = HIT_MENU_BASE + i;
             if (is_pressed(hit)) {
                 fill_rect(MENU_X + 6, iy, MENU_W - 12, MENU_ITEM_H, COL_ACCENT);
                 fill_rect(MENU_X + 14, iy + 9, 10, 10, 15);
                 text(MENU_X + 34, iy + 6, items[i], 15);
-            } else if (hov) {
+            } else if (active_row) {
                 fill_rect(MENU_X + 6, iy, MENU_W - 12, MENU_ITEM_H, hovbg);
                 fill_rect(MENU_X + 14, iy + 9, 10, 10, mcols[i]);
                 text(MENU_X + 34, iy + 6, items[i], fg);
@@ -3136,11 +3140,12 @@ static void draw_menu(void) {
     for (int i = 0; i < MENU_ITEMS; i++) {
         int iy = MENU_Y + 2 + i * MENU_ITEM_H;
         int hov = inside(pointer_x, pointer_y, MENU_X + 2, iy, MENU_W - 4, MENU_ITEM_H);
+        int active_row = hov || (i == menu_sel);
         int hit = HIT_MENU_BASE + i;
         if (is_pressed(hit)) {
             fill_rect(MENU_X + 2, iy, MENU_W - 4, MENU_ITEM_H, 2);
             text(MENU_X + 8, iy + 2, items[i], 15);
-        } else if (hov) {
+        } else if (active_row) {
             fill_rect(MENU_X + 2, iy, MENU_W - 4, MENU_ITEM_H, 1);
             text(MENU_X + 8, iy + 2, items[i], 15);
         } else {
@@ -4400,7 +4405,7 @@ static void gui_observe(void) {
             mark_menu_area();
         if (menu_open)
             mark_menu_area();
-    } else if (menu_open && input_changed) {
+    } else if (menu_open && (input_changed || menu_sel != prev_menu_sel)) {
         mark_menu_area();
     }
 
@@ -4465,6 +4470,7 @@ static void gui_observe(void) {
     prev_focus_win = focus_win;
     prev_icon_sel = icon_sel;
     prev_menu_open = menu_open;
+    prev_menu_sel = menu_sel;
     prev_list_open = list_open;
     prev_list_sel = list_sel;
     prev_list_y = ly;
@@ -4966,6 +4972,7 @@ static void taskbar_window(int id) {
 static void activate_hit(int hit) {
     if (hit == HIT_START) {
         menu_open = !menu_open;
+        menu_sel = -1;
         list_open = 0;
         return;
     }
@@ -5105,6 +5112,14 @@ void gui_mouse_event(int x, int y, int buttons) {
     int press = (buttons & 1) && !(last_buttons & 1);
     int release = !(buttons & 1) && (last_buttons & 1);
     int rpress = (buttons & 2) && !(last_buttons & 2);
+    int rrelease = !(buttons & 2) && (last_buttons & 2);
+    static int canvas_rdrag_slot = -1;
+    if (canvas_rdrag_slot >= 0 &&
+        (!canvases[canvas_rdrag_slot].open ||
+         canvases[canvas_rdrag_slot].win_id < 0 ||
+         canvases[canvas_rdrag_slot].win_id >= win_live ||
+         !wins[canvases[canvas_rdrag_slot].win_id].visible))
+        canvas_rdrag_slot = -1;
     int hit = hit_test(x, y);
 
     if (ctx_open) {
@@ -5139,12 +5154,24 @@ void gui_mouse_event(int x, int y, int buttons) {
                 canvas_active = &canvases[cslot];
                 int cx = x - canvas_content_x(&wins[wid]);
                 int cy = y - canvas_content_y(&wins[wid]);
+                canvas_rdrag_slot = cslot;
                 canvas_push_event(GUI_EV_MOUSE_DOWN, cx, cy, (u32)buttons, 0);
                 last_buttons = buttons;
                 return;
             }
         }
         open_context(x, y);
+        last_buttons = buttons;
+        return;
+    }
+
+    if (rrelease && canvas_rdrag_slot >= 0) {
+        int cid = canvases[canvas_rdrag_slot].win_id;
+        canvas_active = &canvases[canvas_rdrag_slot];
+        int cx = x - canvas_content_x(&wins[cid]);
+        int cy = y - canvas_content_y(&wins[cid]);
+        canvas_push_event(GUI_EV_MOUSE_UP, cx, cy, (u32)buttons, 0);
+        canvas_rdrag_slot = -1;
         last_buttons = buttons;
         return;
     }
@@ -5172,10 +5199,12 @@ void gui_mouse_event(int x, int y, int buttons) {
 
     if (menu_open) {
         if (press) {
-            if (hit >= HIT_MENU_BASE && hit < HIT_MENU_BASE + MENU_ITEMS)
+            if (hit >= HIT_MENU_BASE && hit < HIT_MENU_BASE + MENU_ITEMS) {
+                menu_sel = hit - HIT_MENU_BASE;
                 pressed_hit = hit;
-            else {
+            } else {
                 menu_open = 0;
+                menu_sel = -1;
                 pressed_hit = HIT_NONE;
             }
         }
@@ -5280,13 +5309,20 @@ void gui_mouse_event(int x, int y, int buttons) {
         } else if (hit >= HIT_TITLE_BASE && hit < HIT_TITLE_BASE + win_live) {
             static u32 last_title_tick;
             static int last_title_id = -1;
+            static int last_title_x;
+            static int last_title_y;
             int id = hit - HIT_TITLE_BASE;
-            if (last_title_id == id && (u32)(ticks - last_title_tick) < 20) {
+            int dx = x - last_title_x; if (dx < 0) dx = -dx;
+            int dy = y - last_title_y; if (dy < 0) dy = -dy;
+            if (last_title_id == id && (u32)(ticks - last_title_tick) < 35 &&
+                dx <= 6 && dy <= 6) {
                 last_title_id = -1;
                 gui_toggle_maximize(id);
             } else {
                 last_title_id = id;
                 last_title_tick = ticks;
+                last_title_x = x;
+                last_title_y = y;
                 focus_window(id);
                 start_drag(id, x, y);
             }
@@ -5416,19 +5452,20 @@ void gui_mouse_event(int x, int y, int buttons) {
 /* -----------------------------------------------------------------------------
  * Keyboard
  * ----------------------------------------------------------------------------- */
-void gui_key(char ch) {
-    u8 key = (u8)ch;
+void gui_key_ex(u8 key, u8 mods) {
     if (ctx_open) {
         if (key == 27)
             ctx_open = 0;
         return;
     }
     if (list_open) {
-        if (ch == 27) {
+        if (key == 27) {
             list_open = 0;
-        } else if (ch == '\t') {
+        } else if (key == '\t' || key == GUI_KEY_DOWN) {
             list_sel = list_step(list_sel, 1);
-        } else if (ch == '\n') {
+        } else if (key == GUI_KEY_UP) {
+            list_sel = list_step(list_sel, -1);
+        } else if (key == '\n' || key == '\r') {
             int id = list_sel;
             list_open = 0;
             focus_window(id);
@@ -5436,19 +5473,31 @@ void gui_key(char ch) {
         return;
     }
     if (menu_open) {
-        if (ch == 27)
+        if (key == 27) {
             menu_open = 0;
+            menu_sel = -1;
+        } else if (key == GUI_KEY_DOWN) {
+            menu_sel = (menu_sel < 0) ? 0 : ((menu_sel + 1) % MENU_ITEMS);
+        } else if (key == GUI_KEY_UP) {
+            menu_sel = (menu_sel <= 0) ? (MENU_ITEMS - 1) : (menu_sel - 1);
+        } else if (key == '\n' || key == '\r') {
+            if (menu_sel >= 0 && menu_sel < MENU_ITEMS) {
+                int act = HIT_MENU_BASE + menu_sel;
+                menu_sel = -1;
+                activate_hit(act);
+            }
+        }
         return;
     }
     if (canvas_slot_for_window(focus_win) >= 0) {
         int ci = canvas_slot_for_window(focus_win);
         if (ci >= 0) {
             canvas_active = &canvases[ci];
-            canvas_push_event(GUI_EV_KEY, 0, 0, 0, (u32)key);
+            canvas_push_event(GUI_EV_KEY, 0, 0, (u32)mods, (u32)key);
         }
         return;
     }
-    if (ch == 27) {
+    if (key == 27) {
         if (sel_active) {
             sel_clear();
             return;
@@ -5470,13 +5519,17 @@ void gui_key(char ch) {
     }
 }
 
+void gui_key(char ch) {
+    gui_key_ex((u8)ch, 0u);
+}
+
 static void gui_cycle_window(int dir) {
     int start = focus_win;
     for (int k = 1; k <= win_live; k++) {
         int id = start + dir * k;
         while (id < 0) id += win_live;
         id %= win_live;
-        if (!wins[id].visible || wins[id].minimized)
+        if (!wins[id].visible || wins[id].minimized || (wins[id].flags & GUI_CANVAS_DESKTOP))
             continue;
         focus_window(id);
         menu_open = 0;

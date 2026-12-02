@@ -9,6 +9,7 @@ void gui_init(void);
 void gui_alloc_fb(void);
 void gui_redraw(void);
 void gui_key(char ch);
+void gui_key_ex(u8 ch, u8 mods);
 void gui_special(int key);
 void gui_mouse_event(int x, int y, int buttons);
 void gui_mouse_wheel(int dz);

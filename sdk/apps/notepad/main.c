@@ -1206,11 +1206,13 @@ int main(int argc, char **argv) {
             if (g_top < 0) g_top = 0;
             if (g_top > max_top) g_top = max_top;
         }
-        if (can_edit && ui.key != 0) {
+        while (can_edit && ui.key != 0) {
             int prev_mod = g_mod;
             handle_editor_key(&ui, ui.key, vis_rows, vis_cols);
             if (g_mod != prev_mod)
                 ui.dirty = 1;
+            ui_ctx_next_key(&ui);
+            can_edit = (g_modal == MODAL_NONE && ui.open_popup_id == 0);
         }
 
         /* Handle right-click inside editor to open context menu */

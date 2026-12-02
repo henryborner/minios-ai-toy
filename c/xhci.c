@@ -110,6 +110,8 @@ struct xhci_hid_ep {
     u8               prev_mod;
     u8               prev_keys[6];
     u8               seen_rx;
+    u8               rep_usage;
+    u32              rep_next_tick;
 };
 
 /* Controller state */
@@ -653,6 +655,8 @@ static void xhci_handle_kbd_report(struct xhci_hid_ep *h, const u8 *buf) {
                 break;
             }
         }
+        if (!still_held && old_u == h->rep_usage)
+            h->rep_usage = 0u;
         if (!still_held && old_u < sizeof(hid_to_sc1))
             xhci_emit_sc1(hid_to_sc1[old_u], 1);
     }
@@ -669,8 +673,26 @@ static void xhci_handle_kbd_report(struct xhci_hid_ep *h, const u8 *buf) {
                 break;
             }
         }
-        if (!was_held && new_u < sizeof(hid_to_sc1))
+        if (!was_held && new_u < sizeof(hid_to_sc1)) {
             xhci_emit_sc1(hid_to_sc1[new_u], 0);
+            if (new_u != 0x39u && new_u != 0x46u && new_u != 0x47u &&
+                new_u != 0x48u && new_u != 0x53u) {
+                h->rep_usage = new_u;
+                h->rep_next_tick = kernel_ticks() + 40u;
+            }
+        }
+    }
+
+    if (h->rep_usage != 0u) {
+        int present = 0;
+        for (int j = 2; j < 8; j++) {
+            if (buf[j] == h->rep_usage) {
+                present = 1;
+                break;
+            }
+        }
+        if (!present)
+            h->rep_usage = 0u;
     }
 
     for (int i = 0; i < 6; i++)
@@ -1325,5 +1347,17 @@ void xhci_poll(void) {
             continue;
 
         xhci_dispatch_hid_event(d2, d3);
+    }
+
+    u32 now = kernel_ticks();
+    for (u32 i = 0; i < xhci_hid_count; i++) {
+        struct xhci_hid_ep *h = &xhci_hids[i];
+        if (h->active && h->proto == HID_PROTO_KBD && h->rep_usage != 0u) {
+            if ((int)(now - h->rep_next_tick) >= 0) {
+                h->rep_next_tick = now + 5u; /* 50 ms (~20 chars/sec) */
+                if (h->rep_usage < sizeof(hid_to_sc1))
+                    xhci_emit_sc1(hid_to_sc1[h->rep_usage], 0);
+            }
+        }
     }
 }

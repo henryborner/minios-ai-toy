@@ -127,16 +127,16 @@ void *kernel_alloc_pages_zero(u32 pages);
 void kernel_free_pages_ptr(void *p, u32 pages);
 #define KBD_BUF_SIZE 4096u
 #define KBD_BUF_MASK 4095u
-static volatile u8 (*kbd_buf)[KBD_BUF_SIZE];
+static volatile u16 (*kbd_buf)[KBD_BUF_SIZE];
 static volatile u16 *kbd_head, *kbd_tail;
 static int kbd_console_count;
 
 int kernel_kbd_resize(int n) {
     if (n <= kbd_console_count)
         return 1;
-    u32 buf_pages = ((u32)n * KBD_BUF_SIZE + 4095u) / 4096u;
+    u32 buf_pages = ((u32)n * KBD_BUF_SIZE * (u32)sizeof(u16) + 4095u) / 4096u;
     u32 vec_pages = ((u32)n * (u32)sizeof(u16) + 4095u) / 4096u;
-    volatile u8 (*nb)[KBD_BUF_SIZE] = (volatile u8 (*)[KBD_BUF_SIZE])kernel_alloc_pages_zero(buf_pages);
+    volatile u16 (*nb)[KBD_BUF_SIZE] = (volatile u16 (*)[KBD_BUF_SIZE])kernel_alloc_pages_zero(buf_pages);
     volatile u16 *nh = (volatile u16 *)kernel_alloc_pages_zero(vec_pages);
     volatile u16 *nt = (volatile u16 *)kernel_alloc_pages_zero(vec_pages);
     if (!nb || !nh || !nt) {
@@ -148,7 +148,7 @@ int kernel_kbd_resize(int n) {
     u32 flags;
     __asm__ __volatile__("pushf; pop %0; cli" : "=r"(flags));
     int old = kbd_console_count;
-    volatile u8 (*ob)[KBD_BUF_SIZE] = kbd_buf;
+    volatile u16 (*ob)[KBD_BUF_SIZE] = kbd_buf;
     volatile u16 *oh = kbd_head;
     volatile u16 *ot = kbd_tail;
     for (int i = 0; i < n; i++) {
@@ -170,14 +170,36 @@ int kernel_kbd_resize(int n) {
     kbd_console_count = n;
     if (ob) {
         u32 old_vec_pages = ((u32)old * (u32)sizeof(u16) + 4095u) / 4096u;
-        kernel_free_pages_ptr((void *)ob, ((u32)old * KBD_BUF_SIZE + 4095u) / 4096u);
+        kernel_free_pages_ptr((void *)ob, ((u32)old * KBD_BUF_SIZE * (u32)sizeof(u16) + 4095u) / 4096u);
         kernel_free_pages_ptr((void *)oh, old_vec_pages);
         kernel_free_pages_ptr((void *)ot, old_vec_pages);
     }
     irq_restore_flags(flags);
     return 1;
 }
-static volatile u8 gui_special_pending;
+static volatile u8 gui_special_q[16];
+static volatile u8 gui_special_head;
+static volatile u8 gui_special_tail;
+
+static void gui_special_push(u8 code) {
+    u8 next = (u8)((gui_special_head + 1u) & 15u);
+    if (next != gui_special_tail) {
+        gui_special_q[gui_special_head] = code;
+        gui_special_head = next;
+    }
+}
+
+static int gui_special_pop(u8 *out) {
+    u32 flags = irq_save_flags();
+    if (gui_special_tail == gui_special_head) {
+        irq_restore_flags(flags);
+        return 0;
+    }
+    *out = gui_special_q[gui_special_tail];
+    gui_special_tail = (u8)((gui_special_tail + 1u) & 15u);
+    irq_restore_flags(flags);
+    return 1;
+}
 static int current_console_id(void);
 static int console_has_live_task(int cid);
 static void sched_yield(void);
@@ -194,7 +216,43 @@ static volatile u8 kbd_led_state = 2, kbd_led_dirty = 1;
 static volatile u8 mouse_cycle;
 static volatile u8 mouse_packet[4];
 static volatile u8 mouse_packet_size = 3;
-static volatile u8 mouse_event;
+
+struct k_mouse_ev { int x, y; u8 buttons; };
+static volatile struct k_mouse_ev mouse_q[16];
+static volatile u8 mouse_qhead;
+static volatile u8 mouse_qtail;
+
+static void mouse_q_push(int x, int y, u8 buttons) {
+    if (mouse_qhead != mouse_qtail) {
+        u8 prev = (u8)((mouse_qhead - 1u) & 15u);
+        if (mouse_q[prev].buttons == buttons) {
+            mouse_q[prev].x = x;
+            mouse_q[prev].y = y;
+            return;
+        }
+    }
+    u8 next = (u8)((mouse_qhead + 1u) & 15u);
+    if (next != mouse_qtail) {
+        mouse_q[mouse_qhead].x = x;
+        mouse_q[mouse_qhead].y = y;
+        mouse_q[mouse_qhead].buttons = buttons;
+        mouse_qhead = next;
+    }
+}
+
+static int mouse_q_pop(int *x, int *y, int *buttons) {
+    u32 flags = irq_save_flags();
+    if (mouse_qtail == mouse_qhead) {
+        irq_restore_flags(flags);
+        return 0;
+    }
+    *x = mouse_q[mouse_qtail].x;
+    *y = mouse_q[mouse_qtail].y;
+    *buttons = (int)mouse_q[mouse_qtail].buttons;
+    mouse_qtail = (u8)((mouse_qtail + 1u) & 15u);
+    irq_restore_flags(flags);
+    return 1;
+}
 
 /* -----------------------------------------------------------------------------
  * I/O
@@ -689,7 +747,7 @@ void kernel_kbd_inject(int cid, const char *s) {
         u16 next = (u16)((kbd_head[cid] + 1u) & KBD_BUF_MASK);
         if (next == kbd_tail[cid])
             break;
-        kbd_buf[cid][kbd_head[cid]] = (u8)*s++;
+        kbd_buf[cid][kbd_head[cid]] = (u16)(u8)*s++;
         kbd_head[cid] = next;
     }
     wake_kbd_tasks(cid);
@@ -706,9 +764,10 @@ static void kbd_push(u8 ch) {
         return;
     if (ch == 3)
         task_signal_console(c, SIGINT);
+    u8 mods = (u8)((shift_down ? 1u : 0u) | (ctrl_down ? 2u : 0u) | (alt_down ? 4u : 0u));
     u16 next = (u16)((kbd_head[c] + 1u) & KBD_BUF_MASK);
     if (next != kbd_tail[c]) {
-        kbd_buf[c][kbd_head[c]] = ch;
+        kbd_buf[c][kbd_head[c]] = (u16)ch | ((u16)mods << 8);
         kbd_head[c] = next;
     }
     wake_kbd_tasks(c);
@@ -727,6 +786,18 @@ static void kbd_push(u8 ch) {
 #define KEY_INSERT  0xF6
 #define KEY_PAUSE   0xF4
 #define KEY_PRINT   0xF5
+#define KEY_F1  0xE1
+#define KEY_F2  0xE2
+#define KEY_F3  0xE3
+#define KEY_F4  0xE4
+#define KEY_F5  0xE5
+#define KEY_F6  0xE6
+#define KEY_F7  0xE7
+#define KEY_F8  0xE8
+#define KEY_F9  0xE9
+#define KEY_F10 0xEA
+#define KEY_F11 0xEB
+#define KEY_F12 0xEC
 
 static char shift_char(char ch) {
     switch (ch) {
@@ -743,6 +814,8 @@ static char shift_char(char ch) {
             return ch;
     }
 }
+
+static const u8 k_fspec[10] = { 1, 2, 3, 4, 5, 6, 9, 10, 11, 12 };
 
 static void keyboard_scancode(u8 sc) {
     if (key_debug)
@@ -810,10 +883,10 @@ static void keyboard_scancode(u8 sc) {
         else if (sc == 0x4F) kbd_push(KEY_END);
         else if (sc == 0x53) kbd_push(KEY_DEL);
         else if (sc == 0x49) {
-            if (!gui_canvas_keyboard() && shift_down) { gui_special_pending = 15; return; }
+            if (!gui_canvas_keyboard() && shift_down) { gui_special_push(15); return; }
             kbd_push(KEY_PGUP);
         } else if (sc == 0x51) {
-            if (!gui_canvas_keyboard() && shift_down) { gui_special_pending = 16; return; }
+            if (!gui_canvas_keyboard() && shift_down) { gui_special_push(16); return; }
             kbd_push(KEY_PGDN);
         } else if (sc == 0x52) kbd_push(KEY_INSERT);
         return;
@@ -858,7 +931,7 @@ static void keyboard_scancode(u8 sc) {
         return;
     }
     if (sc == 0x0F && alt_down) {
-        gui_special_pending = shift_down ? 8 : 7;
+        gui_special_push(shift_down ? 8 : 7);
         return;
     }
     if (sc == 0x2A) {
@@ -899,7 +972,7 @@ static void keyboard_scancode(u8 sc) {
             if (sc == 0x47) kbd_push(KEY_HOME);
             else if (sc == 0x48) kbd_push(KEY_UP);
             else if (sc == 0x49) {
-                if (!gui_canvas_keyboard() && shift_down) { gui_special_pending = 15; return; }
+                if (!gui_canvas_keyboard() && shift_down) { gui_special_push(15); return; }
                 kbd_push(KEY_PGUP);
             }
             else if (sc == 0x4A) kbd_push('-');
@@ -909,7 +982,7 @@ static void keyboard_scancode(u8 sc) {
             else if (sc == 0x4F) kbd_push(KEY_END);
             else if (sc == 0x50) kbd_push(KEY_DOWN);
             else if (sc == 0x51) {
-                if (!gui_canvas_keyboard() && shift_down) { gui_special_pending = 16; return; }
+                if (!gui_canvas_keyboard() && shift_down) { gui_special_push(16); return; }
                 kbd_push(KEY_PGDN);
             }
             else if (sc == 0x52) kbd_push(KEY_INSERT);
@@ -923,18 +996,22 @@ static void keyboard_scancode(u8 sc) {
         ctrl_seen = 1;
         return;
     }
-    if (sc == 0x3B) { gui_special_pending = 1; return; }
-    if (sc == 0x3C) { gui_special_pending = 2; return; }
-    if (sc == 0x3D) { gui_special_pending = 3; return; }
-    if (sc == 0x3E) { gui_special_pending = 4; return; }
-    if (sc == 0x3F) { gui_special_pending = 5; return; }
-    if (sc == 0x40) { gui_special_pending = 6; return; }
-    if (sc == 0x41) { gui_special_pending = 9; return; }
-    if (sc == 0x42) { gui_special_pending = 10; return; }
-    if (sc == 0x43) { gui_special_pending = 11; return; }
-    if (sc == 0x44) { gui_special_pending = 12; return; }
-    if (sc == 0x57) { gui_special_pending = 13; return; }
-    if (sc == 0x58) { gui_special_pending = 14; return; }
+    if (sc >= 0x3B && sc <= 0x44) {
+        int fi = (int)(sc - 0x3B);
+        if (gui_canvas_keyboard() && !alt_down)
+            kbd_push((u8)(KEY_F1 + fi));
+        else
+            gui_special_push(k_fspec[fi]);
+        return;
+    }
+    if (sc == 0x57 || sc == 0x58) {
+        int fi = (sc == 0x57) ? 10 : 11;
+        if (gui_canvas_keyboard() && !alt_down)
+            kbd_push((u8)(KEY_F1 + fi));
+        else
+            gui_special_push((u8)(fi == 10 ? 13 : 14));
+        return;
+    }
 
     char base = kbd_base_char(sc);
     if (!base)
@@ -942,11 +1019,11 @@ static void keyboard_scancode(u8 sc) {
     char ch = base;
     if (ctrl_down) {
         if (!gui_canvas_keyboard() && shift_down && base == 'c') {
-            gui_special_pending = 17;
+            gui_special_push(17);
             return;
         }
         if (!gui_canvas_keyboard() && shift_down && base == 'v') {
-            gui_special_pending = 18;
+            gui_special_push(18);
             return;
         }
         if (base >= 'a' && base <= 'z') {
@@ -1001,7 +1078,7 @@ static void mouse_byte(u8 data) {
     mouse_x = nx;
     mouse_y = ny;
     mouse_buttons = flags & 7;
-    mouse_event = 1;
+    mouse_q_push(nx, ny, (u8)(mouse_buttons & 7));
 
     if (mouse_packet_size == 4) {
         int dz = mouse_packet[3] & 0x0F;
@@ -1063,7 +1140,7 @@ void kernel_inject_mouse(int dx, int dy, u8 buttons, int wheel) {
     mouse_x = nx;
     mouse_y = ny;
     mouse_buttons = buttons & 7u;
-    mouse_event = 1;
+    mouse_q_push(nx, ny, (u8)(mouse_buttons & 7));
     if (wheel)
         gui_mouse_wheel(wheel);
     irq_restore_flags(flags);
@@ -1133,15 +1210,14 @@ static void gui_poll_runtime(void) {
     static u32 last_frame;
     static u32 last_blink;
     int changed = 0;
-    if (gui_special_pending) {
-        u8 special = gui_special_pending;
-        gui_special_pending = 0;
+    u8 special;
+    while (gui_special_pop(&special)) {
         gui_special(special);
         changed = 1;
     }
-    if (mouse_event) {
-        mouse_event = 0;
-        gui_mouse_event(mouse_x, mouse_y, mouse_buttons);
+    int mx, my, mb;
+    while (mouse_q_pop(&mx, &my, &mb)) {
+        gui_mouse_event(mx, my, mb);
         changed = 1;
     }
 
@@ -1152,9 +1228,9 @@ static void gui_poll_runtime(void) {
     if (!scheduler_active && !ring0_runtime &&
         (gui_runtime_keyboard_wanted() || !console_has_live_task(cid))) {
         while (kbd_tail[cid] != kbd_head[cid]) {
-            u8 ch = kbd_buf[cid][kbd_tail[cid]];
+            u16 kev = kbd_buf[cid][kbd_tail[cid]];
             kbd_tail[cid] = (u16)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
-            gui_key((char)ch);
+            gui_key_ex((u8)(kev & 0xFFu), (u8)(kev >> 8));
             changed = 1;
         }
     }
@@ -1995,7 +2071,7 @@ static int module_getchar(void) {
         if (cid < 0 || cid >= kbd_console_count)
             cid = 0;
         while (kbd_tail[cid] != kbd_head[cid]) {
-            u8 ch = kbd_buf[cid][kbd_tail[cid]];
+            u8 ch = (u8)(kbd_buf[cid][kbd_tail[cid]] & 0xFFu);
             kbd_tail[cid] = (u16)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
             if (ch >= 0xF1 && ch <= 0xF6)
                 continue;
@@ -3911,7 +3987,7 @@ static void irq_restore_flags(u32 flags) {
 
 static int task0_wanted(void) {
     extern int gui_dirty_pending(void);
-    if (mouse_event || gui_special_pending || gui_dirty_pending())
+    if (mouse_qtail != mouse_qhead || gui_special_tail != gui_special_head || gui_dirty_pending())
         return 1;
     for (int t = 1; t < task_cap; t++)
         if (tasks[t].state == TASK_DONE && tasks[t].reap_pending)
@@ -7846,7 +7922,7 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
             cid = 0;
         u16 t = kbd_tail[cid];
         while (t != kbd_head[cid]) {
-            if (kbd_buf[cid][t] == 3) {
+            if ((u8)(kbd_buf[cid][t] & 0xFFu) == 3) {
                 kbd_tail[cid] = (u16)((t + 1u) & KBD_BUF_MASK);
                 found = 1;
                 break;
@@ -7878,7 +7954,7 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
             if (kbd_tail[cid] == kbd_head[cid]) {
                 SYS_RET(frame) = 0xFFFFFFFFu;
             } else {
-                u8 ch = kbd_buf[cid][kbd_tail[cid]];
+                u8 ch = (u8)(kbd_buf[cid][kbd_tail[cid]] & 0xFFu);
                 kbd_tail[cid] = (u16)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
                 SYS_RET(frame) = ch;
             }
@@ -8475,9 +8551,8 @@ void kmain(void) {
         }
         gui_run_pending_py();
 
-        if (gui_special_pending) {
-            u8 special = gui_special_pending;
-            gui_special_pending = 0;
+        u8 special;
+        while (gui_special_pop(&special)) {
             gui_special(special);
             event = 1;
         }
@@ -8487,16 +8562,16 @@ void kmain(void) {
             cid = 0;
         if (gui_runtime_keyboard_wanted() || !console_has_live_task(cid)) {
             while (kbd_tail[cid] != kbd_head[cid]) {
-                u8 ch = kbd_buf[cid][kbd_tail[cid]];
+                u16 kev = kbd_buf[cid][kbd_tail[cid]];
                 kbd_tail[cid] = (u16)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
-                gui_key((char)ch);
+                gui_key_ex((u8)(kev & 0xFFu), (u8)(kev >> 8));
                 event = 1;
             }
         }
 
-        if (mouse_event) {
-            mouse_event = 0;
-            gui_mouse_event(mouse_x, mouse_y, mouse_buttons);
+        int mx, my, mb;
+        while (mouse_q_pop(&mx, &my, &mb)) {
+            gui_mouse_event(mx, my, mb);
             event = 1;
         }
 
@@ -8509,7 +8584,8 @@ void kmain(void) {
         if (next_ready() >= 0)
             sched_yield();
 
-        if (!mouse_event && !gui_dirty_pending() && next_ready() < 0)
+        if ((mouse_qtail == mouse_qhead) && (gui_special_tail == gui_special_head) &&
+            !gui_dirty_pending() && next_ready() < 0)
             __asm__ __volatile__("hlt");
     }
 }
