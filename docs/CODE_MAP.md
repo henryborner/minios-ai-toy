@@ -46,8 +46,8 @@ Refresh with `python tools/codemap.py map`.
 ## `c/umpz.h` (50 lines)
 - (no top-level definitions parsed)
 
-## `c/xhci.h` (9 lines)
-- (no top-level definitions parsed)
+## `c/xhci.h` (22 lines)
+- `L10:struct xhci_msc_info`
 
 ## `c/ahci.c` (419 lines)
 - `L73:ahci_memzero()` | `L79:ahci_memcpy()` | `L86:ahci_stop_port()` | `L98:ahci_start_port()` | `L186:ahci_parse_identify()`
@@ -59,9 +59,9 @@ Refresh with `python tools/codemap.py map`.
 - `L55:ata_wait_not_bsy()` | `L66:ata_wait_ready()` | `L81:ata_probe_one()` | `L171:ata_init()` | `L195:ata_present()`
 - `L199:ata_get_info()` | `L205:ata_setup_lba28()` | `L243:ata_read_sector()` | `L258:ata_write_sector()` | `L272:ata_flush()`
 
-## `c/blk.c` (112 lines)
-- `L16:blk_copy_str()` | `L25:blk_init()` | `L42:blk_present()` | `L52:blk_get_info()` | `L84:blk_read_sector()`
-- `L94:blk_write_sector()` | `L104:blk_flush()`
+## `c/blk.c` (133 lines)
+- `L18:blk_copy_str()` | `L27:blk_init()` | `L48:blk_present()` | `L60:blk_get_info()` | `L99:blk_read_sector()`
+- `L111:blk_write_sector()` | `L123:blk_flush()`
 
 ## `c/fat32.c` (1763 lines)
 - `L49:rd16()` | `L53:rd32()` | `L57:wr16()` | `L62:wr32()` | `L69:zero_bytes()`
@@ -216,13 +216,15 @@ Refresh with `python tools/codemap.py map`.
 ## `c/umpz.c` (450 lines)
 - `L33:struct umpz_bits`
 
-## `c/xhci.c` (995 lines)
-- `L89:struct xhci_ring` | `L97:struct xhci_hid_ep` | `L181:xhci_memzero()` | `L187:xhci_memcpy()` | `L194:xhci_rd8()`
-- `L198:xhci_rd32()` | `L202:xhci_wr32()` | `L206:xhci_wr64()` | `L211:xhci_delay_ticks()` | `L217:xhci_ring_init()`
-- `L227:xhci_ring_push()` | `L254:xhci_ring_db()` | `L260:xhci_pop_event()` | `L285:xhci_wait_cmd()` | `L309:xhci_cmd()`
-- `L316:xhci_wait_xfer()` | `L369:xhci_arm_hid()` | `L376:xhci_emit_sc1()` | `L387:xhci_handle_kbd_report()` | `L448:xhci_handle_mouse_report()`
-- `L462:xhci_calc_interval()` | `L481:xhci_bios_handoff()` | `L508:struct parsed_hid` | `L516:xhci_enumerate_port()` | `L787:xhci_probe_controller()`
-- `L940:xhci_init()` | `L954:xhci_active()` | `L961:xhci_poll()`
+## `c/xhci.c` (1329 lines)
+- `L92:struct xhci_ring` | `L100:struct xhci_hid_ep` | `L140:struct xhci_msc_dev` | `L204:xhci_memzero()` | `L210:xhci_memcpy()`
+- `L217:xhci_rd8()` | `L221:xhci_rd32()` | `L225:xhci_wr32()` | `L229:xhci_wr64()` | `L234:xhci_delay_ticks()`
+- `L240:xhci_ring_init()` | `L250:xhci_ring_push()` | `L277:xhci_ring_db()` | `L283:xhci_pop_event()` | `L308:xhci_wait_cmd()`
+- `L332:xhci_cmd()` | `L339:xhci_wait_xfer()` | `L404:xhci_be32()` | `L409:xhci_msc_bot()` | `L473:xhci_msc_probe_scsi()`
+- `L544:xhci_msc_present()` | `L548:xhci_msc_get_info()` | `L557:xhci_msc_read_sector()` | `L575:xhci_msc_write_sector()` | `L591:xhci_msc_flush()`
+- `L601:xhci_arm_hid()` | `L608:xhci_emit_sc1()` | `L619:xhci_handle_kbd_report()` | `L680:xhci_handle_mouse_report()` | `L695:xhci_dispatch_hid_event()`
+- `L718:xhci_calc_interval()` | `L737:xhci_bios_handoff()` | `L764:struct parsed_hid` | `L772:xhci_enumerate_port()` | `L1139:xhci_probe_controller()`
+- `L1292:xhci_init()` | `L1307:xhci_active()` | `L1314:xhci_poll()`
 
 ## `sdk/include/assert.h` (21 lines)
 - (no top-level definitions parsed)

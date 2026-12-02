@@ -8216,9 +8216,9 @@ void kmain(void) {
     sched_init_task0();
     kernel_protections_on();
     savefs_restore();
+    (void)xhci_init();
     if (blk_init())
         (void)fat32_mount();
-    (void)xhci_init();
     gui_shell_boot(ctrl_seen || ctrl_down);
     int autoexec_pending = ramfile_find("AUTOEXEC.PY") >= 0;
     u32 autoexec_at = ticks + 300;

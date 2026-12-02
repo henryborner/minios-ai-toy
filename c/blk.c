@@ -5,11 +5,13 @@
 #include "ata.h"
 #include "ahci.h"
 #include "nvme.h"
+#include "xhci.h"
 
 #define BLK_NONE 0
 #define BLK_ATA  1
 #define BLK_AHCI 2
 #define BLK_NVME 3
+#define BLK_USB  4
 
 static int blk_backend = BLK_NONE;
 
@@ -36,6 +38,10 @@ int blk_init(void) {
         blk_backend = BLK_AHCI;
         return 1;
     }
+    if (xhci_msc_present()) {
+        blk_backend = BLK_USB;
+        return 1;
+    }
     return 0;
 }
 
@@ -46,6 +52,8 @@ int blk_present(void) {
         return ahci_present();
     if (blk_backend == BLK_NVME)
         return nvme_present();
+    if (blk_backend == BLK_USB)
+        return xhci_msc_present();
     return 0;
 }
 
@@ -78,6 +86,13 @@ void blk_get_info(struct blk_info *out) {
         out->sectors = ni.sectors;
         blk_copy_str("NVME", out->backend, sizeof(out->backend));
         blk_copy_str(ni.model, out->model, sizeof(out->model));
+    } else if (blk_backend == BLK_USB) {
+        struct xhci_msc_info mi;
+        xhci_msc_get_info(&mi);
+        out->present = mi.present;
+        out->sectors = mi.sectors;
+        blk_copy_str("USB", out->backend, sizeof(out->backend));
+        blk_copy_str(mi.model, out->model, sizeof(out->model));
     }
 }
 
@@ -88,6 +103,8 @@ int blk_read_sector(unsigned int lba, unsigned char *dst) {
         return ahci_read_sector(lba, dst);
     if (blk_backend == BLK_NVME)
         return nvme_read_sector(lba, dst);
+    if (blk_backend == BLK_USB)
+        return xhci_msc_read_sector(lba, dst);
     return 0;
 }
 
@@ -98,6 +115,8 @@ int blk_write_sector(unsigned int lba, const unsigned char *src) {
         return ahci_write_sector(lba, src);
     if (blk_backend == BLK_NVME)
         return nvme_write_sector(lba, src);
+    if (blk_backend == BLK_USB)
+        return xhci_msc_write_sector(lba, src);
     return 0;
 }
 
@@ -108,5 +127,7 @@ int blk_flush(void) {
         return ahci_flush();
     if (blk_backend == BLK_NVME)
         return nvme_flush();
+    if (blk_backend == BLK_USB)
+        return xhci_msc_flush();
     return 0;
 }

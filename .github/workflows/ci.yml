@@ -89,6 +89,9 @@ jobs:
       - name: Run q35 + OVMF UEFI + USB xHCI HID keyboard & mouse suite
         run: python3 c/tests/xhci_test.py
 
+      - name: Run q35 + OVMF UEFI + USB xHCI Mass Storage (D: FAT32) suite
+        run: python3 c/tests/xhci_msc_test.py
+
       - name: Convert QEMU screenshots to PNG
         if: always()
         run: |

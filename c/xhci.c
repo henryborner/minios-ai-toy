@@ -70,6 +70,9 @@ extern void kernel_inject_mouse(int dx, int dy, unsigned char buttons, int wheel
 #define CORE_OFF_EVT       0x2000u
 #define CORE_OFF_INCTX     0x3000u
 #define CORE_OFF_CTRLBUF   0x4000u
+#define CORE_OFF_MSC_CBW   0x5000u  /* 31 B Command Block Wrapper */
+#define CORE_OFF_MSC_CSW   0x5040u  /* 13 B Command Status Wrapper */
+#define CORE_OFF_MSC_DATA  0x5200u  /* 512 B SCSI data / sector buffer */
 
 /* Per-device DMA pool (2 contiguous low pages = 8 KiB per USB device):
  *   +0x0000: Output Device Context (up to 32 x 64 B = 2048 B)
@@ -132,6 +135,26 @@ static u8            xhci_ev_ccs;
 static struct xhci_hid_ep xhci_hids[XHCI_MAX_HIDS];
 static u32           xhci_hid_count;
 static volatile u8   xhci_ready;
+
+/* USB Mass Storage Bulk-Only Transport state (single device). */
+struct xhci_msc_dev {
+    u8   present;
+    u8   slot_id;
+    u8   dci_out;
+    u8   dci_in;
+    u8   bulk_out;
+    u8   bulk_in;
+    u32  tag;
+    u32  sectors;
+    char model[44];
+};
+
+static struct xhci_msc_dev xhci_msc;
+static struct xhci_ring    xhci_msc_out_ring;
+static struct xhci_ring    xhci_msc_in_ring;
+static volatile u8         xhci_busy;
+
+static void xhci_dispatch_hid_event(u32 d2, u32 d3);
 
 /* USB HID Keyboard Usage ID (0x00..0x65) -> PS/2 Set 1 make scancode.
  * Bit 7 (0x80) flags an 0xE0 extended scancode prefix.
@@ -325,6 +348,8 @@ static int xhci_wait_xfer(u8 slot_id, u8 ep_id) {
                 u8 cc    = (u8)((d2 >> 24) & 0xFFu);
                 if (eslot == slot_id && eep == ep_id)
                     return (cc == CC_SUCCESS || cc == CC_SHORT_PACKET) ? 1 : 0;
+                /* Foreign (HID) completion while a bulk wait owns IRQ0 polling. */
+                xhci_dispatch_hid_event(d2, d3);
             }
             continue;
         }
@@ -364,6 +389,213 @@ static int xhci_ctrl_xfer(u8 slot_id, struct xhci_ring *ep0,
 
     xhci_ring_db(slot_id, 1u);
     return xhci_wait_xfer(slot_id, 1u);
+}
+
+/* ---- USB Mass Storage: Bulk-Only Transport + SCSI block layer ---- */
+
+static int xhci_bulk_xfer(u8 slot_id, struct xhci_ring *ring, u8 dci,
+                          u32 buf_phys, u32 len) {
+    u32 dw3 = (TRB_NORMAL << 10) | (1u << 5) | (1u << 2);
+    (void)xhci_ring_push(ring, buf_phys, 0u, len, dw3);
+    xhci_ring_db(slot_id, dci);
+    return xhci_wait_xfer(slot_id, dci);
+}
+
+static u32 xhci_be32(const u8 *p) {
+    return ((u32)p[0] << 24) | ((u32)p[1] << 16) | ((u32)p[2] << 8) | (u32)p[3];
+}
+
+/* Execute one BOT command: 31 B CBW OUT, optional data stage, 13 B CSW IN. */
+static int xhci_msc_bot(const u8 *cdb, u8 cdb_len, u32 data_len, int is_in) {
+    if (cdb_len == 0u || cdb_len > 16u)
+        return 0;
+    if (xhci_msc_out_ring.trbs == 0 || xhci_msc_in_ring.trbs == 0)
+        return 0;
+
+    u8 *cbw = xhci_core_virt + CORE_OFF_MSC_CBW;
+    u8 *csw = xhci_core_virt + CORE_OFF_MSC_CSW;
+    u32 cbw_phys = xhci_core_phys + CORE_OFF_MSC_CBW;
+    u32 csw_phys = xhci_core_phys + CORE_OFF_MSC_CSW;
+    u32 data_phys = xhci_core_phys + CORE_OFF_MSC_DATA;
+    u32 tag = ++xhci_msc.tag;
+    int data_ok = 1;
+    int ok = 0;
+
+    xhci_busy = 1u;
+
+    xhci_memzero(cbw, 31u);
+    cbw[0] = 0x55u;                  /* 0x43425355 little-endian */
+    cbw[1] = 0x53u;
+    cbw[2] = 0x42u;
+    cbw[3] = 0x43u;
+    cbw[4] = (u8)(tag & 0xFFu);
+    cbw[5] = (u8)((tag >> 8) & 0xFFu);
+    cbw[6] = (u8)((tag >> 16) & 0xFFu);
+    cbw[7] = (u8)((tag >> 24) & 0xFFu);
+    cbw[8] = (u8)(data_len & 0xFFu);
+    cbw[9] = (u8)((data_len >> 8) & 0xFFu);
+    cbw[10] = (u8)((data_len >> 16) & 0xFFu);
+    cbw[11] = (u8)((data_len >> 24) & 0xFFu);
+    cbw[12] = is_in ? 0x80u : 0x00u;
+    cbw[13] = 0u;                    /* LUN 0 */
+    cbw[14] = cdb_len;
+    for (u32 i = 0; i < (u32)cdb_len; i++)
+        cbw[15u + i] = cdb[i];
+
+    if (xhci_bulk_xfer(xhci_msc.slot_id, &xhci_msc_out_ring, xhci_msc.dci_out,
+                       cbw_phys, 31u)) {
+        if (data_len > 0u) {
+            if (is_in)
+                data_ok = xhci_bulk_xfer(xhci_msc.slot_id, &xhci_msc_in_ring,
+                                         xhci_msc.dci_in, data_phys, data_len);
+            else
+                data_ok = xhci_bulk_xfer(xhci_msc.slot_id, &xhci_msc_out_ring,
+                                         xhci_msc.dci_out, data_phys, data_len);
+        }
+        if (data_ok && xhci_bulk_xfer(xhci_msc.slot_id, &xhci_msc_in_ring,
+                                      xhci_msc.dci_in, csw_phys, 13u)) {
+            if (csw[0] == 0x55u && csw[1] == 0x53u && csw[2] == 0x42u &&
+                csw[3] == 0x53u &&
+                csw[4] == (u8)(tag & 0xFFu) &&
+                csw[5] == (u8)((tag >> 8) & 0xFFu) &&
+                csw[6] == (u8)((tag >> 16) & 0xFFu) &&
+                csw[7] == (u8)((tag >> 24) & 0xFFu) &&
+                csw[12] == 0u)
+                ok = 1;
+        }
+    }
+
+    xhci_busy = 0u;
+    return ok;
+}
+
+/* Identify the LUN (TUR/INQUIRY/READ CAPACITY) once enumeration configures it. */
+static int xhci_msc_probe_scsi(void) {
+    int ready = 0;
+    u8 rd[10];
+
+    for (int attempt = 0; attempt < 3 && !ready; attempt++) {
+        const u8 tur[6] = { 0x00u, 0u, 0u, 0u, 0u, 0u };
+        if (xhci_msc_bot(tur, 6u, 0u, 0)) {
+            ready = 1;
+            break;
+        }
+        /* Clear a pending Unit Attention condition. */
+        {
+            const u8 rs[6] = { 0x03u, 0u, 0u, 0u, 18u, 0u };
+            (void)xhci_msc_bot(rs, 6u, 18u, 1);
+        }
+        xhci_delay_ticks(2u);
+    }
+    if (!ready)
+        return 0;
+
+    /* INQUIRY: model string lives in bytes 8..31 (vendor + product). */
+    {
+        const u8 inq[6] = { 0x12u, 0u, 0u, 0u, 36u, 0u };
+        if (!xhci_msc_bot(inq, 6u, 36u, 1))
+            return 0;
+        u8 *p = xhci_core_virt + CORE_OFF_MSC_DATA;
+        u32 mlen = 24u;
+        xhci_memzero(xhci_msc.model, 44u);
+        for (u32 i = 0; i < 24u; i++)
+            xhci_msc.model[i] = (char)p[8u + i];
+        while (mlen > 0u && xhci_msc.model[mlen - 1u] == ' ')
+            mlen--;
+        xhci_msc.model[mlen] = '\0';
+    }
+
+    /* READ CAPACITY(10): big-endian last LBA + block length. */
+    {
+        const u8 rc[10] = { 0x25u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u, 0u };
+        if (!xhci_msc_bot(rc, 10u, 8u, 1))
+            return 0;
+        u8 *p = xhci_core_virt + CORE_OFF_MSC_DATA;
+        u32 last_lba = xhci_be32(p);
+        u32 blk_len = xhci_be32(p + 4u);
+        if (blk_len != 512u)
+            return 0;
+        xhci_msc.sectors = last_lba + 1u;
+    }
+
+    /* Reject hybrid bootable ISO images (PVD "CD001" at byte offset 32768). */
+    xhci_memzero(rd, 10u);
+    rd[0] = 0x28u;
+    rd[5] = 64u;
+    rd[8] = 1u;                      /* 1 block (bytes 7..8 = transfer length) */
+    if (xhci_msc_bot(rd, 10u, 512u, 1)) {
+        const u8 *p = xhci_core_virt + CORE_OFF_MSC_DATA;
+        if (p[1] == 'C' && p[2] == 'D' && p[3] == '0' &&
+            p[4] == '0' && p[5] == '1') {
+            serial_puts("[xhci] msc iso image skipped\r\n");
+            return 0;
+        }
+    }
+
+    xhci_msc.present = 1u;
+    serial_puts("[xhci] msc sectors=");
+    serial_u32(xhci_msc.sectors);
+    serial_puts(" model=");
+    serial_puts((const char *)xhci_msc.model);
+    serial_puts("\r\n");
+    return 1;
+}
+
+int xhci_msc_present(void) {
+    return xhci_msc.present != 0u;
+}
+
+void xhci_msc_get_info(struct xhci_msc_info *out) {
+    if (!out)
+        return;
+    out->present = xhci_msc.present ? 1u : 0u;
+    out->sectors = xhci_msc.sectors;
+    xhci_memzero(out->model, 44u);
+    xhci_memcpy(out->model, xhci_msc.model, 44u);
+}
+
+int xhci_msc_read_sector(unsigned int lba, unsigned char *dst) {
+    u8 cdb[10];
+    if (!xhci_msc.present || !dst)
+        return 0;
+    xhci_memzero(cdb, 10u);
+    cdb[0] = 0x28u;                  /* READ(10) */
+    cdb[2] = (u8)(lba >> 24);
+    cdb[3] = (u8)(lba >> 16);
+    cdb[4] = (u8)(lba >> 8);
+    cdb[5] = (u8)lba;
+    cdb[7] = 0u;                     /* 1 block (bytes 7..8 = transfer length) */
+    cdb[8] = 1u;
+    if (!xhci_msc_bot(cdb, 10u, 512u, 1))
+        return 0;
+    xhci_memcpy(dst, xhci_core_virt + CORE_OFF_MSC_DATA, 512u);
+    return 1;
+}
+
+int xhci_msc_write_sector(unsigned int lba, const unsigned char *src) {
+    u8 cdb[10];
+    if (!xhci_msc.present || !src)
+        return 0;
+    xhci_memcpy(xhci_core_virt + CORE_OFF_MSC_DATA, src, 512u);
+    xhci_memzero(cdb, 10u);
+    cdb[0] = 0x2Au;                  /* WRITE(10) */
+    cdb[2] = (u8)(lba >> 24);
+    cdb[3] = (u8)(lba >> 16);
+    cdb[4] = (u8)(lba >> 8);
+    cdb[5] = (u8)lba;
+    cdb[7] = 0u;                     /* 1 block (bytes 7..8 = transfer length) */
+    cdb[8] = 1u;
+    return xhci_msc_bot(cdb, 10u, 512u, 0);
+}
+
+int xhci_msc_flush(void) {
+    u8 cdb[10];
+    if (!xhci_msc.present)
+        return 0;
+    xhci_memzero(cdb, 10u);
+    cdb[0] = 0x35u;                  /* SYNCHRONIZE CACHE(10) */
+    (void)xhci_msc_bot(cdb, 10u, 0u, 0);
+    return 1;
 }
 
 static void xhci_arm_hid(struct xhci_hid_ep *h) {
@@ -457,6 +689,30 @@ static void xhci_handle_mouse_report(struct xhci_hid_ep *h, const u8 *buf, u32 l
     int dy = (int)(signed char)buf[2];
     int wheel = (len >= 4u) ? (int)(signed char)buf[3] : 0;
     kernel_inject_mouse(dx, dy, buttons, wheel);
+}
+
+/* Consume one Transfer Event: re-arm matching HID endpoint or ignore it. */
+static void xhci_dispatch_hid_event(u32 d2, u32 d3) {
+    u8 slot_id = (u8)((d3 >> 24) & 0xFFu);
+    u8 ep_id   = (u8)((d3 >> 16) & 0x1Fu);
+    u8 cc      = (u8)((d2 >> 24) & 0xFFu);
+    u32 rem    = d2 & 0xFFFFFFu;
+
+    for (u32 i = 0; i < xhci_hid_count; i++) {
+        struct xhci_hid_ep *h = &xhci_hids[i];
+        if (h->active && h->slot_id == slot_id && h->dci == ep_id) {
+            if (cc == CC_SUCCESS || cc == CC_SHORT_PACKET) {
+                u32 actual = (rem <= (u32)h->report_len)
+                             ? ((u32)h->report_len - rem) : 0u;
+                if (h->proto == HID_PROTO_KBD && actual >= 8u)
+                    xhci_handle_kbd_report(h, h->report_virt);
+                else if (h->proto == HID_PROTO_MOUSE && actual >= 3u)
+                    xhci_handle_mouse_report(h, h->report_virt, actual);
+            }
+            xhci_arm_hid(h);
+            break;
+        }
+    }
 }
 
 static u32 xhci_calc_interval(u32 speed, u8 bInterval) {
@@ -648,6 +904,12 @@ static int xhci_enumerate_port(u32 port, u32 dev_slot_idx) {
     u8 cur_proto = 0;
     u8 cur_iface = 0;
     int cur_captured = 0;
+    int cur_msc = 0;
+    int msc_seen = 0;
+    u8 msc_bulk_in = 0u;
+    u8 msc_bulk_out = 0u;
+    u16 msc_mps_in = 0u;
+    u16 msc_mps_out = 0u;
 
     u32 pos = 0;
     while (pos + 2u <= total_len) {
@@ -663,11 +925,35 @@ static int xhci_enumerate_port(u32 port, u32 dev_slot_idx) {
             u8 prt = cbuf[pos + 7u];
             cur_iface = cbuf[pos + 2u];
             cur_captured = 0;
+            cur_msc = 0;
             if (cls == 3u && sub == 1u &&
-                (prt == HID_PROTO_KBD || prt == HID_PROTO_MOUSE))
+                (prt == HID_PROTO_KBD || prt == HID_PROTO_MOUSE)) {
                 cur_proto = prt;
-            else
+            } else if (cls == 8u && sub == 6u && prt == 0x50u) {
                 cur_proto = 0u;
+                cur_msc = 1;
+                msc_seen = 1;
+            } else {
+                cur_proto = 0u;
+            }
+        } else if (dtype == 5u && dlen >= 7u && cur_msc) {
+            /* Endpoint Descriptor for Mass Storage BOT interface. */
+            u8 ep_addr = cbuf[pos + 2u];
+            u8 bm_attr = cbuf[pos + 3u];
+            u16 mps = (u16)cbuf[pos + 4u] | ((u16)cbuf[pos + 5u] << 8);
+            if (((bm_attr & 0x03u) == 2u) && mps > 0u) {
+                if (ep_addr & 0x80u) {
+                    if (msc_bulk_in == 0u) {
+                        msc_bulk_in = ep_addr & 0x0Fu;
+                        msc_mps_in = mps;
+                    }
+                } else {
+                    if (msc_bulk_out == 0u) {
+                        msc_bulk_out = ep_addr & 0x0Fu;
+                        msc_mps_out = mps;
+                    }
+                }
+            }
         } else if (dtype == 5u && dlen >= 7u && cur_proto != 0u &&
                    !cur_captured && found_n < 2) {
             /* Endpoint Descriptor: Interrupt IN */
@@ -691,6 +977,72 @@ static int xhci_enumerate_port(u32 port, u32 dev_slot_idx) {
     }
 
     if (found_n == 0) {
+        if (msc_seen && msc_bulk_in != 0u && msc_bulk_out != 0u &&
+            !xhci_msc.present) {
+            /* Mass Storage BOT: Set Configuration. */
+            if (!xhci_ctrl_xfer(slot_id, &ep0_ring, 0x00u, 9u, (u16)cfg_val,
+                                0u, 0u, 0u, 0)) {
+                (void)xhci_cmd(0u, 0u, 0u,
+                               (TRB_DISABLE_SLOT << 10) | ((u32)slot_id << 24), 0);
+                return 0;
+            }
+
+            u32 dci_out = (u32)msc_bulk_out * 2u;
+            u32 dci_in = (u32)msc_bulk_in * 2u + 1u;
+            u32 max_dci = dci_in > dci_out ? dci_in : dci_out;
+            if (dci_in > 31u || dci_out > 31u) {
+                (void)xhci_cmd(0u, 0u, 0u,
+                               (TRB_DISABLE_SLOT << 10) | ((u32)slot_id << 24), 0);
+                return 0;
+            }
+
+            xhci_memzero(inctx, 4096u);
+            xhci_ring_init(&xhci_msc_out_ring, dev_v + DEV_OFF_INTR0,
+                           dev_p + DEV_OFF_INTR0);
+            xhci_ring_init(&xhci_msc_in_ring, dev_v + DEV_OFF_INTR1,
+                           dev_p + DEV_OFF_INTR1);
+
+            u32 *epco = (u32 *)(inctx + (1u + dci_out) * xhci_ctx_size);
+            epco[0] = 0u;
+            epco[1] = (3u << 1) | (2u << 3) |
+                      ((u32)(msc_mps_out & 0x7FFu) << 16); /* CErr=3, Bulk OUT */
+            epco[2] = xhci_msc_out_ring.phys | 1u;             /* DCS=1 */
+            epco[3] = 0u;
+            epco[4] = 512u;
+
+            u32 *epci = (u32 *)(inctx + (1u + dci_in) * xhci_ctx_size);
+            epci[0] = 0u;
+            epci[1] = (3u << 1) | (6u << 3) |
+                      ((u32)(msc_mps_in & 0x7FFu) << 16); /* CErr=3, Bulk IN */
+            epci[2] = xhci_msc_in_ring.phys | 1u;             /* DCS=1 */
+            epci[3] = 0u;
+            epci[4] = 512u;
+
+            icc[1] = (1u << 0) | (1u << dci_out) | (1u << dci_in);
+            xhci_memcpy(sctx, dev_v + DEV_OFF_OUTCTX, xhci_ctx_size);
+            sctx[0] = (sctx[0] & ~(0x1Fu << 27)) | (max_dci << 27);
+
+            if (!xhci_cmd(inctx_p, 0u, 0u,
+                          (TRB_CONFIG_EP << 10) | ((u32)slot_id << 24), 0)) {
+                (void)xhci_cmd(0u, 0u, 0u,
+                               (TRB_DISABLE_SLOT << 10) | ((u32)slot_id << 24), 0);
+                return 0;
+            }
+
+            xhci_msc.slot_id = slot_id;
+            xhci_msc.dci_out = (u8)dci_out;
+            xhci_msc.dci_in = (u8)dci_in;
+            xhci_msc.bulk_out = msc_bulk_out;
+            xhci_msc.bulk_in = msc_bulk_in;
+
+            if (!xhci_msc_probe_scsi()) {
+                (void)xhci_cmd(0u, 0u, 0u,
+                               (TRB_DISABLE_SLOT << 10) | ((u32)slot_id << 24), 0);
+                xhci_memzero(&xhci_msc, (u32)sizeof(xhci_msc));
+                return 0;
+            }
+            return 1;
+        }
         (void)xhci_cmd(0u, 0u, 0u,
                        (TRB_DISABLE_SLOT << 10) | ((u32)slot_id << 24), 0);
         return 0;
@@ -930,16 +1282,17 @@ static int xhci_probe_controller(const struct pci_dev *dev) {
             dev_idx++;
     }
 
-    if (xhci_hid_count > 0u) {
+    if (xhci_hid_count > 0u)
         xhci_ready = 1u;
+    if (xhci_hid_count > 0u || xhci_msc.present)
         return 1;
-    }
     return 0;
 }
 
 int xhci_init(void) {
     xhci_ready = 0u;
     xhci_hid_count = 0u;
+    xhci_memzero(&xhci_msc, (u32)sizeof(xhci_msc));
 
     for (int idx = 0; idx < 4; idx++) {
         struct pci_dev dev;
@@ -959,7 +1312,7 @@ int xhci_active(void) {
  * When no USB HID event is pending, executes only ONE memory read.
  */
 void xhci_poll(void) {
-    if (!xhci_ready)
+    if (!xhci_ready || xhci_busy)
         return;
 
     for (int limit = 0; limit < 32; limit++) {
@@ -971,25 +1324,6 @@ void xhci_poll(void) {
         if (type != TRB_TRANSFER_EVT)
             continue;
 
-        u8 slot_id = (u8)((d3 >> 24) & 0xFFu);
-        u8 ep_id   = (u8)((d3 >> 16) & 0x1Fu);
-        u8 cc      = (u8)((d2 >> 24) & 0xFFu);
-        u32 rem    = d2 & 0xFFFFFFu;
-
-        for (u32 i = 0; i < xhci_hid_count; i++) {
-            struct xhci_hid_ep *h = &xhci_hids[i];
-            if (h->active && h->slot_id == slot_id && h->dci == ep_id) {
-                if (cc == CC_SUCCESS || cc == CC_SHORT_PACKET) {
-                    u32 actual = (rem <= (u32)h->report_len)
-                                 ? ((u32)h->report_len - rem) : 0u;
-                    if (h->proto == HID_PROTO_KBD && actual >= 8u)
-                        xhci_handle_kbd_report(h, h->report_virt);
-                    else if (h->proto == HID_PROTO_MOUSE && actual >= 3u)
-                        xhci_handle_mouse_report(h, h->report_virt, actual);
-                }
-                xhci_arm_hid(h);
-                break;
-            }
-        }
+        xhci_dispatch_hid_event(d2, d3);
     }
 }
