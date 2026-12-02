@@ -1,0 +1,9 @@
+# Exclude generated, binary, and noisy files from code search tools (rg / OpenCode)
+c/minicc/gen/rt_embed.h
+c/build/
+build/
+screenshots/
+*.img
+*.log
+tools/nasm-*/
+**/__pycache__/

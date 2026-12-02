@@ -26,3 +26,8 @@ This repository builds **MiniOS 2.0** (`MiniOS-C.img`), a 32-bit x86 protected-m
 
 ## MiniCC Blueprint
 For all MiniCC work, read `docs/minicc-execution-plan.zh-CN.md` first and strictly follow the milestone boundaries, file layout, and acceptance checks defined there.
+
+## Context & Quota Discipline (OpenCode / Large Files)
+- Never read entire >1,000-line files (`c/kernel.c`, `c/gui.c`, `c/minicc/src/*.c`) or generated files (`c/minicc/gen/rt_embed.h`). Use `docs/CODE_MAP.md` or `python tools/codemap.py find <sym>` to locate exact lines, then read <=200-line slices.
+- For delegated OpenCode Go (`surgical` agent) edits: keep sessions short (1 micro-task per session), allow at most 2 local compile-error retries, and stop immediately to report (never chase) cross-file or out-of-scope bugs.
+
