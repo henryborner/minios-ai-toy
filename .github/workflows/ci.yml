@@ -71,6 +71,9 @@ jobs:
       - name: Run ATA/FAT32 disk suite
         run: python3 c/tests/fat32_test.py
 
+      - name: Run headless Ring-3 Desktop & Paint GUI suite
+        run: python3 c/tests/desktop_gui_test.py
+
       - name: Convert QEMU screenshots to PNG
         if: always()
         run: |
