@@ -183,13 +183,13 @@ def main() -> int:
             assert b"[xhci] hid mouse" in boot_data, f"missing xhci mouse: {boot_data!r}"
             print("[PASS] 1. q35 + OVMF UEFI detected xHCI + enumerated USB HID kbd & mouse", flush=True)
 
-            time.sleep(2.5)
+            time.sleep(3.5)
             h = Hmp(port)
 
             # 2. USB HID Keyboard input (mixed case, Shift, symbols, Enter)
             off = log_size(log)
             h.type('echo "USB_XHCI_Kbd_OK_123!" > U1.TXT ; download U1.TXT\n')
-            data = wait_for(log, b"<<<END>>>", off, 15.0)
+            data = wait_for(log, b"<<<END>>>", off, 25.0)
             assert b"[xhci] input kbd active" in log_bytes(log), "keystrokes did NOT arrive via xHCI!"
             assert b"USB_XHCI_Kbd_OK_123!" in data, f"USB kbd text mismatch: {data!r}"
             print("[PASS] 2. USB HID Boot Keyboard typed mixed-case/symbols into SHELL.MEX", flush=True)
@@ -197,7 +197,7 @@ def main() -> int:
             # 3. USB HID Keyboard driving MicroPython
             off = log_size(log)
             h.type('echo "print(\'USB_PY\', 6*7)" | py > U2.TXT ; download U2.TXT\n')
-            data = wait_for(log, b"<<<END>>>", off, 15.0)
+            data = wait_for(log, b"<<<END>>>", off, 30.0)
             assert b"USB_PY 42" in data, f"USB kbd MicroPython failed: {data!r}"
             print("[PASS] 3. USB HID Keyboard drove Ring-3 MicroPython OK", flush=True)
 
@@ -207,13 +207,13 @@ def main() -> int:
             raw_before = screendump_bytes(h, ppm_before)
 
             h.cmd("mouse_move 90 70")
-            time.sleep(0.15)
-            h.cmd("mouse_move 50 40")
-            time.sleep(0.15)
-            h.cmd("mouse_button 1")
-            time.sleep(0.1)
-            h.cmd("mouse_button 0")
             time.sleep(0.25)
+            h.cmd("mouse_move 50 40")
+            time.sleep(0.25)
+            h.cmd("mouse_button 1")
+            time.sleep(0.15)
+            h.cmd("mouse_button 0")
+            time.sleep(0.35)
 
             assert b"[xhci] input mouse active" in log_bytes(log), (
                 f"mouse events did NOT arrive via xHCI! log={log_bytes(log)[-600:]!r}"
@@ -226,7 +226,7 @@ def main() -> int:
             free0, total0 = get_metrics(h, log)
             off = log_size(log)
             h.type('echo "print(9*9)" | py ; selftest\n')
-            data = wait_for(log, b"[selftest]", off, 20.0)
+            data = wait_for(log, b"[selftest]", off, 35.0)
             assert b"PASS" in data, f"selftest failed: {data!r}"
             free1, total1 = get_metrics(h, log)
             assert (free0, total0) == (free1, total1), (

@@ -150,11 +150,39 @@ def parse_ppm_dims_and_nonblank(path: Path) -> tuple[int, int]:
     if len(header) < 4 or header[0] != "P6":
         raise AssertionError(f"bad PPM header: {header[:4]!r}")
     w, ht = int(header[1]), int(header[2])
+    expected = w * ht * 3
+    if len(raw) < expected + 12:
+        raise AssertionError(f"truncated PPM ({len(raw)} B for {w}x{ht})")
     # Verify framebuffer is non-blank (contains multiple distinct pixel colors)
-    payload = raw[len(raw) - w * ht * 3:]
+    payload = raw[len(raw) - expected:]
     sample = payload[::307]
     assert len(set(sample)) > 4, f"framebuffer appears blank ({w}x{ht})"
     return w, ht
+
+
+def wait_for_desktop_ppm(h: Hmp, ppm: Path, log: Path, timeout: float = 30.0) -> tuple[int, int]:
+    deadline = time.time() + timeout
+    last_err = "screendump not created"
+    while time.time() < deadline:
+        if ppm.exists():
+            try:
+                ppm.unlink()
+            except OSError:
+                pass
+        h.cmd(f"screendump {ppm.as_posix()}")
+        for _ in range(25):
+            if ppm.exists() and ppm.stat().st_size > 1000:
+                time.sleep(0.08)
+                break
+            time.sleep(0.08)
+        if ppm.exists() and ppm.stat().st_size > 1000:
+            try:
+                return parse_ppm_dims_and_nonblank(ppm)
+            except AssertionError as e:
+                last_err = str(e)
+        time.sleep(0.4)
+    tail = log_bytes(log)[-1200:]
+    raise AssertionError(f"desktop did not render within {timeout}s ({last_err}); serial={tail!r}")
 
 
 def run_uefi_mode(mode: str, ovmf: Path, drive_args: list[str], ram_mb: int,
@@ -204,21 +232,15 @@ def run_uefi_mode(mode: str, ovmf: Path, drive_args: list[str], ram_mb: int,
                 flush=True,
             )
 
-            time.sleep(2.5)
             h = Hmp(port)
-
-            h.cmd(f"screendump {ppm.as_posix()}")
-            for _ in range(30):
-                if ppm.exists() and ppm.stat().st_size > 1000:
-                    break
-                time.sleep(0.1)
-            sw, sh = parse_ppm_dims_and_nonblank(ppm)
+            sw, sh = wait_for_desktop_ppm(h, ppm, log, timeout=30.0)
             assert (sw, sh) == (1024, 768), f"{mode}: expected 1024x768, got {sw}x{sh}"
             print(f"[PASS] {mode}: non-blank GOP desktop {sw}x{sh}", flush=True)
+            time.sleep(1.5)
 
             off = log_size(log)
             h.type("ver > R1.TXT ; ls >> R1.TXT ; download R1.TXT\n")
-            data = wait_for(log, b"<<<END>>>", off, 12.0)
+            data = wait_for(log, b"<<<END>>>", off, 25.0)
             assert b"SHELL.MEX" in data and b"MPY.BIN" in data and b"CC.MEX" in data, (
                 f"{mode}: missing expected files in ls: {data!r}"
             )
@@ -226,21 +248,21 @@ def run_uefi_mode(mode: str, ovmf: Path, drive_args: list[str], ram_mb: int,
 
             off = log_size(log)
             h.type('echo "print(6*7)" | py > R2.TXT ; download R2.TXT\n')
-            data = wait_for(log, b"<<<END>>>", off, 15.0)
+            data = wait_for(log, b"<<<END>>>", off, 30.0)
             assert b"42" in data, f"{mode}: python failed: {data!r}"
             print(f"[PASS] {mode}: MPY.BIN execution under UEFI", flush=True)
 
             if run_cc:
                 off = log_size(log)
                 h.type("cc HELLO.C -o T.MEX --slim -O1 ; T.MEX > R3.TXT ; download R3.TXT\n")
-                data = wait_for(log, b"<<<END>>>", off, 25.0)
+                data = wait_for(log, b"<<<END>>>", off, 45.0)
                 assert b"hello fib=89 ok=1" in data, f"{mode}: cc/T.MEX failed: {data!r}"
                 print(f"[PASS] {mode}: CC.MEX compile + run HELLO.C under UEFI", flush=True)
 
             free0, total0 = get_metrics(h, log)
             off = log_size(log)
             h.type('echo "print(9*9)" | py ; selftest\n')
-            data = wait_for(log, b"[selftest]", off, 25.0)
+            data = wait_for(log, b"[selftest]", off, 35.0)
             assert b"PASS" in data, f"{mode}: selftest failed: {data!r}"
 
             free1, total1 = get_metrics(h, log)

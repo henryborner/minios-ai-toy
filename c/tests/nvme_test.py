@@ -229,12 +229,12 @@ def main() -> int:
                 flush=True,
             )
 
-            time.sleep(2.5)
+            time.sleep(3.5)
             h = Hmp(port1)
 
             off = log_size(log1)
             h.type('cat "D:/Host Long Report v1.2.txt" > R1.TXT ; download R1.TXT\n')
-            data = wait_for(log1, b"<<<END>>>", off, 12.0)
+            data = wait_for(log1, b"<<<END>>>", off, 25.0)
             assert b"Host-seeded VFAT" in data, f"host LFN read failed: {data!r}"
             print("[PASS] 2. FAT32 mounted over NVMe + host LFN read OK", flush=True)
 
@@ -248,27 +248,27 @@ def main() -> int:
                 'print(\'NVME_140K_OK\', len(d), d[:4096]==b, d[-4096:]==b)" '
                 '| py > R2.TXT ; download R2.TXT\n'
             )
-            data = wait_for(log1, b"<<<END>>>", off, 25.0)
+            data = wait_for(log1, b"<<<END>>>", off, 45.0)
             assert b"NVME_140K_OK 143360 True True" in data, f"140KB NVMe write/read failed: {data!r}"
             print("[PASS] 3. 140 KiB multi-cluster LFN write + readback over NVMe OK", flush=True)
 
             off = log_size(log1)
             h.type('mkdir "D:/NVMe Project"\n')
-            time.sleep(0.3)
+            time.sleep(0.4)
             h.type('cp HELLO.C "D:/NVMe Project/hello nvme.c"\n')
-            time.sleep(0.3)
+            time.sleep(0.4)
             h.type('cc "D:/NVMe Project/hello nvme.c" -o "D:/NVMe Project/hello nvme.mex" --slim -O1\n')
-            wait_for(log1, b"[minicc] OK", off, 25.0)
+            wait_for(log1, b"[minicc] OK", off, 45.0)
             off = log_size(log1)
             h.type('"D:/NVMe Project/hello nvme.mex" > R3.TXT ; download R3.TXT\n')
-            data = wait_for(log1, b"<<<END>>>", off, 12.0)
+            data = wait_for(log1, b"<<<END>>>", off, 25.0)
             assert b"hello fib=89 ok=1" in data, f"NVMe CC exec failed: {data!r}"
             print("[PASS] 4. CC.MEX compiled & executed D:/NVMe Project/hello nvme.mex", flush=True)
 
             free0, total0 = get_metrics(h, log1)
             off = log_size(log1)
             h.type('"D:/NVMe Project/hello nvme.mex" ; selftest\n')
-            data = wait_for(log1, b"[selftest]", off, 20.0)
+            data = wait_for(log1, b"[selftest]", off, 35.0)
             assert b"PASS" in data, f"selftest failed: {data!r}"
             free1, total1 = get_metrics(h, log1)
             assert (free0, total0) == (free1, total1), (

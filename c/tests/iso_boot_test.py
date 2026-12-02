@@ -166,24 +166,37 @@ def run_mode(mode: str, qemu_drive_args: list[str], ram_mb: int) -> None:
                 flush=True,
             )
 
-            # Give Ring-3 SHELL.MEX + desktop time to finish spawning
-            time.sleep(2.5)
+            # Wait until VBE 1024x768 desktop renders via screendump (TCG-safe)
             h = Hmp(port)
-
-            # Verify VBE 1024x768 framebuffer via screendump
-            h.cmd(f"screendump {ppm.as_posix()}")
-            for _ in range(30):
+            w, ht = 0, 0
+            deadline = time.time() + 25.0
+            while time.time() < deadline:
+                if ppm.exists():
+                    try:
+                        ppm.unlink()
+                    except OSError:
+                        pass
+                h.cmd(f"screendump {ppm.as_posix()}")
+                for _ in range(25):
+                    if ppm.exists() and ppm.stat().st_size > 1000:
+                        time.sleep(0.08)
+                        break
+                    time.sleep(0.08)
                 if ppm.exists() and ppm.stat().st_size > 1000:
-                    break
-                time.sleep(0.1)
-            w, ht = parse_ppm_dims(ppm)
+                    w, ht = parse_ppm_dims(ppm)
+                    raw = ppm.read_bytes()
+                    payload = raw[len(raw) - w * ht * 3:]
+                    if (w, ht) == (1024, 768) and len(set(payload[::307])) > 4:
+                        break
+                time.sleep(0.4)
             assert (w, ht) == (1024, 768), f"{mode}: expected 1024x768 VBE, got {w}x{ht}"
             print(f"[PASS] {mode}: VBE framebuffer {w}x{ht}", flush=True)
+            time.sleep(1.5)
 
             # 1. Shell & MRAM MiniFS listing
             off = log_size(log)
             h.type("ver > R1.TXT ; ls >> R1.TXT ; download R1.TXT\n")
-            data = wait_for(log, b"<<<END>>>", off, 12.0)
+            data = wait_for(log, b"<<<END>>>", off, 25.0)
             assert b"SHELL.MEX" in data and b"MPY.BIN" in data and b"CC.MEX" in data, (
                 f"{mode}: missing expected files in ls: {data!r}"
             )
@@ -192,7 +205,7 @@ def run_mode(mode: str, qemu_drive_args: list[str], ram_mb: int) -> None:
             # 2. MicroPython from MRAM MiniFS (also warms shared_ro cache)
             off = log_size(log)
             h.type('echo "print(6*7)" | py > R2.TXT ; download R2.TXT\n')
-            data = wait_for(log, b"<<<END>>>", off, 15.0)
+            data = wait_for(log, b"<<<END>>>", off, 30.0)
             assert b"42" in data, f"{mode}: python failed: {data!r}"
             print(f"[PASS] {mode}: MPY.BIN execution from MRAM", flush=True)
 
@@ -200,7 +213,7 @@ def run_mode(mode: str, qemu_drive_args: list[str], ram_mb: int) -> None:
             if ram_mb >= 32:
                 off = log_size(log)
                 h.type("cc HELLO.C -o T.MEX --slim -O1 ; T.MEX > R3.TXT ; download R3.TXT\n")
-                data = wait_for(log, b"<<<END>>>", off, 25.0)
+                data = wait_for(log, b"<<<END>>>", off, 45.0)
                 assert b"hello fib=89 ok=1" in data, f"{mode}: cc/T.MEX failed: {data!r}"
                 print(f"[PASS] {mode}: CC.MEX compile + run HELLO.C from MRAM", flush=True)
 
