@@ -20,6 +20,7 @@
 #include "umpz.h"
 #include "e1000.h"
 #include "net.h"
+#include "kmutex.h"
 
 typedef unsigned char  u8;
 typedef unsigned short u16;
@@ -2018,9 +2019,7 @@ struct task {
     u32 sig_ignored;
     u8 wait_kbd;
     u8 wait_fdc;
-    u8 wait_fdc_lock;
-    u8 wait_ata_lock;
-    u8 wait_net_lock;
+    kmutex_t *wait_mutex;
     u8 wait_pipe_write;
     u8 pipe_w_id;
     u8 pipe_r_id;
@@ -2135,44 +2134,36 @@ void kernel_fdc_wake(void) {
     wake_fdc_tasks();
 }
 
-static int fdc_lock_owner = -1;
-static int fdc_lock_depth;
-static u8 fdc_trace;
-static u32 fdc_lock_contends;
-static u32 fdc_lock_acquires;
+static kmutex_t k_fdc_mtx = KMUTEX_INIT;
+static kmutex_t k_ata_mtx = KMUTEX_INIT;
+static kmutex_t k_net_mtx = KMUTEX_INIT;
 
-void kernel_fdc_trace(int on) {
-    fdc_trace = on ? 1 : 0;
-}
+static kmutex_t *const k_all_mutexes[3] = {
+    &k_fdc_mtx,
+    &k_ata_mtx,
+    &k_net_mtx
+};
 
-u32 kernel_fdc_owner(void) {
-    return fdc_lock_owner > 0 ? tasks[fdc_lock_owner].pid : 0;
-}
-
-u32 kernel_fdc_contends(void) {
-    return fdc_lock_contends;
-}
-
-static void wake_fdc_lock_waiter(void) {
+static void kmutex_wake_waiter(kmutex_t *m) {
     for (int t = 0; t < task_cap; t++) {
-        if (tasks[t].state == TASK_BLOCKED && tasks[t].wait_fdc_lock) {
-            tasks[t].wait_fdc_lock = 0;
+        if (tasks[t].state == TASK_BLOCKED && tasks[t].wait_mutex == m) {
+            tasks[t].wait_mutex = 0;
             tasks[t].state = TASK_READY;
             break;
         }
     }
 }
 
-int kernel_fdc_lock(void) {
-    if (current_task < 0 || current_task >= task_cap)
+static int kmutex_lock(kmutex_t *m) {
+    if (!m || current_task < 0 || current_task >= task_cap)
         return 0;
     for (;;) {
         u32 flags = irq_save_flags();
-        if (fdc_lock_owner < 0 || fdc_lock_owner == current_task) {
-            fdc_lock_owner = current_task;
-            fdc_lock_depth++;
-            fdc_lock_acquires++;
-            if (fdc_trace) {
+        if (m->owner < 0 || m->owner == current_task) {
+            m->owner = current_task;
+            m->depth++;
+            m->acquires++;
+            if (m->trace) {
                 serial_puts(current_task == 0 ? "T0 ACQUIRED\r\n" :
                             "LOCK ACQ pid ");
                 if (current_task != 0)
@@ -2183,17 +2174,17 @@ int kernel_fdc_lock(void) {
             return 1;
         }
         if (current_task == 0) {
-            fdc_lock_contends++;
-            if (fdc_trace) {
+            m->contends++;
+            if (m->trace) {
                 serial_puts("T0 CONTEND owner ");
-                serial_u32(tasks[fdc_lock_owner].pid);
+                serial_u32(tasks[m->owner].pid);
                 serial_puts("\r\n");
             }
         }
-        tasks[current_task].wait_fdc_lock = 1;
+        tasks[current_task].wait_mutex = m;
         tasks[current_task].state = TASK_BLOCKED;
         if (!sched_block_current()) {
-            tasks[current_task].wait_fdc_lock = 0;
+            tasks[current_task].wait_mutex = 0;
             tasks[current_task].state = TASK_READY;
             irq_restore_flags(flags);
             if (current_task == 0) {
@@ -2207,146 +2198,14 @@ int kernel_fdc_lock(void) {
     }
 }
 
-void kernel_fdc_unlock(void) {
-    u32 flags = irq_save_flags();
-    if (fdc_lock_owner == current_task) {
-        if (fdc_lock_depth > 0)
-            fdc_lock_depth--;
-        if (fdc_lock_depth == 0) {
-            if (fdc_trace) {
-                serial_puts("LOCK REL pid ");
-                serial_u32(tasks[current_task].pid);
-                serial_puts("\r\n");
-            }
-            fdc_lock_owner = -1;
-            wake_fdc_lock_waiter();
-        }
-    }
-    irq_restore_flags(flags);
-}
-
-void kernel_fdc_release_owner(int slot) {
-    u32 flags = irq_save_flags();
-    if (fdc_lock_owner == slot) {
-        fdc_lock_owner = -1;
-        fdc_lock_depth = 0;
-        wake_fdc_lock_waiter();
-    }
-    irq_restore_flags(flags);
-}
-
-static int ata_lock_owner = -1;
-static int ata_lock_depth;
-
-static void wake_ata_lock_waiter(void) {
-    for (int t = 0; t < task_cap; t++) {
-        if (tasks[t].state == TASK_BLOCKED && tasks[t].wait_ata_lock) {
-            tasks[t].wait_ata_lock = 0;
-            tasks[t].state = TASK_READY;
-            break;
-        }
-    }
-}
-
-int kernel_ata_lock(void) {
-    if (current_task < 0 || current_task >= task_cap)
-        return 0;
-    for (;;) {
-        u32 flags = irq_save_flags();
-        if (ata_lock_owner < 0 || ata_lock_owner == current_task) {
-            ata_lock_owner = current_task;
-            ata_lock_depth++;
-            irq_restore_flags(flags);
-            return 1;
-        }
-        tasks[current_task].wait_ata_lock = 1;
-        tasks[current_task].state = TASK_BLOCKED;
-        if (!sched_block_current()) {
-            tasks[current_task].wait_ata_lock = 0;
-            tasks[current_task].state = TASK_READY;
-            irq_restore_flags(flags);
-            if (current_task == 0) {
-                __asm__ __volatile__("sti");
-                __asm__ __volatile__("pause");
-                continue;
-            }
-            return 0;
-        }
-        irq_restore_flags(flags);
-    }
-}
-
-void kernel_ata_unlock(void) {
-    u32 flags = irq_save_flags();
-    if (ata_lock_owner == current_task) {
-        if (ata_lock_depth > 0)
-            ata_lock_depth--;
-        if (ata_lock_depth == 0) {
-            ata_lock_owner = -1;
-            wake_ata_lock_waiter();
-        }
-    }
-    irq_restore_flags(flags);
-}
-
-static void kernel_ata_release_owner(int slot) {
-    u32 flags = irq_save_flags();
-    if (ata_lock_owner == slot) {
-        ata_lock_owner = -1;
-        ata_lock_depth = 0;
-        wake_ata_lock_waiter();
-    }
-    irq_restore_flags(flags);
-}
-
-static int net_lock_owner = -1;
-static int net_lock_depth;
-
-static void wake_net_lock_waiter(void) {
-    for (int t = 1; t < task_cap; t++) {
-        if (tasks[t].state == TASK_BLOCKED && tasks[t].wait_net_lock) {
-            tasks[t].wait_net_lock = 0;
-            tasks[t].state = TASK_READY;
-            return;
-        }
-    }
-}
-
-static int kernel_net_lock(void) {
-    if (current_task < 0 || current_task >= task_cap)
-        return 0;
-    for (;;) {
-        u32 flags = irq_save_flags();
-        if (net_lock_owner < 0 || net_lock_owner == current_task) {
-            net_lock_owner = current_task;
-            net_lock_depth++;
-            irq_restore_flags(flags);
-            return 1;
-        }
-        tasks[current_task].wait_net_lock = 1;
-        tasks[current_task].state = TASK_BLOCKED;
-        if (!sched_block_current()) {
-            tasks[current_task].wait_net_lock = 0;
-            tasks[current_task].state = TASK_READY;
-            irq_restore_flags(flags);
-            if (current_task == 0) {
-                __asm__ __volatile__("sti");
-                __asm__ __volatile__("pause");
-                continue;
-            }
-            return 0;
-        }
-        irq_restore_flags(flags);
-    }
-}
-
-static int kernel_net_trylock(void) {
-    if (current_task < 0 || current_task >= task_cap)
+static int kmutex_trylock(kmutex_t *m) {
+    if (!m || current_task < 0 || current_task >= task_cap)
         return 0;
     u32 flags = irq_save_flags();
-    if (net_lock_owner < 0 || net_lock_owner == current_task) {
-        net_lock_owner = current_task;
-        net_lock_depth++;
+    if (m->owner < 0 || m->owner == current_task) {
+        m->owner = current_task;
+        m->depth++;
+        m->acquires++;
         irq_restore_flags(flags);
         return 1;
     }
@@ -2354,28 +2213,56 @@ static int kernel_net_trylock(void) {
     return 0;
 }
 
-static void kernel_net_unlock(void) {
+static void kmutex_unlock(kmutex_t *m) {
+    if (!m)
+        return;
     u32 flags = irq_save_flags();
-    if (net_lock_owner == current_task) {
-        if (net_lock_depth > 0)
-            net_lock_depth--;
-        if (net_lock_depth == 0) {
-            net_lock_owner = -1;
-            wake_net_lock_waiter();
+    if (m->owner == current_task) {
+        if (m->depth > 0)
+            m->depth--;
+        if (m->depth == 0) {
+            if (m->trace) {
+                serial_puts("LOCK REL pid ");
+                serial_u32(tasks[current_task].pid);
+                serial_puts("\r\n");
+            }
+            m->owner = -1;
+            kmutex_wake_waiter(m);
         }
     }
     irq_restore_flags(flags);
 }
 
-static void kernel_net_release_owner(int slot) {
+static void kmutex_release_owner(kmutex_t *m, int slot) {
+    if (!m)
+        return;
     u32 flags = irq_save_flags();
-    if (net_lock_owner == slot) {
-        net_lock_owner = -1;
-        net_lock_depth = 0;
-        wake_net_lock_waiter();
+    if (m->owner == slot) {
+        m->owner = -1;
+        m->depth = 0;
+        kmutex_wake_waiter(m);
     }
     irq_restore_flags(flags);
 }
+
+static void kmutex_release_task_all(int slot) {
+    for (u32 i = 0; i < 3u; i++)
+        kmutex_release_owner(k_all_mutexes[i], slot);
+}
+
+void kernel_fdc_trace(int on) { k_fdc_mtx.trace = on ? 1u : 0u; }
+u32 kernel_fdc_owner(void) { return k_fdc_mtx.owner > 0 ? tasks[k_fdc_mtx.owner].pid : 0; }
+u32 kernel_fdc_contends(void) { return k_fdc_mtx.contends; }
+int kernel_fdc_lock(void) { return kmutex_lock(&k_fdc_mtx); }
+void kernel_fdc_unlock(void) { kmutex_unlock(&k_fdc_mtx); }
+void kernel_fdc_release_owner(int slot) { kmutex_release_owner(&k_fdc_mtx, slot); }
+
+int kernel_ata_lock(void) { return kmutex_lock(&k_ata_mtx); }
+void kernel_ata_unlock(void) { kmutex_unlock(&k_ata_mtx); }
+
+static int kernel_net_lock(void) { return kmutex_lock(&k_net_mtx); }
+static int kernel_net_trylock(void) { return kmutex_trylock(&k_net_mtx); }
+static void kernel_net_unlock(void) { kmutex_unlock(&k_net_mtx); }
 
 void kernel_net_idle(void) {
     u32 flags = irq_save_flags();
@@ -3094,9 +2981,7 @@ static void __attribute__((unused)) task_clear_all(void) {
         tasks[t].sig_ignored = 0;
         tasks[t].wait_kbd = 0;
         tasks[t].wait_fdc = 0;
-        tasks[t].wait_fdc_lock = 0;
-        tasks[t].wait_ata_lock = 0;
-        tasks[t].wait_net_lock = 0;
+        tasks[t].wait_mutex = 0;
         tasks[t].kesp = 0;
         tasks[t].tf = 0;
         tasks[t].shared_ro = 0;
@@ -3506,9 +3391,7 @@ static int task_create(const char *name, const u8 *src, const u8 *end) {
     tasks[slot].sig_ignored = 0;
     tasks[slot].wait_kbd = 0;
     tasks[slot].wait_fdc = 0;
-    tasks[slot].wait_fdc_lock = 0;
-    tasks[slot].wait_ata_lock = 0;
-    tasks[slot].wait_net_lock = 0;
+    tasks[slot].wait_mutex = 0;
     fpu_task_default(tasks[slot].fpu);
     task_set_name(slot, name);
     last_created_slot = slot;
@@ -3709,9 +3592,7 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
     tasks[slot].sig_ignored = 0;
     tasks[slot].wait_kbd = 0;
     tasks[slot].wait_fdc = 0;
-    tasks[slot].wait_fdc_lock = 0;
-    tasks[slot].wait_ata_lock = 0;
-    tasks[slot].wait_net_lock = 0;
+    tasks[slot].wait_mutex = 0;
     fpu_task_default(tasks[slot].fpu);
     for (int f = 0; f < MAX_FDS; f++)
         tasks[slot].fds[f].used = 0;
@@ -3889,10 +3770,8 @@ static void task_free_frames(int slot) {
         fs_sync_owner = -1;
         fs_snapshot_busy = 0;
     }
-    kernel_fdc_release_owner(slot);
-    kernel_ata_release_owner(slot);
-    kernel_net_release_owner(slot);
-    if (ata_lock_owner < 0 && fat32_mounted() && tasks[slot].fds) {
+    kmutex_release_task_all(slot);
+    if (k_ata_mtx.owner < 0 && fat32_mounted() && tasks[slot].fds) {
         for (int f = 0; f < MAX_FDS; f++) {
             if (tasks[slot].fds[f].used && tasks[slot].fds[f].kind == 2 &&
                 tasks[slot].fds[f].fat.dirty)
@@ -4404,7 +4283,7 @@ int task_signal_pid(u32 pid, u8 sig) {
         tasks[t].sleep_until = 0;
         tasks[t].wait_kbd = 0;
         tasks[t].wait_fdc = 0;
-        tasks[t].wait_fdc_lock = 0;
+        tasks[t].wait_mutex = 0;
         tasks[t].waiting_pid = WAIT_NONE;
         tasks[t].wait_pipe = 0;
         tasks[t].wait_pipe_write = 0;
@@ -4608,8 +4487,8 @@ int task_bg_pid(u32 pid) {
                     tasks[t].state = TASK_READY;
                 }
             }
-        } else if (tasks[t].wait_fdc_lock) {
-            tasks[t].wait_fdc_lock = 0;
+        } else if (tasks[t].wait_mutex) {
+            tasks[t].wait_mutex = 0;
             tasks[t].state = TASK_READY;
         } else if (tasks[t].wait_fdc) {
             tasks[t].wait_fdc = 0;
@@ -7556,6 +7435,37 @@ static int user_str_ok(u32 ptr, u32 max) {
     return 0;
 }
 
+static int copy_from_user(void *kdst, u32 usrc, u32 len) {
+    if (len == 0u)
+        return 1;
+    if (!kdst || !user_ptr_ok(usrc, len))
+        return 0;
+    const u8 *s = (const u8 *)usrc;
+    u8 *d = (u8 *)kdst;
+    for (u32 i = 0; i < len; i++)
+        d[i] = s[i];
+    return 1;
+}
+
+static int copy_to_user(u32 udst, const void *ksrc, u32 len) {
+    if (len == 0u)
+        return 1;
+    if (!ksrc || !user_ptr_writable(udst, len))
+        return 0;
+    const u8 *s = (const u8 *)ksrc;
+    u8 *d = (u8 *)udst;
+    for (u32 i = 0; i < len; i++)
+        d[i] = s[i];
+    return 1;
+}
+
+static int copy_str_from_user(char *kdst, u32 cap, u32 usrc) {
+    if (!kdst || cap == 0u || !user_str_ok(usrc, cap))
+        return 0;
+    copy_cstr((const char *)usrc, kdst, cap);
+    return 1;
+}
+
 struct user_netinfo {
     u32 present;
     u32 link_up;
@@ -7584,6 +7494,945 @@ struct user_udp_req {
 static u8 k_net_tx[1408];
 static u8 k_net_rx[1408];
 
+typedef void (*syscall_fn_t)(u32 arg, u32 frame);
+
+static void sys_print(u32 arg, u32 frame) {
+    (void)frame;
+    int cid = current_console_id();
+    if (user_str_ok(arg, 4096)) {
+        if (scheduler_active && current_task > 0 && current_task < task_cap &&
+            tasks[current_task].stdio_out_pipe != 0) {
+            const char *s = (const char *)arg;
+            u32 len = 0;
+            while (len < 4096 && s[len])
+                len++;
+            int pid_ = (int)tasks[current_task].stdio_out_pipe - 1;
+            u32 sent = 0;
+            while (sent < len) {
+                int w = pipe_block_op(pid_, 1, (u8 *)s + sent, len - sent);
+                if (w <= 0)
+                    break;
+                sent += (u32)w;
+            }
+        } else {
+            gui_sys_print_console(cid, (const char *)arg);
+        }
+    }
+}
+
+static void sys_exit_now(u32 arg, u32 frame) {
+    (void)arg; (void)frame;
+    if (scheduler_active) {
+        gui_sys_print("[task] exit; scheduler.\n");
+        task_exit(0);
+    }
+    gui_sys_print("[ring3] exit syscall; returning to GUI.\n");
+    user_exit_to_kernel();
+}
+
+static void sys_yield_now(u32 arg, u32 frame) {
+    (void)arg;
+    if (scheduler_active)
+        task_yield(frame);
+    else
+        gui_sys_print("[ring3] yield ignored.\n");
+}
+
+static void sys_write_console(u32 arg, u32 frame) {
+    (void)arg;
+    u32 ptr = SYS_ARG1(frame);
+    u32 len = SYS_ARG2(frame);
+    int ok = user_ptr_ok(ptr, len) && len <= BIG_HEAP_SIZE;
+    if (ok) {
+        if (scheduler_active && current_task > 0 && current_task < task_cap &&
+            tasks[current_task].stdio_out_pipe != 0) {
+            int pid_ = (int)tasks[current_task].stdio_out_pipe - 1;
+            u32 sent = 0;
+            while (sent < len) {
+                int w = pipe_block_op(pid_, 1, (u8 *)ptr + sent, len - sent);
+                if (w <= 0) {
+                    ok = 0;
+                    break;
+                }
+                sent += (u32)w;
+            }
+        } else {
+            gui_sys_write_console(current_console_id(), (const char *)ptr, len);
+        }
+    }
+    SYS_RET(frame) = ok ? len : 0xFFFFFFFFu;
+}
+
+static void sys_getchar(u32 arg, u32 frame) {
+    (void)arg;
+    SYS_RET(frame) = (u32)module_getchar();
+}
+
+static void sys_ticks_ms(u32 arg, u32 frame) {
+    (void)arg;
+    SYS_RET(frame) = ticks * 10;
+}
+
+static void sys_load_file(u32 arg, u32 frame) {
+    (void)arg;
+    u32 name = SYS_ARG1(frame);
+    u32 dst = SYS_ARG2(frame);
+    u32 max = SYS_ARG3(frame);
+    u32 size = 0;
+    char kpath[256];
+    if (copy_str_from_user(kpath, sizeof(kpath), name) &&
+        max <= BIG_HEAP_SIZE && user_ptr_writable(dst, max)) {
+        __asm__ __volatile__("sti");
+        int ok = fs_load_file_to_raw(kpath, (u8 *)dst, max, &size);
+        __asm__ __volatile__("cli");
+        SYS_RET(frame) = ok ? size : 0;
+    } else {
+        SYS_RET(frame) = 0;
+    }
+}
+
+static void sys_spawn_user(u32 arg, u32 frame) {
+    (void)arg;
+    u32 name = SYS_ARG1(frame);
+    int pid = 0;
+    if (user_str_ok(name, 256))
+        pid = task_spawn_user((const char *)name);
+    SYS_RET(frame) = (u32)pid;
+}
+
+static void sys_wait(u32 arg, u32 frame) {
+    (void)arg;
+    int r = task_wait_block(SYS_ARG1(frame), SYS_ARG2(frame) != 0, frame);
+    if (r < 0)
+        SYS_RET(frame) = 0xFFFFFFFFu;
+}
+
+static void sys_sleep(u32 arg, u32 frame) {
+    (void)arg;
+    task_sleep_block(SYS_ARG1(frame), frame);
+}
+
+static void sys_exit_code(u32 arg, u32 frame) {
+    (void)arg;
+    if (scheduler_active)
+        task_exit(SYS_ARG1(frame));
+    user_exit_to_kernel();
+}
+
+static void sys_fd_open(u32 arg, u32 frame) {
+    (void)arg;
+    u32 name = SYS_ARG1(frame);
+    int fd = -1;
+    if (user_str_ok(name, 256))
+        fd = fd_open((const char *)name);
+    SYS_RET(frame) = (u32)fd;
+}
+
+static void sys_fd_read(u32 arg, u32 frame) {
+    (void)arg;
+    u32 fd = SYS_ARG1(frame);
+    u32 buf = SYS_ARG2(frame);
+    u32 len = SYS_ARG3(frame);
+    int r = -1;
+    if (len <= 0x10000 && user_ptr_writable(buf, len))
+        r = fd_read((int)fd, (u8 *)buf, len);
+    SYS_RET(frame) = (u32)r;
+}
+
+static void sys_fd_close(u32 arg, u32 frame) {
+    (void)arg;
+    SYS_RET(frame) = (u32)fd_close((int)SYS_ARG1(frame));
+}
+
+static void sys_fd_seek(u32 arg, u32 frame) {
+    (void)arg;
+    SYS_RET(frame) = (u32)fd_seek((int)SYS_ARG1(frame),
+                                  (int)SYS_ARG2(frame),
+                                  (int)SYS_ARG3(frame));
+}
+
+static void sys_fd_open_ex(u32 arg, u32 frame) {
+    (void)arg;
+    u32 name = SYS_ARG1(frame);
+    u32 flags = SYS_ARG2(frame);
+    int fd = -1;
+    if (user_str_ok(name, 256))
+        fd = fd_open_ex((const char *)name, flags);
+    SYS_RET(frame) = (u32)fd;
+}
+
+static void sys_fd_write(u32 arg, u32 frame) {
+    (void)arg;
+    u32 fd = SYS_ARG1(frame);
+    u32 buf = SYS_ARG2(frame);
+    u32 len = SYS_ARG3(frame);
+    int r = -1;
+    if (len <= 0x10000 && user_ptr_ok(buf, len))
+        r = fd_write((int)fd, (const u8 *)buf, len);
+    SYS_RET(frame) = (u32)r;
+}
+
+static void sys_fd_unlink(u32 arg, u32 frame) {
+    (void)arg;
+    u32 name = SYS_ARG1(frame);
+    int r = -1;
+    if (user_str_ok(name, 256))
+        r = fd_unlink((const char *)name);
+    SYS_RET(frame) = (u32)r;
+}
+
+static void sys_spawn_args(u32 arg, u32 frame) {
+    (void)arg;
+    u32 name = SYS_ARG1(frame);
+    u32 argv = SYS_ARG2(frame);
+    u32 argc = SYS_ARG3(frame);
+    int pid = 0;
+    if (user_str_ok(name, 256) && argc <= 32 &&
+        user_ptr_ok(argv, argc * 4))
+        pid = task_spawn_args((const char *)name, argv, argc);
+    SYS_RET(frame) = (u32)pid;
+}
+
+static void sys_brk_call(u32 arg, u32 frame) {
+    (void)arg;
+    SYS_RET(frame) = task_brk(SYS_ARG1(frame));
+}
+
+static void sys_stat_call(u32 arg, u32 frame) {
+    (void)arg;
+    u32 name = SYS_ARG1(frame);
+    u32 out = SYS_ARG2(frame);
+    int r = -1;
+    if (user_str_ok(name, 256) &&
+        user_ptr_writable(out, sizeof(struct user_stat)))
+        r = sys_stat((const char *)name, (struct user_stat *)out);
+    SYS_RET(frame) = (u32)r;
+}
+
+static void sys_readdir_call(u32 arg, u32 frame) {
+    (void)arg;
+    u32 index = SYS_ARG1(frame);
+    u32 out = SYS_ARG2(frame);
+    int r = 0;
+    if (user_ptr_writable(out, sizeof(struct user_dirent)))
+        r = sys_readdir(index, (struct user_dirent *)out);
+    SYS_RET(frame) = (u32)r;
+}
+
+static void sys_sync_call(u32 arg, u32 frame) {
+    (void)arg;
+    __asm__ __volatile__("sti");
+    int r = savefs_sync();
+    if (fat32_mounted() && kernel_ata_lock()) {
+        if (!fat32_flush())
+            r = 0;
+        kernel_ata_unlock();
+    }
+    __asm__ __volatile__("cli");
+    SYS_RET(frame) = r ? 0 : 0xFFFFFFFFu;
+}
+
+static void sys_sysinfo_call(u32 arg, u32 frame) {
+    (void)arg;
+    u32 out = SYS_ARG1(frame);
+    struct user_sysinfo si;
+    u32 ntasks = 0;
+    for (int i = 0; i < task_cap; i++)
+        if (tasks[i].state != TASK_FREE && tasks[i].state != TASK_DONE)
+            ntasks++;
+    si.ticks = ticks;
+    si.uptime_s = ticks / 100;
+    si.free_frames = kernel_free_frames();
+    si.total_frames = kernel_total_frames();
+    si.heap_used = heap_used;
+    si.tasks = ntasks;
+    si.last_module_ticks = user_module_last_ticks;
+    SYS_RET(frame) = copy_to_user(out, &si, sizeof(si)) ? 0u : 0xFFFFFFFFu;
+}
+
+static void sys_canvas(u32 arg, u32 frame) {
+    (void)arg;
+    u32 op = SYS_ARG1(frame);
+    u32 title = SYS_ARG2(frame);
+    if (op == 0) {
+        gui_canvas_close();
+        SYS_RET(frame) = 0;
+    } else if (op == 1) {
+        SYS_RET(frame) = user_str_ok(title, 64)
+            ? (u32)gui_canvas_open((const char *)title) : 0xFFFFFFFFu;
+    } else if (op == 2) {
+        SYS_RET(frame) = ((u32)gui_canvas_w() << 16) | (u32)gui_canvas_h();
+    } else if (op == 3) {
+        SYS_RET(frame) = ((u32)scr_w << 16) | (u32)scr_h;
+    } else if (op == 4) {
+        SYS_RET(frame) = vbe_phys_base;
+    } else if (op == 5) {
+        SYS_RET(frame) = (user_module_cold_ticks << 16) |
+                         (user_module_warm_ticks & 0xFFFFu);
+    } else if (op == 6) {
+        gui_canvas_batch((int)title);
+        SYS_RET(frame) = 0;
+    } else if (op == 7) {
+        gui_canvas_present();
+        SYS_RET(frame) = 0;
+    } else if (op == 8) {
+        gui_canvas_capture((int)title);
+        SYS_RET(frame) = 0;
+    } else if (op == 9) {
+        struct gui_canvas_cfg cfg;
+        SYS_RET(frame) = copy_from_user(&cfg, title, sizeof(cfg))
+            ? (u32)gui_canvas_config(&cfg) : 0xFFFFFFFFu;
+    } else if (op == 10) {
+        SYS_RET(frame) = user_str_ok(title, 64)
+            ? (u32)gui_canvas_set_title((const char *)title) : 0xFFFFFFFFu;
+    } else if (op == 11) {
+        struct clip_req { const char *buf; u32 len; } req;
+        if (copy_from_user(&req, title, sizeof(req)) &&
+            req.len <= 4096u && (!req.len || user_ptr_ok((u32)req.buf, req.len)))
+            SYS_RET(frame) = (u32)gui_clip_set(req.buf, req.len);
+        else
+            SYS_RET(frame) = 0xFFFFFFFFu;
+    } else if (op == 12) {
+        struct clip_get_req { char *buf; u32 max; } req;
+        if (copy_from_user(&req, title, sizeof(req)) &&
+            req.max <= 4096u && (!req.max || user_ptr_writable((u32)req.buf, req.max)))
+            SYS_RET(frame) = (u32)gui_clip_get(req.buf, req.max);
+        else
+            SYS_RET(frame) = 0xFFFFFFFFu;
+    } else {
+        SYS_RET(frame) = 0xFFFFFFFFu;
+    }
+}
+
+static void sys_canvas_cmd(u32 arg, u32 frame) {
+    (void)arg;
+    u32 ptr = SYS_ARG1(frame);
+    struct gui_canvas_cmd cmd;
+    if (copy_from_user(&cmd, ptr, sizeof(cmd))) {
+        int r = -1;
+        if (cmd.text && user_ptr_ok((u32)cmd.text, cmd.len))
+            r = gui_canvas_cmd(&cmd);
+        else if (!cmd.text && cmd.op != 4)
+            r = gui_canvas_cmd(&cmd);
+        SYS_RET(frame) = (u32)r;
+    } else {
+        SYS_RET(frame) = 0xFFFFFFFFu;
+    }
+}
+
+static void sys_canvas_event(u32 arg, u32 frame) {
+    (void)arg;
+    u32 out = SYS_ARG1(frame);
+    int r = 0;
+    if (user_ptr_writable(out, sizeof(struct user_canvas_event))) {
+        struct gui_canvas_event ev;
+        if (gui_canvas_event(&ev)) {
+            struct user_canvas_event ue;
+            ue.type = ev.type;
+            ue.x = ev.x;
+            ue.y = ev.y;
+            ue.buttons = ev.buttons;
+            ue.key = ev.key;
+            ue.closed = ev.closed;
+            ue.width = ev.width;
+            ue.height = ev.height;
+            r = copy_to_user(out, &ue, sizeof(ue)) ? 1 : 0;
+        }
+    }
+    SYS_RET(frame) = (u32)r;
+}
+
+static void sys_hw_io(u32 arg, u32 frame) {
+    (void)arg;
+    u32 op = SYS_ARG1(frame);
+    u32 a = SYS_ARG2(frame);
+    u32 b = SYS_ARG3(frame);
+    if (op == 0) {
+        if (a < 20000 && b < 5000)
+            pc_beep(a, b);
+        SYS_RET(frame) = 0;
+    } else if (op == 1) {
+        if (b <= 65536 && user_ptr_ok(a, b)) {
+            for (u32 i = 0; i < b; i++)
+                serial_putc((char)((const u8 *)a)[i]);
+            SYS_RET(frame) = b;
+        } else {
+            SYS_RET(frame) = 0;
+        }
+    } else if (op == 2) {
+        if (b <= 65536 && user_ptr_writable(a, b)) {
+            u32 n = 0;
+            while (n < b && (inb(COM1 + 5) & 1))
+                ((u8 *)a)[n++] = inb(COM1);
+            SYS_RET(frame) = n;
+        } else {
+            SYS_RET(frame) = 0;
+        }
+    } else {
+        SYS_RET(frame) = 0;
+    }
+}
+
+static void sys_poll_ctrl_c(u32 arg, u32 frame) {
+    (void)arg;
+    int found = 0;
+    if (current_task > 0 && current_task < task_cap &&
+        (tasks[current_task].sig_pending & SIGINT)) {
+        tasks[current_task].sig_pending &= (u8)~SIGINT;
+        found = 1;
+    }
+    int cid = current_console_id();
+    if (cid < 0 || cid >= kbd_console_count)
+        cid = 0;
+    u16 t = kbd_tail[cid];
+    while (t != kbd_head[cid]) {
+        if ((u8)(kbd_buf[cid][t] & 0xFFu) == 3) {
+            kbd_tail[cid] = (u16)((t + 1u) & KBD_BUF_MASK);
+            found = 1;
+            break;
+        }
+        t = (u16)((t + 1u) & KBD_BUF_MASK);
+    }
+    SYS_RET(frame) = (u32)found;
+}
+
+static void sys_req_py(u32 arg, u32 frame) {
+    (void)arg;
+    u32 name = SYS_ARG1(frame);
+    if (user_str_ok(name, 64)) {
+        gui_request_py((const char *)name);
+        SYS_RET(frame) = 0;
+    } else {
+        SYS_RET(frame) = 0xFFFFFFFFu;
+    }
+}
+
+static void sys_poll_key(u32 arg, u32 frame) {
+    (void)arg;
+    if (scheduler_active && current_task > 0 && current_task < task_cap &&
+        tasks[current_task].stdio_in_pipe != 0) {
+        u8 b = 0;
+        int r = pipe_read((int)tasks[current_task].stdio_in_pipe - 1, &b, 1);
+        SYS_RET(frame) = (r == 1) ? (u32)b : 0xFFFFFFFFu;
+    } else if (scheduler_active && current_task > 0 && current_task < task_cap &&
+               tasks[current_task].bg) {
+        SYS_RET(frame) = 0xFFFFFFFFu;
+    } else {
+        int cid = current_console_id();
+        if (cid < 0 || cid >= kbd_console_count)
+            cid = 0;
+        if (kbd_tail[cid] == kbd_head[cid]) {
+            SYS_RET(frame) = 0xFFFFFFFFu;
+        } else {
+            u8 ch = (u8)(kbd_buf[cid][kbd_tail[cid]] & 0xFFu);
+            kbd_tail[cid] = (u16)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
+            SYS_RET(frame) = ch;
+        }
+    }
+}
+
+static void sys_task_list(u32 arg, u32 frame) {
+    (void)arg;
+    u32 out = SYS_ARG1(frame);
+    u32 max = SYS_ARG2(frame);
+    if (max > 16)
+        max = 16;
+    if (user_ptr_writable(out, max * sizeof(struct user_taskinfo))) {
+        int n = 0;
+        for (u32 i = 0; i < max; i++) {
+            u32 pid, state, pages;
+            int con;
+            char name[16];
+            if (!kernel_task_snapshot((int)i, &pid, &con, &state, &pages, name))
+                break;
+            struct user_taskinfo ti;
+            ti.pid = pid;
+            ti.state = state;
+            ti.pages = pages;
+            ti.console = (u32)con;
+            for (int j = 0; j < 16; j++)
+                ti.name[j] = name[j];
+            (void)copy_to_user(out + i * sizeof(ti), &ti, sizeof(ti));
+            n++;
+        }
+        SYS_RET(frame) = (u32)n;
+    } else {
+        SYS_RET(frame) = 0;
+    }
+}
+
+static void sys_pipe_call(u32 arg, u32 frame) {
+    (void)arg;
+    u32 a1 = SYS_ARG1(frame);
+    u32 a2 = SYS_ARG2(frame);
+    u32 a3 = SYS_ARG3(frame);
+    int id = (int)(a1 >> 8);
+    int op = (int)(a1 & 0xFF);
+    int r = -1;
+    if (op == 0) {
+        r = pipe_reset(id);
+    } else if (op == 1) {
+        if (a3 <= 4096 && user_ptr_ok(a2, a3)) {
+            if (current_task > 0 && current_task < task_cap &&
+                id >= 0 && id < NPIPES)
+                tasks[current_task].pipe_w_id = (u8)(id + 1);
+            r = pipe_block_op(id, 1, (u8 *)a2, a3);
+        }
+    } else if (op == 2) {
+        if (a3 <= 4096 && user_ptr_writable(a2, a3)) {
+            if (current_task > 0 && current_task < task_cap &&
+                id >= 0 && id < NPIPES)
+                tasks[current_task].pipe_r_id = (u8)(id + 1);
+            r = pipe_block_op(id, 0, (u8 *)a2, a3);
+        }
+    } else if (op == 3) {
+        if (id >= 0 && id < NPIPES) {
+            if (current_task > 0 && current_task < task_cap &&
+                tasks[current_task].pipe_w_id == (u8)(id + 1))
+                tasks[current_task].pipe_w_id = 0;
+            pipe_close_write(id);
+        }
+        r = 0;
+    } else if (op == 4) {
+        if (id >= 0 && id < NPIPES) {
+            if (current_task > 0 && current_task < task_cap &&
+                tasks[current_task].pipe_r_id == (u8)(id + 1))
+                tasks[current_task].pipe_r_id = 0;
+            pipe_close_read(id);
+        }
+        r = 0;
+    }
+    SYS_RET(frame) = (u32)r;
+}
+
+static void sys_sig_call(u32 arg, u32 frame) {
+    (void)arg;
+    u32 op = SYS_ARG1(frame);
+    u32 mask = SYS_ARG2(frame);
+    if (current_task > 0 && current_task < task_cap) {
+        if (op == 0) {
+            tasks[current_task].sig_ignored |= mask;
+            SYS_RET(frame) = 0;
+        } else if (op == 1) {
+            u32 p = tasks[current_task].sig_pending &
+                    ~tasks[current_task].sig_ignored;
+            tasks[current_task].sig_pending &= (u8)~p;
+            SYS_RET(frame) = p;
+        } else {
+            SYS_RET(frame) = 0;
+        }
+    } else {
+        SYS_RET(frame) = 0;
+    }
+}
+
+static void sys_fdc_wait_call(u32 arg, u32 frame) {
+    (void)arg;
+    __asm__ __volatile__("sti");
+    int r = kernel_fdc_wait((int)SYS_ARG1(frame));
+    __asm__ __volatile__("cli");
+    SYS_RET(frame) = (u32)r;
+}
+
+static void sys_fdc_lock_wait_call(u32 arg, u32 frame) {
+    (void)arg;
+    __asm__ __volatile__("sti");
+    int locked = kernel_fdc_lock();
+    int waited = 0;
+    if (locked) {
+        waited = kernel_fdc_wait((int)SYS_ARG1(frame));
+        kernel_fdc_unlock();
+    }
+    __asm__ __volatile__("cli");
+    SYS_RET(frame) = (u32)(locked ? waited : 0);
+}
+
+static void sys_proc_ctl(u32 arg, u32 frame) {
+    (void)arg;
+    u32 op = SYS_ARG1(frame);
+    u32 a1 = SYS_ARG2(frame);
+    int r = 0;
+    if (op == 0) {
+        r = task_kill_pid(a1) ? 1 : 0;
+    } else if (op == 1) {
+        r = task_stop_pid(a1) ? 1 : 0;
+    } else if (op == 2) {
+        r = task_bg_pid(a1);
+    } else if (op == 3) {
+        r = (current_task > 0 && current_task < task_cap)
+                ? (int)tasks[current_task].pid : 0;
+    } else if (op == 4) {
+        r = (current_task > 0 && current_task < task_cap)
+                ? (int)tasks[current_task].console_id : 0;
+    }
+    SYS_RET(frame) = (u32)r;
+}
+
+static void sys_sys_ctl(u32 arg, u32 frame) {
+    (void)arg;
+    u32 op = SYS_ARG1(frame);
+    u32 a1 = SYS_ARG2(frame);
+    int r = 0;
+    if (op == 0) {
+        r = (int)MINIOS_ABI_VERSION;
+    } else if (op == 1) {
+        __asm__ __volatile__("sti");
+        machine_reboot();
+    } else if (op == 2) {
+        __asm__ __volatile__("sti");
+        machine_halt();
+    } else if (op == 8) {
+        machine_shutdown();
+    } else if (op == 9) {
+        extern int gui_get_desktop_theme(void);
+        r = gui_get_desktop_theme();
+    } else if (op == 10) {
+        struct kernel_rtc rtc;
+        memset(&rtc, 0, sizeof(rtc));
+        kernel_rtc_read(&rtc);
+        r = copy_to_user(a1, &rtc, sizeof(rtc)) ? 0 : -1;
+    } else if (op == 3) {
+        gui_theme((int)a1);
+        r = 0;
+    } else if (op == 4) {
+        gui_open_syswin((int)a1);
+        r = 0;
+    } else if (op == 5) {
+        r = gui_console_new();
+    } else if (op == 6) {
+        r = gui_console_size(current_console_id());
+    } else if (op == 7) {
+        char kcmd[256];
+        if (copy_str_from_user(kcmd, sizeof(kcmd), a1)) {
+            int cid = current_console_id();
+            __asm__ __volatile__("sti");
+            r = gui_kdiag(cid, kcmd);
+            __asm__ __volatile__("cli");
+        } else {
+            r = -1;
+        }
+    } else {
+        r = -1;
+    }
+    SYS_RET(frame) = (u32)r;
+}
+
+static void sys_spawn_ex(u32 arg, u32 frame) {
+    (void)arg;
+    u32 reqp = SYS_ARG1(frame);
+    int pid = 0;
+    struct minios_spawn_req req;
+    if (copy_from_user(&req, reqp, sizeof(req))) {
+        int valid = req.name && (req.flags & ~1u) == 0 && req.argc <= 32 &&
+                    user_str_ok((u32)req.name, 256) &&
+                    (req.argc == 0 ||
+                     user_ptr_ok((u32)req.argv, req.argc * 4));
+        for (u32 i = 0; valid && i < req.argc; i++) {
+            if (!user_str_ok(((const u32 *)req.argv)[i], 256))
+                valid = 0;
+        }
+        if (valid) {
+            int child = -1;
+            if (name_is_py((const char *)req.name)) {
+                u32 size = 0;
+                if (stage_module_for_spawn("MPY.BIN", &size) && size > 0) {
+                    int big;
+                    u32 sb = BIG_USER_STACK;
+                    u32 st = BIG_USER_STACK + BIG_STACK_SIZE;
+                    child = task_create_staged("MPY.BIN", size, &big, &sb, &st);
+                    if (child >= 0) {
+                        const char *av[34];
+                        av[0] = "py";
+                        av[1] = (const char *)req.name;
+                        for (u32 i = 0; i < req.argc; i++)
+                            av[2 + i] = (const char *)((const u32 *)req.argv)[i];
+                        if (!build_args_on_stack(child, 2 + req.argc, av, sb, st)) {
+                            tasks[child].state = TASK_FREE;
+                            task_free_frames(child);
+                            child = -1;
+                        } else {
+                            pid = (int)tasks[child].pid;
+                        }
+                    }
+                }
+            } else {
+                pid = task_spawn_args((const char *)req.name,
+                                      (u32)req.argv, req.argc);
+                child = last_created_slot;
+            }
+            if (pid > 0 && child > 0 && child < task_cap) {
+                int cur = (current_task > 0 && current_task < task_cap)
+                              ? current_task : 0;
+                tasks[child].parent_pid = tasks[cur].pid;
+                tasks[child].bg = (req.flags & 1u) ? 1 : 0;
+                if (req.console_id >= 0 &&
+                    req.console_id < kbd_console_count)
+                    tasks[child].console_id = (u8)req.console_id;
+                else
+                    tasks[child].console_id =
+                        (tasks[cur].console_id < kbd_console_count)
+                            ? tasks[cur].console_id : 0u;
+                if (req.pipe_in >= 0 && req.pipe_in < NPIPES &&
+                    pipes[req.pipe_in].used) {
+                    tasks[child].pipe_r_id = (u8)(req.pipe_in + 1);
+                    tasks[child].stdio_in_pipe = (u8)(req.pipe_in + 1);
+                }
+                if (req.pipe_out >= 0 && req.pipe_out < NPIPES &&
+                    pipes[req.pipe_out].used) {
+                    tasks[child].pipe_w_id = (u8)(req.pipe_out + 1);
+                    tasks[child].stdio_out_pipe = (u8)(req.pipe_out + 1);
+                }
+            }
+        }
+    }
+    SYS_RET(frame) = (u32)pid;
+}
+
+static void sys_rename_call(u32 arg, u32 frame) {
+    (void)arg;
+    u32 oldp = SYS_ARG1(frame);
+    u32 newp = SYS_ARG2(frame);
+    int r = -1;
+    if (user_str_ok(oldp, 256) && user_str_ok(newp, 256))
+        r = fd_rename((const char *)oldp, (const char *)newp);
+    SYS_RET(frame) = (u32)r;
+}
+
+static void sys_mkdir_call(u32 arg, u32 frame) {
+    (void)arg;
+    char kpath[256];
+    int r = -1;
+    if (copy_str_from_user(kpath, sizeof(kpath), SYS_ARG1(frame)) &&
+        is_hd_path(kpath)) {
+        __asm__ __volatile__("sti");
+        if (kernel_ata_lock()) {
+            r = fat32_mkdir(kpath);
+            kernel_ata_unlock();
+        }
+        __asm__ __volatile__("cli");
+    }
+    SYS_RET(frame) = (u32)r;
+}
+
+static void sys_rmdir_call(u32 arg, u32 frame) {
+    (void)arg;
+    char kpath[256];
+    int r = -1;
+    if (copy_str_from_user(kpath, sizeof(kpath), SYS_ARG1(frame)) &&
+        is_hd_path(kpath)) {
+        __asm__ __volatile__("sti");
+        if (kernel_ata_lock()) {
+            r = fat32_rmdir(kpath);
+            kernel_ata_unlock();
+        }
+        __asm__ __volatile__("cli");
+    }
+    SYS_RET(frame) = (u32)r;
+}
+
+static void sys_readdir_path(u32 arg, u32 frame) {
+    (void)arg;
+    u32 p = SYS_ARG1(frame);
+    u32 index = SYS_ARG2(frame);
+    u32 out = SYS_ARG3(frame);
+    int r = 0;
+    if ((p == 0 || user_str_ok(p, 256)) &&
+        user_ptr_writable(out, sizeof(struct user_dirent))) {
+        char kpath[256];
+        if (p == 0)
+            kpath[0] = 0;
+        else
+            copy_cstr((const char *)p, kpath, sizeof(kpath));
+        struct user_dirent de;
+        memset(&de, 0, sizeof(de));
+        if (is_hd_path(kpath)) {
+            __asm__ __volatile__("sti");
+            if (kernel_ata_lock()) {
+                unsigned int sz = 0, kind = 0;
+                if (fat32_readdir(kpath, index, de.name, sizeof(de.name), &sz, &kind)) {
+                    de.size = sz;
+                    de.kind = kind;
+                    r = 1;
+                }
+                kernel_ata_unlock();
+            }
+            __asm__ __volatile__("cli");
+        } else {
+            const char *cp = strip_c_drive(kpath);
+            if (cp[0] == 0)
+                r = sys_readdir(index, &de);
+        }
+        if (r > 0 && !copy_to_user(out, &de, sizeof(de)))
+            r = 0;
+    }
+    SYS_RET(frame) = (u32)r;
+}
+
+static void sys_disk_info(u32 arg, u32 frame) {
+    (void)arg;
+    u32 out = SYS_ARG1(frame);
+    struct user_diskinfo di;
+    memset(&di, 0, sizeof(di));
+    struct blk_info bi;
+    blk_get_info(&bi);
+    di.present = bi.present;
+    di.total_sectors = bi.sectors;
+    copy_cstr(bi.model, di.model, sizeof(di.model));
+    if (fat32_mounted()) {
+        di.mounted = 1u;
+        struct fat32_statfs fs;
+        __asm__ __volatile__("sti");
+        int locked = kernel_ata_lock();
+        if (locked && fat32_statfs(&fs) == 0) {
+            di.total_kb = fs.total_kb;
+            di.free_kb = fs.free_kb;
+            di.cluster_bytes = fs.cluster_bytes;
+            copy_cstr(fs.label, di.label, sizeof(di.label));
+        }
+        if (locked)
+            kernel_ata_unlock();
+        __asm__ __volatile__("cli");
+    }
+    SYS_RET(frame) = copy_to_user(out, &di, sizeof(di)) ? 0u : 0xFFFFFFFFu;
+}
+
+static void sys_net(u32 arg, u32 frame) {
+    (void)arg;
+    u32 op = SYS_ARG1(frame);
+    if (op == 0) {
+        u32 out = SYS_ARG2(frame);
+        struct net_info ni;
+        struct user_netinfo ui;
+        net_get_info(&ni);
+        ui.present = ni.present;
+        ui.link_up = ni.link_up;
+        ui.ip = ni.ip;
+        ui.gateway = ni.gateway;
+        ui.netmask = ni.netmask;
+        ui.tx_pkts = ni.tx_pkts;
+        ui.rx_pkts = ni.rx_pkts;
+        for (u32 i = 0; i < 6; i++)
+            ui.mac[i] = ni.mac[i];
+        ui.pad[0] = 0;
+        ui.pad[1] = 0;
+        ui.reserved = 0u;
+        SYS_RET(frame) = copy_to_user(out, &ui, sizeof(ui)) ? 0u : 0xFFFFFFFFu;
+    } else if (op == 1) {
+        u32 dst_ip = SYS_ARG2(frame);
+        u32 timeout_ms = SYS_ARG3(frame);
+        unsigned int rtt = 0;
+        int ok;
+        if (timeout_ms == 0u)
+            timeout_ms = 2000u;
+        if (timeout_ms > 10000u)
+            timeout_ms = 10000u;
+        if (!kernel_net_lock()) {
+            SYS_RET(frame) = 0xFFFFFFFFu;
+        } else {
+            __asm__ __volatile__("sti");
+            ok = net_ping(dst_ip, timeout_ms, &rtt);
+            __asm__ __volatile__("cli");
+            kernel_net_unlock();
+            SYS_RET(frame) = ok ? rtt : 0xFFFFFFFFu;
+        }
+    } else if (op == 2) {
+        u32 cfg[3];
+        if (copy_from_user(cfg, SYS_ARG2(frame), sizeof(cfg)) && kernel_net_lock()) {
+            int r = net_set_cfg(cfg[0], cfg[1], cfg[2]);
+            kernel_net_unlock();
+            SYS_RET(frame) = (r == 0) ? 0u : 0xFFFFFFFFu;
+        } else {
+            SYS_RET(frame) = 0xFFFFFFFFu;
+        }
+    } else if (op == 3) {
+        struct user_udp_req req;
+        if (copy_from_user(&req, SYS_ARG2(frame), sizeof(req)) &&
+            req.tx_len <= 1400u &&
+            (!req.tx_len || user_ptr_ok(req.tx_ptr, req.tx_len)) &&
+            (!req.rx_cap || user_ptr_writable(req.rx_ptr, req.rx_cap))) {
+            u32 tmo = req.timeout_ms;
+            if (tmo == 0u)
+                tmo = 2000u;
+            if (tmo > 10000u)
+                tmo = 10000u;
+            if (!kernel_net_lock()) {
+                SYS_RET(frame) = 0xFFFFFFFFu;
+            } else {
+                (void)copy_from_user(k_net_tx, req.tx_ptr, req.tx_len);
+                __asm__ __volatile__("sti");
+                int n = net_udp_exchange(req.dst_ip, req.src_port, req.dst_port,
+                                         k_net_tx, req.tx_len,
+                                         k_net_rx, sizeof(k_net_rx),
+                                         tmo);
+                __asm__ __volatile__("cli");
+                if (n < 0) {
+                    SYS_RET(frame) = 0xFFFFFFFFu;
+                } else {
+                    u32 m = (u32)n;
+                    if (m > req.rx_cap)
+                        m = req.rx_cap;
+                    SYS_RET(frame) = copy_to_user(req.rx_ptr, k_net_rx, m)
+                                         ? m : 0xFFFFFFFFu;
+                }
+                kernel_net_unlock();
+            }
+        } else {
+            SYS_RET(frame) = 0xFFFFFFFFu;
+        }
+    } else {
+        SYS_RET(frame) = 0xFFFFFFFFu;
+    }
+}
+
+static const syscall_fn_t k_syscalls[46] = {
+    0,                      /*  0: unused */
+    sys_print,              /*  1: print C string */
+    sys_exit_now,           /*  2: exit(0) */
+    sys_yield_now,          /*  3: yield */
+    sys_write_console,      /*  4: write buffer */
+    sys_getchar,            /*  5: blocking getchar */
+    sys_ticks_ms,           /*  6: uptime ms */
+    sys_load_file,          /*  7: load file raw */
+    sys_spawn_user,         /*  8: spawn */
+    sys_wait,               /*  9: wait */
+    sys_sleep,              /* 10: sleep ms */
+    sys_exit_code,          /* 11: exit(code) */
+    sys_fd_open,            /* 12: open RO */
+    sys_fd_read,            /* 13: read */
+    sys_fd_close,           /* 14: close */
+    sys_fd_seek,            /* 15: seek */
+    sys_fd_open_ex,         /* 16: open flags */
+    sys_fd_write,           /* 17: write */
+    sys_fd_unlink,          /* 18: unlink */
+    sys_spawn_args,         /* 19: spawn args */
+    sys_brk_call,           /* 20: brk */
+    sys_stat_call,          /* 21: stat */
+    sys_readdir_call,       /* 22: readdir */
+    sys_sync_call,          /* 23: sync */
+    sys_sysinfo_call,       /* 24: sysinfo */
+    sys_canvas,             /* 25: canvas ctl */
+    sys_canvas_cmd,         /* 26: canvas draw */
+    sys_canvas_event,       /* 27: canvas event */
+    sys_hw_io,              /* 28: beep / serial */
+    sys_poll_ctrl_c,        /* 29: poll ctrl-c */
+    sys_req_py,             /* 30: request py */
+    sys_poll_key,           /* 31: non-blocking key */
+    sys_task_list,          /* 32: task snapshot */
+    sys_pipe_call,          /* 33: pipe ctl */
+    sys_sig_call,           /* 34: signal ctl */
+    sys_fdc_wait_call,      /* 35: fdc wait */
+    sys_fdc_lock_wait_call, /* 36: fdc lock+wait */
+    sys_proc_ctl,           /* 37: proc ctl */
+    sys_sys_ctl,            /* 38: sys ctl */
+    sys_spawn_ex,           /* 39: spawn ex */
+    sys_rename_call,        /* 40: rename */
+    sys_mkdir_call,         /* 41: mkdir */
+    sys_rmdir_call,         /* 42: rmdir */
+    sys_readdir_path,       /* 43: readdir path */
+    sys_disk_info,          /* 44: disk info */
+    sys_net                 /* 45: net ctl */
+};
+
 void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
     static u8 cpl_reported;
     if (!cpl_reported) {
@@ -7593,851 +8442,8 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
         else
             gui_sys_print("[kernel] syscall from non-user CS!\n");
     }
-
-    if (number == 1) {
-        int cid = current_console_id();
-        if (user_str_ok(arg, 4096)) {
-            if (scheduler_active && current_task > 0 && current_task < task_cap &&
-                tasks[current_task].stdio_out_pipe != 0) {
-                const char *s = (const char *)arg;
-                u32 len = 0;
-                while (len < 4096 && s[len])
-                    len++;
-                int pid_ = (int)tasks[current_task].stdio_out_pipe - 1;
-                u32 sent = 0;
-                while (sent < len) {
-                    int w = pipe_block_op(pid_, 1, (u8 *)s + sent, len - sent);
-                    if (w <= 0)
-                        break;
-                    sent += (u32)w;
-                }
-            } else {
-                gui_sys_print_console(cid, (const char *)arg);
-            }
-        }
-    } else if (number == 2) {
-        if (scheduler_active) {
-            gui_sys_print("[task] exit; scheduler.\n");
-            task_exit(0);
-        }
-        gui_sys_print("[ring3] exit syscall; returning to GUI.\n");
-        user_exit_to_kernel();
-    } else if (number == 3) {
-        if (scheduler_active)
-            task_yield(frame);
-        else
-            gui_sys_print("[ring3] yield ignored.\n");
-    } else if (number == 4) {
-        u32 ptr = SYS_ARG1(frame);
-        u32 len = SYS_ARG2(frame);
-        int ok = user_ptr_ok(ptr, len) && len <= BIG_HEAP_SIZE;
-        if (ok) {
-            if (scheduler_active && current_task > 0 && current_task < task_cap &&
-                tasks[current_task].stdio_out_pipe != 0) {
-                int pid_ = (int)tasks[current_task].stdio_out_pipe - 1;
-                u32 sent = 0;
-                while (sent < len) {
-                    int w = pipe_block_op(pid_, 1, (u8 *)ptr + sent, len - sent);
-                    if (w <= 0) {
-                        ok = 0;
-                        break;
-                    }
-                    sent += (u32)w;
-                }
-            } else {
-                gui_sys_write_console(current_console_id(), (const char *)ptr, len);
-            }
-        }
-        SYS_RET(frame) = ok ? len : 0xFFFFFFFFu;
-    } else if (number == 5) {
-        SYS_RET(frame) = (u32)module_getchar();
-    } else if (number == 6) {
-        SYS_RET(frame) = ticks * 10;
-    } else if (number == 7) {
-        u32 name = SYS_ARG1(frame);
-        u32 dst = SYS_ARG2(frame);
-        u32 max = SYS_ARG3(frame);
-        u32 size = 0;
-        if (user_str_ok(name, 256) && max <= BIG_HEAP_SIZE &&
-            user_ptr_writable(dst, max)) {
-            char kpath[256];
-            copy_cstr((const char *)name, kpath, sizeof(kpath));
-            __asm__ __volatile__("sti");
-            int ok = fs_load_file_to_raw(kpath, (u8 *)dst, max, &size);
-            __asm__ __volatile__("cli");
-            SYS_RET(frame) = ok ? size : 0;
-        } else {
-            SYS_RET(frame) = 0;
-        }
-    } else if (number == 8) {
-        u32 name = SYS_ARG1(frame);
-        int pid = 0;
-        if (user_str_ok(name, 256))
-            pid = task_spawn_user((const char *)name);
-        SYS_RET(frame) = (u32)pid;
-    } else if (number == 9) {
-        int r = task_wait_block(SYS_ARG1(frame), SYS_ARG2(frame) != 0, frame);
-        if (r < 0)
-            SYS_RET(frame) = 0xFFFFFFFFu;
-    } else if (number == 10) {
-        task_sleep_block(SYS_ARG1(frame), frame);
-    } else if (number == 11) {
-        if (scheduler_active)
-            task_exit(SYS_ARG1(frame));
-        user_exit_to_kernel();
-    } else if (number == 12) {
-        u32 name = SYS_ARG1(frame);
-        int fd = -1;
-        if (user_str_ok(name, 256))
-            fd = fd_open((const char *)name);
-        SYS_RET(frame) = (u32)fd;
-    } else if (number == 13) {
-        u32 fd = SYS_ARG1(frame);
-        u32 buf = SYS_ARG2(frame);
-        u32 len = SYS_ARG3(frame);
-        int r = -1;
-        if (len <= 0x10000 && user_ptr_writable(buf, len))
-            r = fd_read((int)fd, (u8 *)buf, len);
-        SYS_RET(frame) = (u32)r;
-    } else if (number == 14) {
-        SYS_RET(frame) = (u32)fd_close((int)SYS_ARG1(frame));
-    } else if (number == 15) {
-        SYS_RET(frame) = (u32)fd_seek((int)SYS_ARG1(frame),
-                                        (int)SYS_ARG2(frame),
-                                        (int)SYS_ARG3(frame));
-    } else if (number == 16) {
-        u32 name = SYS_ARG1(frame);
-        u32 flags = SYS_ARG2(frame);
-        int fd = -1;
-        if (user_str_ok(name, 256))
-            fd = fd_open_ex((const char *)name, flags);
-        SYS_RET(frame) = (u32)fd;
-    } else if (number == 17) {
-        u32 fd = SYS_ARG1(frame);
-        u32 buf = SYS_ARG2(frame);
-        u32 len = SYS_ARG3(frame);
-        int r = -1;
-        if (len <= 0x10000 && user_ptr_ok(buf, len))
-            r = fd_write((int)fd, (const u8 *)buf, len);
-        SYS_RET(frame) = (u32)r;
-    } else if (number == 18) {
-        u32 name = SYS_ARG1(frame);
-        int r = -1;
-        if (user_str_ok(name, 256))
-            r = fd_unlink((const char *)name);
-        SYS_RET(frame) = (u32)r;
-    } else if (number == 19) {
-        u32 name = SYS_ARG1(frame);
-        u32 argv = SYS_ARG2(frame);
-        u32 argc = SYS_ARG3(frame);
-        int pid = 0;
-        if (user_str_ok(name, 256) && argc <= 32 &&
-            user_ptr_ok(argv, argc * 4))
-            pid = task_spawn_args((const char *)name, argv, argc);
-        SYS_RET(frame) = (u32)pid;
-    } else if (number == 20) {
-        SYS_RET(frame) = task_brk(SYS_ARG1(frame));
-    } else if (number == 21) {
-        u32 name = SYS_ARG1(frame);
-        u32 out = SYS_ARG2(frame);
-        int r = -1;
-        if (user_str_ok(name, 256) &&
-            user_ptr_writable(out, sizeof(struct user_stat)))
-            r = sys_stat((const char *)name, (struct user_stat *)out);
-        SYS_RET(frame) = (u32)r;
-    } else if (number == 22) {
-        u32 index = SYS_ARG1(frame);
-        u32 out = SYS_ARG2(frame);
-        int r = 0;
-        if (user_ptr_writable(out, sizeof(struct user_dirent)))
-            r = sys_readdir(index, (struct user_dirent *)out);
-        SYS_RET(frame) = (u32)r;
-    } else if (number == 23) {
-        __asm__ __volatile__("sti");
-        int r = savefs_sync();
-        if (fat32_mounted() && kernel_ata_lock()) {
-            if (!fat32_flush())
-                r = 0;
-            kernel_ata_unlock();
-        }
-        __asm__ __volatile__("cli");
-        SYS_RET(frame) = r ? 0 : 0xFFFFFFFFu;
-    } else if (number == 24) {
-        u32 out = SYS_ARG1(frame);
-        if (user_ptr_writable(out, sizeof(struct user_sysinfo))) {
-            struct user_sysinfo *si = (struct user_sysinfo *)out;
-            u32 free_frames = kernel_free_frames();
-            u32 ntasks = 0;
-            for (int i = 0; i < task_cap; i++)
-                if (tasks[i].state != TASK_FREE && tasks[i].state != TASK_DONE)
-                    ntasks++;
-            si->ticks = ticks;
-            si->uptime_s = ticks / 100;
-            si->free_frames = free_frames;
-            si->total_frames = kernel_total_frames();
-            si->heap_used = heap_used;
-            si->tasks = ntasks;
-            si->last_module_ticks = user_module_last_ticks;
-            SYS_RET(frame) = 0;
-        } else {
-            SYS_RET(frame) = 0xFFFFFFFFu;
-        }
-    } else if (number == 25) {
-        u32 op = SYS_ARG1(frame);
-        u32 title = SYS_ARG2(frame);
-        if (op == 0) {
-            gui_canvas_close();
-            SYS_RET(frame) = 0;
-        } else if (op == 1) {
-            if (user_str_ok(title, 64)) {
-                SYS_RET(frame) = (u32)gui_canvas_open((const char *)title);
-            } else {
-                SYS_RET(frame) = 0xFFFFFFFFu;
-            }
-        } else if (op == 2) {
-            SYS_RET(frame) = ((u32)gui_canvas_w() << 16) | (u32)gui_canvas_h();
-        } else if (op == 3) {
-            SYS_RET(frame) = ((u32)scr_w << 16) | (u32)scr_h;
-        } else if (op == 4) {
-            SYS_RET(frame) = vbe_phys_base;
-        } else if (op == 5) {
-            SYS_RET(frame) = (user_module_cold_ticks << 16) |
-                                (user_module_warm_ticks & 0xFFFFu);
-        } else if (op == 6) {
-            gui_canvas_batch((int)title);
-            SYS_RET(frame) = 0;
-        } else if (op == 7) {
-            gui_canvas_present();
-            SYS_RET(frame) = 0;
-        } else if (op == 8) {
-            gui_canvas_capture((int)title);
-            SYS_RET(frame) = 0;
-        } else if (op == 9) {
-            if (user_ptr_ok(title, sizeof(struct gui_canvas_cfg))) {
-                struct gui_canvas_cfg cfg;
-                const u8 *src = (const u8 *)title;
-                u8 *dst = (u8 *)&cfg;
-                for (u32 i = 0; i < sizeof(cfg); i++)
-                    dst[i] = src[i];
-                SYS_RET(frame) = (u32)gui_canvas_config(&cfg);
-            } else {
-                SYS_RET(frame) = 0xFFFFFFFFu;
-            }
-        } else if (op == 10) {
-            if (user_str_ok(title, 64)) {
-                SYS_RET(frame) = (u32)gui_canvas_set_title((const char *)title);
-            } else {
-                SYS_RET(frame) = 0xFFFFFFFFu;
-            }
-        } else if (op == 11) {
-            struct clip_req { const char *buf; u32 len; };
-            if (user_ptr_ok(title, sizeof(struct clip_req))) {
-                struct clip_req req;
-                const u8 *src = (const u8 *)title;
-                u8 *dst = (u8 *)&req;
-                for (u32 i = 0; i < sizeof(req); i++) dst[i] = src[i];
-                if (req.len <= 4096u && (!req.len || user_ptr_ok((u32)req.buf, req.len)))
-                    SYS_RET(frame) = (u32)gui_clip_set(req.buf, req.len);
-                else
-                    SYS_RET(frame) = 0xFFFFFFFFu;
-            } else {
-                SYS_RET(frame) = 0xFFFFFFFFu;
-            }
-        } else if (op == 12) {
-            struct clip_get_req { char *buf; u32 max; };
-            if (user_ptr_ok(title, sizeof(struct clip_get_req))) {
-                struct clip_get_req req;
-                const u8 *src = (const u8 *)title;
-                u8 *dst = (u8 *)&req;
-                for (u32 i = 0; i < sizeof(req); i++) dst[i] = src[i];
-                if (req.max <= 4096u && (!req.max || user_ptr_writable((u32)req.buf, req.max)))
-                    SYS_RET(frame) = (u32)gui_clip_get(req.buf, req.max);
-                else
-                    SYS_RET(frame) = 0xFFFFFFFFu;
-            } else {
-                SYS_RET(frame) = 0xFFFFFFFFu;
-            }
-        } else {
-            SYS_RET(frame) = 0xFFFFFFFFu;
-        }
-    } else if (number == 26) {
-        u32 ptr = SYS_ARG1(frame);
-        if (user_ptr_ok(ptr, sizeof(struct gui_canvas_cmd))) {
-            struct gui_canvas_cmd cmd;
-            u8 *dst = (u8 *)&cmd;
-            const u8 *src = (const u8 *)ptr;
-            for (u32 i = 0; i < sizeof(cmd); i++)
-                dst[i] = src[i];
-            int r = -1;
-            if (cmd.text && user_ptr_ok((u32)cmd.text, cmd.len))
-                r = gui_canvas_cmd(&cmd);
-            else if (!cmd.text && cmd.op != 4)
-                r = gui_canvas_cmd(&cmd);
-            SYS_RET(frame) = (u32)r;
-        } else {
-            SYS_RET(frame) = 0xFFFFFFFFu;
-        }
-    } else if (number == 27) {
-        u32 out = SYS_ARG1(frame);
-        int r = 0;
-        if (user_ptr_writable(out, sizeof(struct user_canvas_event))) {
-            struct gui_canvas_event ev;
-            if (gui_canvas_event(&ev)) {
-                struct user_canvas_event *ue = (struct user_canvas_event *)out;
-                ue->type = ev.type;
-                ue->x = ev.x;
-                ue->y = ev.y;
-                ue->buttons = ev.buttons;
-                ue->key = ev.key;
-                ue->closed = ev.closed;
-                ue->width = ev.width;
-                ue->height = ev.height;
-                r = 1;
-            }
-        }
-        SYS_RET(frame) = (u32)r;
-    } else if (number == 28) {
-        u32 op = SYS_ARG1(frame);
-        u32 a = SYS_ARG2(frame);
-        u32 b = SYS_ARG3(frame);
-        if (op == 0) {
-            if (a < 20000 && b < 5000)
-                pc_beep(a, b);
-            SYS_RET(frame) = 0;
-        } else if (op == 1) {
-            if (b <= 65536 && user_ptr_ok(a, b)) {
-                for (u32 i = 0; i < b; i++)
-                    serial_putc((char)((const u8 *)a)[i]);
-                SYS_RET(frame) = b;
-            } else {
-                SYS_RET(frame) = 0;
-            }
-        } else if (op == 2) {
-            if (b <= 65536 && user_ptr_writable(a, b)) {
-                u32 n = 0;
-                while (n < b && (inb(COM1 + 5) & 1))
-                    ((u8 *)a)[n++] = inb(COM1);
-                SYS_RET(frame) = n;
-            } else {
-                SYS_RET(frame) = 0;
-            }
-        } else {
-            SYS_RET(frame) = 0;
-        }
-    } else if (number == 29) {
-        int found = 0;
-        if (current_task > 0 && current_task < task_cap &&
-            (tasks[current_task].sig_pending & SIGINT)) {
-            tasks[current_task].sig_pending &= (u8)~SIGINT;
-            found = 1;
-        }
-        int cid = current_console_id();
-        if (cid < 0 || cid >= kbd_console_count)
-            cid = 0;
-        u16 t = kbd_tail[cid];
-        while (t != kbd_head[cid]) {
-            if ((u8)(kbd_buf[cid][t] & 0xFFu) == 3) {
-                kbd_tail[cid] = (u16)((t + 1u) & KBD_BUF_MASK);
-                found = 1;
-                break;
-            }
-            t = (u16)((t + 1u) & KBD_BUF_MASK);
-        }
-        SYS_RET(frame) = (u32)found;
-    } else if (number == 30) {
-        u32 name = SYS_ARG1(frame);
-        if (user_str_ok(name, 64)) {
-            gui_request_py((const char *)name);
-            SYS_RET(frame) = 0;
-        } else {
-            SYS_RET(frame) = 0xFFFFFFFFu;
-        }
-    } else if (number == 31) {
-        if (scheduler_active && current_task > 0 && current_task < task_cap &&
-            tasks[current_task].stdio_in_pipe != 0) {
-            u8 b = 0;
-            int r = pipe_read((int)tasks[current_task].stdio_in_pipe - 1, &b, 1);
-            SYS_RET(frame) = (r == 1) ? (u32)b : 0xFFFFFFFFu;
-        } else if (scheduler_active && current_task > 0 && current_task < task_cap &&
-                   tasks[current_task].bg) {
-            SYS_RET(frame) = 0xFFFFFFFFu;
-        } else {
-            int cid = current_console_id();
-            if (cid < 0 || cid >= kbd_console_count)
-                cid = 0;
-            if (kbd_tail[cid] == kbd_head[cid]) {
-                SYS_RET(frame) = 0xFFFFFFFFu;
-            } else {
-                u8 ch = (u8)(kbd_buf[cid][kbd_tail[cid]] & 0xFFu);
-                kbd_tail[cid] = (u16)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
-                SYS_RET(frame) = ch;
-            }
-        }
-    } else if (number == 32) {
-        u32 out = SYS_ARG1(frame);
-        u32 max = SYS_ARG2(frame);
-        if (max > 16)
-            max = 16;
-        if (user_ptr_writable(out, max * sizeof(struct user_taskinfo))) {
-            int n = 0;
-            for (u32 i = 0; i < max; i++) {
-                u32 pid, state, pages;
-                int con;
-                char name[16];
-                if (!kernel_task_snapshot((int)i, &pid, &con, &state, &pages, name))
-                    break;
-                struct user_taskinfo *ti =
-                    (struct user_taskinfo *)(out + i * sizeof(*ti));
-                ti->pid = pid;
-                ti->state = state;
-                ti->pages = pages;
-                ti->console = (u32)con;
-                for (int j = 0; j < 16; j++)
-                    ti->name[j] = name[j];
-                n++;
-            }
-            SYS_RET(frame) = (u32)n;
-        } else {
-            SYS_RET(frame) = 0;
-        }
-    } else if (number == 36) {
-        __asm__ __volatile__("sti");
-        int locked = kernel_fdc_lock();
-        int waited = 0;
-        if (locked) {
-            waited = kernel_fdc_wait((int)SYS_ARG1(frame));
-            kernel_fdc_unlock();
-        }
-        __asm__ __volatile__("cli");
-        SYS_RET(frame) = (u32)(locked ? waited : 0);
-    } else if (number == 35) {
-        __asm__ __volatile__("sti");
-        int r = kernel_fdc_wait((int)SYS_ARG1(frame));
-        __asm__ __volatile__("cli");
-        SYS_RET(frame) = (u32)r;
-    } else if (number == 34) {
-        u32 op = SYS_ARG1(frame);
-        u32 mask = SYS_ARG2(frame);
-        if (current_task > 0 && current_task < task_cap) {
-            if (op == 0) {
-                tasks[current_task].sig_ignored |= mask;
-                SYS_RET(frame) = 0;
-            } else if (op == 1) {
-                u32 p = tasks[current_task].sig_pending &
-                        ~tasks[current_task].sig_ignored;
-                tasks[current_task].sig_pending &= (u8)~p;
-                SYS_RET(frame) = p;
-            } else {
-                SYS_RET(frame) = 0;
-            }
-        } else {
-            SYS_RET(frame) = 0;
-        }
-    } else if (number == 33) {
-        u32 a1 = SYS_ARG1(frame);
-        u32 a2 = SYS_ARG2(frame);
-        u32 a3 = SYS_ARG3(frame);
-        int id = (int)(a1 >> 8);
-        int op = (int)(a1 & 0xFF);
-        int r = -1;
-        if (op == 0) {
-            r = pipe_reset(id);
-        } else if (op == 1) {
-            if (a3 <= 4096 && user_ptr_ok(a2, a3)) {
-                if (current_task > 0 && current_task < task_cap &&
-                    id >= 0 && id < NPIPES)
-                    tasks[current_task].pipe_w_id = (u8)(id + 1);
-                r = pipe_block_op(id, 1, (u8 *)a2, a3);
-            }
-        } else if (op == 2) {
-            if (a3 <= 4096 && user_ptr_writable(a2, a3)) {
-                if (current_task > 0 && current_task < task_cap &&
-                    id >= 0 && id < NPIPES)
-                    tasks[current_task].pipe_r_id = (u8)(id + 1);
-                r = pipe_block_op(id, 0, (u8 *)a2, a3);
-            }
-        } else if (op == 3) {
-            if (id >= 0 && id < NPIPES) {
-                if (current_task > 0 && current_task < task_cap &&
-                    tasks[current_task].pipe_w_id == (u8)(id + 1))
-                    tasks[current_task].pipe_w_id = 0;
-                pipe_close_write(id);
-            }
-            r = 0;
-        } else if (op == 4) {
-            if (id >= 0 && id < NPIPES) {
-                if (current_task > 0 && current_task < task_cap &&
-                    tasks[current_task].pipe_r_id == (u8)(id + 1))
-                    tasks[current_task].pipe_r_id = 0;
-                pipe_close_read(id);
-            }
-            r = 0;
-        }
-        SYS_RET(frame) = (u32)r;
-    } else if (number == 37) {
-        /* SYS_PROC_CTL: op = EBX, arg1 = ECX. */
-        u32 op = SYS_ARG1(frame);
-        u32 a1 = SYS_ARG2(frame);
-        int r = 0;
-        if (op == 0) {
-            r = task_kill_pid(a1) ? 1 : 0;
-        } else if (op == 1) {
-            r = task_stop_pid(a1) ? 1 : 0;
-        } else if (op == 2) {
-            r = task_bg_pid(a1);
-        } else if (op == 3) {
-            r = (current_task > 0 && current_task < task_cap)
-                    ? (int)tasks[current_task].pid : 0;
-        } else if (op == 4) {
-            r = (current_task > 0 && current_task < task_cap)
-                    ? (int)tasks[current_task].console_id : 0;
-        }
-        SYS_RET(frame) = (u32)r;
-    } else if (number == 38) {
-        /* SYS_SYS_CTL: op = EBX, arg1 = ECX. */
-        u32 op = SYS_ARG1(frame);
-        u32 a1 = SYS_ARG2(frame);
-        int r = 0;
-        if (op == 0) {
-            r = (int)MINIOS_ABI_VERSION;
-        } else if (op == 1) {
-            __asm__ __volatile__("sti");
-            machine_reboot();
-        } else if (op == 2) {
-            __asm__ __volatile__("sti");
-            machine_halt();
-        } else if (op == 8) {
-            machine_shutdown();
-        } else if (op == 9) {
-            extern int gui_get_desktop_theme(void);
-            r = gui_get_desktop_theme();
-        } else if (op == 10) {
-            if (user_ptr_writable(a1, sizeof(struct kernel_rtc))) {
-                struct kernel_rtc rtc;
-                memset(&rtc, 0, sizeof(rtc));
-                kernel_rtc_read(&rtc);
-                u8 *dst = (u8 *)a1;
-                const u8 *src = (const u8 *)&rtc;
-                for (u32 i = 0; i < sizeof(rtc); i++)
-                    dst[i] = src[i];
-                r = 0;
-            } else {
-                r = -1;
-            }
-        } else if (op == 3) {
-            gui_theme((int)a1);
-            r = 0;
-        } else if (op == 4) {
-            gui_open_syswin((int)a1);
-            r = 0;
-        } else if (op == 5) {
-            r = gui_console_new();
-        } else if (op == 6) {
-            r = gui_console_size(current_console_id());
-        } else if (op == 7) {
-            if (user_str_ok(a1, 256)) {
-                char kcmd[256];
-                const char *src = (const char *)a1;
-                int ki = 0;
-                while (ki < 255 && src[ki]) {
-                    kcmd[ki] = src[ki];
-                    ki++;
-                }
-                kcmd[ki] = 0;
-                int cid = current_console_id();
-                __asm__ __volatile__("sti");
-                r = gui_kdiag(cid, kcmd);
-                __asm__ __volatile__("cli");
-            } else {
-                r = -1;
-            }
-        } else {
-            r = -1;
-        }
-        SYS_RET(frame) = (u32)r;
-    } else if (number == 39) {
-        /* SYS_SPAWN_EX: EBX = struct minios_spawn_req *. */
-        u32 reqp = SYS_ARG1(frame);
-        int pid = 0;
-        if (user_ptr_ok(reqp, sizeof(struct minios_spawn_req))) {
-            struct minios_spawn_req req;
-            const u8 *src = (const u8 *)reqp;
-            u8 *dst = (u8 *)&req;
-            for (u32 i = 0; i < sizeof(req); i++)
-                dst[i] = src[i];
-            int valid = req.name && (req.flags & ~1u) == 0 && req.argc <= 32 &&
-                        user_str_ok((u32)req.name, 256) &&
-                        (req.argc == 0 ||
-                         user_ptr_ok((u32)req.argv, req.argc * 4));
-            for (u32 i = 0; valid && i < req.argc; i++) {
-                if (!user_str_ok(((const u32 *)req.argv)[i], 256))
-                    valid = 0;
-            }
-            if (valid) {
-                int child = -1;
-                if (name_is_py((const char *)req.name)) {
-                    /* Atomic staging: configure parent/console/pipes before child runs. */
-                    u32 size = 0;
-                    if (stage_module_for_spawn("MPY.BIN", &size) && size > 0) {
-                        int big;
-                        u32 sb = BIG_USER_STACK;
-                        u32 st = BIG_USER_STACK + BIG_STACK_SIZE;
-                        child = task_create_staged("MPY.BIN", size, &big, &sb, &st);
-                        if (child >= 0) {
-                            const char *av[34];
-                            av[0] = "py";
-                            av[1] = (const char *)req.name;
-                            for (u32 i = 0; i < req.argc; i++)
-                                av[2 + i] = (const char *)((const u32 *)req.argv)[i];
-                            if (!build_args_on_stack(child, 2 + req.argc, av, sb, st)) {
-                                tasks[child].state = TASK_FREE;
-                                task_free_frames(child);
-                                child = -1;
-                            } else {
-                                pid = (int)tasks[child].pid;
-                            }
-                        }
-                    }
-                } else {
-                    pid = task_spawn_args((const char *)req.name,
-                                          (u32)req.argv, req.argc);
-                    child = last_created_slot;
-                }
-                if (pid > 0 && child > 0 && child < task_cap) {
-                    int cur = (current_task > 0 && current_task < task_cap)
-                                  ? current_task : 0;
-                    tasks[child].parent_pid = tasks[cur].pid;
-                    tasks[child].bg = (req.flags & 1u) ? 1 : 0;
-                    if (req.console_id >= 0 &&
-                        req.console_id < kbd_console_count)
-                        tasks[child].console_id = (u8)req.console_id;
-                    else
-                        tasks[child].console_id =
-                            (tasks[cur].console_id < kbd_console_count)
-                                ? tasks[cur].console_id : 0u;
-                    if (req.pipe_in >= 0 && req.pipe_in < NPIPES &&
-                        pipes[req.pipe_in].used) {
-                        tasks[child].pipe_r_id = (u8)(req.pipe_in + 1);
-                        tasks[child].stdio_in_pipe = (u8)(req.pipe_in + 1);
-                    }
-                    if (req.pipe_out >= 0 && req.pipe_out < NPIPES &&
-                        pipes[req.pipe_out].used) {
-                        tasks[child].pipe_w_id = (u8)(req.pipe_out + 1);
-                        tasks[child].stdio_out_pipe = (u8)(req.pipe_out + 1);
-                    }
-                }
-            }
-        }
-        SYS_RET(frame) = (u32)pid;
-    } else if (number == 40) {
-        /* SYS_RENAME: EBX = old_name, ECX = new_name (atomic in-place rename). */
-        u32 oldp = SYS_ARG1(frame);
-        u32 newp = SYS_ARG2(frame);
-        int r = -1;
-        if (user_str_ok(oldp, 256) && user_str_ok(newp, 256))
-            r = fd_rename((const char *)oldp, (const char *)newp);
-        SYS_RET(frame) = (u32)r;
-    } else if (number == 41 || number == 42) {
-        /* SYS_MKDIR (41) / SYS_RMDIR (42): EBX = path (D:/...). */
-        u32 p = SYS_ARG1(frame);
-        int r = -1;
-        if (user_str_ok(p, 256)) {
-            char kpath[256];
-            copy_cstr((const char *)p, kpath, sizeof(kpath));
-            if (is_hd_path(kpath)) {
-                __asm__ __volatile__("sti");
-                if (kernel_ata_lock()) {
-                    r = (number == 41) ? fat32_mkdir(kpath) : fat32_rmdir(kpath);
-                    kernel_ata_unlock();
-                }
-                __asm__ __volatile__("cli");
-            }
-        }
-        SYS_RET(frame) = (u32)r;
-    } else if (number == 43) {
-        /* SYS_READDIR_PATH: EBX = path (NULL/""/"C:" or "D:/..."), ECX = idx, EDX = dirent. */
-        u32 p = SYS_ARG1(frame);
-        u32 index = SYS_ARG2(frame);
-        u32 out = SYS_ARG3(frame);
-        int r = 0;
-        if ((p == 0 || user_str_ok(p, 256)) &&
-            user_ptr_writable(out, sizeof(struct user_dirent))) {
-            char kpath[256];
-            if (p == 0)
-                kpath[0] = 0;
-            else
-                copy_cstr((const char *)p, kpath, sizeof(kpath));
-            struct user_dirent de;
-            for (u32 i = 0; i < sizeof(de); i++)
-                ((u8 *)&de)[i] = 0;
-            if (is_hd_path(kpath)) {
-                __asm__ __volatile__("sti");
-                if (kernel_ata_lock()) {
-                    unsigned int sz = 0, kind = 0;
-                    if (fat32_readdir(kpath, index, de.name, sizeof(de.name), &sz, &kind)) {
-                        de.size = sz;
-                        de.kind = kind;
-                        r = 1;
-                    }
-                    kernel_ata_unlock();
-                }
-                __asm__ __volatile__("cli");
-            } else {
-                const char *cp = strip_c_drive(kpath);
-                if (cp[0] == 0)
-                    r = sys_readdir(index, &de);
-            }
-            if (r > 0)
-                *(struct user_dirent *)out = de;
-        }
-        SYS_RET(frame) = (u32)r;
-    } else if (number == 44) {
-        /* SYS_DISK_INFO: EBX = struct user_diskinfo *. */
-        u32 out = SYS_ARG1(frame);
-        if (user_ptr_writable(out, sizeof(struct user_diskinfo))) {
-            struct user_diskinfo di;
-            for (u32 i = 0; i < sizeof(di); i++)
-                ((u8 *)&di)[i] = 0;
-            struct blk_info bi;
-            blk_get_info(&bi);
-            di.present = bi.present;
-            di.total_sectors = bi.sectors;
-            copy_cstr(bi.model, di.model, sizeof(di.model));
-            if (fat32_mounted()) {
-                di.mounted = 1u;
-                struct fat32_statfs fs;
-                __asm__ __volatile__("sti");
-                int locked = kernel_ata_lock();
-                if (locked && fat32_statfs(&fs) == 0) {
-                    di.total_kb = fs.total_kb;
-                    di.free_kb = fs.free_kb;
-                    di.cluster_bytes = fs.cluster_bytes;
-                    copy_cstr(fs.label, di.label, sizeof(di.label));
-                }
-                if (locked)
-                    kernel_ata_unlock();
-                __asm__ __volatile__("cli");
-            }
-            *(struct user_diskinfo *)out = di;
-            SYS_RET(frame) = 0;
-        } else {
-            SYS_RET(frame) = 0xFFFFFFFFu;
-        }
-    } else if (number == 45) {
-        /* SYS_NET: EBX = op, ECX = arg1, EDX = arg2. */
-        u32 op = SYS_ARG1(frame);
-        if (op == 0) {
-            /* NET_OP_INFO: ECX = struct user_netinfo *. */
-            u32 out = SYS_ARG2(frame);
-            if (user_ptr_writable(out, sizeof(struct user_netinfo))) {
-                struct net_info ni;
-                struct user_netinfo ui;
-                u32 i;
-                net_get_info(&ni);
-                ui.present = ni.present;
-                ui.link_up = ni.link_up;
-                ui.ip = ni.ip;
-                ui.gateway = ni.gateway;
-                ui.netmask = ni.netmask;
-                ui.tx_pkts = ni.tx_pkts;
-                ui.rx_pkts = ni.rx_pkts;
-                for (i = 0; i < 6; i++)
-                    ui.mac[i] = ni.mac[i];
-                ui.pad[0] = 0;
-                ui.pad[1] = 0;
-                ui.reserved = 0u;
-                for (i = 0; i < sizeof(ui); i++)
-                    ((u8 *)out)[i] = ((u8 *)&ui)[i];
-                SYS_RET(frame) = 0;
-            } else {
-                SYS_RET(frame) = 0xFFFFFFFFu;
-            }
-        } else if (op == 1) {
-            /* NET_OP_PING: ECX = dst_ip, EDX = timeout_ms. */
-            u32 dst_ip = SYS_ARG2(frame);
-            u32 timeout_ms = SYS_ARG3(frame);
-            unsigned int rtt = 0;
-            int ok;
-            if (timeout_ms == 0u)
-                timeout_ms = 2000u;
-            if (timeout_ms > 10000u)
-                timeout_ms = 10000u;
-            if (!kernel_net_lock()) {
-                SYS_RET(frame) = 0xFFFFFFFFu;
-            } else {
-                __asm__ __volatile__("sti");
-                ok = net_ping(dst_ip, timeout_ms, &rtt);
-                __asm__ __volatile__("cli");
-                kernel_net_unlock();
-                SYS_RET(frame) = ok ? rtt : 0xFFFFFFFFu;
-            }
-        } else if (op == 2) {
-            /* NET_OP_SET_CFG: ECX = const u32 cfg[3] = {ip, gateway, netmask}. */
-            u32 cfg = SYS_ARG2(frame);
-            if (user_ptr_ok(cfg, 12u)) {
-                u32 c0 = ((const u32 *)cfg)[0];
-                u32 c1 = ((const u32 *)cfg)[1];
-                u32 c2 = ((const u32 *)cfg)[2];
-                int r;
-                if (!kernel_net_lock()) {
-                    SYS_RET(frame) = 0xFFFFFFFFu;
-                } else {
-                    r = net_set_cfg(c0, c1, c2);
-                    kernel_net_unlock();
-                    SYS_RET(frame) = (r == 0) ? 0u : 0xFFFFFFFFu;
-                }
-            } else {
-                SYS_RET(frame) = 0xFFFFFFFFu;
-            }
-        } else if (op == 3) {
-            /* NET_OP_UDP: ECX = struct user_udp_req *. */
-            u32 reqp = SYS_ARG2(frame);
-            if (user_ptr_ok(reqp, sizeof(struct user_udp_req))) {
-                struct user_udp_req req;
-                u32 i;
-                for (i = 0; i < sizeof(req); i++)
-                    ((u8 *)&req)[i] = ((u8 *)reqp)[i];
-                if (req.tx_len <= 1400u &&
-                    (!req.tx_len || user_ptr_ok(req.tx_ptr, req.tx_len)) &&
-                    (!req.rx_cap || user_ptr_writable(req.rx_ptr, req.rx_cap))) {
-                    u32 tmo = req.timeout_ms;
-                    if (tmo == 0u)
-                        tmo = 2000u;
-                    if (tmo > 10000u)
-                        tmo = 10000u;
-                    if (!kernel_net_lock()) {
-                        SYS_RET(frame) = 0xFFFFFFFFu;
-                    } else {
-                        int n;
-                        for (i = 0; i < req.tx_len; i++)
-                            k_net_tx[i] = ((u8 *)req.tx_ptr)[i];
-                        __asm__ __volatile__("sti");
-                        n = net_udp_exchange(req.dst_ip, req.src_port, req.dst_port,
-                                             k_net_tx, req.tx_len,
-                                             k_net_rx, sizeof(k_net_rx),
-                                             tmo);
-                        __asm__ __volatile__("cli");
-                        if (n < 0) {
-                            SYS_RET(frame) = 0xFFFFFFFFu;
-                        } else {
-                            u32 m = (u32)n;
-                            if (m > req.rx_cap)
-                                m = req.rx_cap;
-                            for (i = 0; i < m; i++)
-                                ((u8 *)req.rx_ptr)[i] = k_net_rx[i];
-                            SYS_RET(frame) = m;
-                        }
-                        kernel_net_unlock();
-                    }
-                } else {
-                    SYS_RET(frame) = 0xFFFFFFFFu;
-                }
-            } else {
-                SYS_RET(frame) = 0xFFFFFFFFu;
-            }
-        } else {
-            SYS_RET(frame) = 0xFFFFFFFFu;
-        }
+    if (number < 46u && k_syscalls[number]) {
+        k_syscalls[number](arg, frame);
     } else {
         gui_sys_print("[ring3] unknown syscall.\n");
     }
