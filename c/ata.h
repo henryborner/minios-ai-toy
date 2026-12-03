@@ -17,6 +17,8 @@ int ata_present(void);
 void ata_get_info(struct ata_info *out);
 int ata_read_sector(unsigned int lba, unsigned char *dst);
 int ata_write_sector(unsigned int lba, const unsigned char *src);
+int ata_read_sectors(unsigned int lba, unsigned int count, unsigned char *dst);
+int ata_write_sectors(unsigned int lba, unsigned int count, const unsigned char *src);
 int ata_flush(void);
 
 #endif

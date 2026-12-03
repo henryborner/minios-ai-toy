@@ -227,10 +227,16 @@ static void nvme_parse_model(const u8 *id_ctrl, char *out) {
     out[end] = 0;
 }
 
-static int nvme_rw_block(u8 opcode, u32 lba_lo) {
+static int nvme_rw_blocks(u8 opcode, u32 lba_lo, u32 nblocks) {
+    if (nblocks == 0u)
+        return 0;
     return nvme_submit(&nvme_io_q, opcode, nvme_dev.nsid,
                        nvme_dma_phys + OFF_DATA,
-                       lba_lo, 0u, 0u /* NLB = 0 -> 1 logical block */);
+                       lba_lo, 0u, nblocks - 1u);
+}
+
+static int nvme_rw_block(u8 opcode, u32 lba_lo) {
+    return nvme_rw_blocks(opcode, lba_lo, 1u);
 }
 
 static int nvme_probe_controller(const struct pci_dev *dev) {
@@ -426,38 +432,86 @@ void nvme_get_info(struct nvme_info *out) {
         *out = nvme_dev;
 }
 
-int nvme_read_sector(u32 lba, u8 *dst) {
-    if (!nvme_dev.present || !dst || lba >= nvme_dev.sectors)
+int nvme_read_sectors(u32 lba, u32 count, u8 *dst) {
+    if (!nvme_dev.present || !dst || count == 0u ||
+        lba >= nvme_dev.sectors || count > nvme_dev.sectors - lba)
         return 0;
+    u32 done = 0u;
     if (nvme_lba_shift == 9u) {
-        if (!nvme_rw_block(NVME_IO_READ, lba))
-            return 0;
-        nvme_memcpy(dst, nvme_dma_virt + OFF_DATA, 512u);
+        while (done < count) {
+            u32 chunk = count - done;
+            if (chunk > 8u)
+                chunk = 8u;
+            if (!nvme_rw_blocks(NVME_IO_READ, lba + done, chunk))
+                return 0;
+            nvme_memcpy(dst + done * 512u, nvme_dma_virt + OFF_DATA, chunk * 512u);
+            done += chunk;
+        }
         return 1;
     }
-    /* 4096-byte logical block: read containing 4 KiB block, slice 512 B. */
-    u32 blk = lba >> 3;
-    u32 sub = (lba & 7u) << 9;
-    if (!nvme_rw_block(NVME_IO_READ, blk))
-        return 0;
-    nvme_memcpy(dst, nvme_dma_virt + OFF_DATA + sub, 512u);
+    /* 4096-byte logical block: read each covered 4 KiB block once. */
+    while (done < count) {
+        u32 cur = lba + done;
+        u32 blk = cur >> 3;
+        u32 sub_sec = cur & 7u;
+        u32 chunk = 8u - sub_sec;
+        if (chunk > count - done)
+            chunk = count - done;
+        if (!nvme_rw_block(NVME_IO_READ, blk))
+            return 0;
+        nvme_memcpy(dst + done * 512u, nvme_dma_virt + OFF_DATA + (sub_sec << 9), chunk * 512u);
+        done += chunk;
+    }
     return 1;
 }
 
-int nvme_write_sector(u32 lba, const u8 *src) {
-    if (!nvme_dev.present || !src || lba >= nvme_dev.sectors)
+int nvme_write_sectors(u32 lba, u32 count, const u8 *src) {
+    if (!nvme_dev.present || !src || count == 0u ||
+        lba >= nvme_dev.sectors || count > nvme_dev.sectors - lba)
         return 0;
+    u32 done = 0u;
     if (nvme_lba_shift == 9u) {
-        nvme_memcpy(nvme_dma_virt + OFF_DATA, src, 512u);
-        return nvme_rw_block(NVME_IO_WRITE, lba);
+        while (done < count) {
+            u32 chunk = count - done;
+            if (chunk > 8u)
+                chunk = 8u;
+            nvme_memcpy(nvme_dma_virt + OFF_DATA, src + done * 512u, chunk * 512u);
+            if (!nvme_rw_blocks(NVME_IO_WRITE, lba + done, chunk))
+                return 0;
+            done += chunk;
+        }
+        return 1;
     }
-    /* 4096-byte logical block: read-modify-write. */
-    u32 blk = lba >> 3;
-    u32 sub = (lba & 7u) << 9;
-    if (!nvme_rw_block(NVME_IO_READ, blk))
-        return 0;
-    nvme_memcpy(nvme_dma_virt + OFF_DATA + sub, src, 512u);
-    return nvme_rw_block(NVME_IO_WRITE, blk);
+    /* 4096-byte logical block: full aligned 8-sector blocks bypass RMW. */
+    while (done < count) {
+        u32 cur = lba + done;
+        u32 blk = cur >> 3;
+        u32 sub_sec = cur & 7u;
+        u32 chunk = 8u - sub_sec;
+        if (chunk > count - done)
+            chunk = count - done;
+        if (sub_sec == 0u && chunk == 8u) {
+            nvme_memcpy(nvme_dma_virt + OFF_DATA, src + done * 512u, 4096u);
+            if (!nvme_rw_block(NVME_IO_WRITE, blk))
+                return 0;
+        } else {
+            if (!nvme_rw_block(NVME_IO_READ, blk))
+                return 0;
+            nvme_memcpy(nvme_dma_virt + OFF_DATA + (sub_sec << 9), src + done * 512u, chunk * 512u);
+            if (!nvme_rw_block(NVME_IO_WRITE, blk))
+                return 0;
+        }
+        done += chunk;
+    }
+    return 1;
+}
+
+int nvme_read_sector(u32 lba, u8 *dst) {
+    return nvme_read_sectors(lba, 1u, dst);
+}
+
+int nvme_write_sector(u32 lba, const u8 *src) {
+    return nvme_write_sectors(lba, 1u, src);
 }
 
 int nvme_flush(void) {

@@ -15,6 +15,8 @@ int  ahci_present(void);
 void ahci_get_info(struct ahci_info *out);
 int  ahci_read_sector(unsigned int lba, unsigned char *dst);
 int  ahci_write_sector(unsigned int lba, const unsigned char *src);
+int  ahci_read_sectors(unsigned int lba, unsigned int count, unsigned char *dst);
+int  ahci_write_sectors(unsigned int lba, unsigned int count, const unsigned char *src);
 int  ahci_flush(void);
 
 #endif /* MINIOS_AHCI_H */

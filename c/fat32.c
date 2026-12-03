@@ -128,6 +128,22 @@ static int sec_flush_all(void) {
     return 1;
 }
 
+static int sec_sync_range(u32 lba, u32 count, int invalidate) {
+    u32 end = lba + count;
+    for (u32 i = 0; i < CACHE_SLOTS; i++) {
+        if (f32.cache_valid[i] && f32.cache_lba[i] >= lba && f32.cache_lba[i] < end) {
+            if (!invalidate) {
+                if (!sec_flush_slot(i))
+                    return 0;
+            } else {
+                f32.cache_dirty[i] = 0u;
+                f32.cache_valid[i] = 0u;
+            }
+        }
+    }
+    return 1;
+}
+
 static u8 *sec_read(u32 lba) {
     if (!f32.cache || lba >= f32.disk_secs)
         return 0;
@@ -1378,6 +1394,21 @@ int fat32_read(struct fat32_file *f, unsigned char *buf, unsigned int len) {
         u32 in_clus = f->offset % f32.clus_bytes;
         u32 sec_in_clus = in_clus >> 9;
         u32 in_sec = in_clus & 511u;
+        u32 left_in_clus = f32.spc - sec_in_clus;
+        u32 rem_secs = (rem - done) >> 9;
+        if (in_sec == 0u && left_in_clus >= 2u && rem_secs >= 2u) {
+            u32 nsec = (rem_secs < left_in_clus) ? rem_secs : left_in_clus;
+            if (nsec > 8u)
+                nsec = 8u;
+            u32 lba = clus_to_lba(clus) + sec_in_clus;
+            if (!sec_sync_range(lba, nsec, 0) ||
+                !blk_read_sectors(lba, nsec, buf + done))
+                return done ? (int)done : -1;
+            u32 bytes = nsec << 9;
+            f->offset += bytes;
+            done += bytes;
+            continue;
+        }
         const u8 *sec = sec_read(clus_to_lba(clus) + sec_in_clus);
         if (!sec)
             return done ? (int)done : -1;
@@ -1409,8 +1440,25 @@ int fat32_write(struct fat32_file *f, const unsigned char *buf, unsigned int len
         if (!fat_valid_clus(clus))
             break;
         u32 in_clus = f->offset % f32.clus_bytes;
-        u32 lba = clus_to_lba(clus) + (in_clus >> 9);
+        u32 sec_in_clus = in_clus >> 9;
+        u32 lba = clus_to_lba(clus) + sec_in_clus;
         u32 in_sec = in_clus & 511u;
+        u32 left_in_clus = f32.spc - sec_in_clus;
+        u32 rem_secs = (len - done) >> 9;
+        if (in_sec == 0u && left_in_clus >= 2u && rem_secs >= 2u) {
+            u32 nsec = (rem_secs < left_in_clus) ? rem_secs : left_in_clus;
+            if (nsec > 8u)
+                nsec = 8u;
+            (void)sec_sync_range(lba, nsec, 1);
+            if (!blk_write_sectors(lba, nsec, buf + done))
+                break;
+            u32 bytes = nsec << 9;
+            f->offset += bytes;
+            done += bytes;
+            if (f->offset > f->size)
+                f->size = f->offset;
+            continue;
+        }
         u32 chunk = 512u - in_sec;
         if (chunk > len - done)
             chunk = len - done;

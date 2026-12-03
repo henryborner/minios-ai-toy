@@ -148,7 +148,7 @@ static int ahci_exec_port(volatile u32 *p, u8 ata_cmd, u32 lba,
     ct[6] = (u8)((lba >> 16) & 0xFFu);
     ct[7] = (ata_cmd == ATA_CMD_IDENTIFY) ? 0x00u : 0x40u; /* LBA mode */
     ct[8] = (u8)((lba >> 24) & 0xFFu);
-    ct[12] = (data_len > 0u) ? 1u : 0u; /* 1 sector */
+    ct[12] = (data_len > 0u) ? (u8)(data_len >> 9) : 0u; /* sector count (1..8) */
 
     if (data_len > 0u) {
         volatile u32 *prdt = (volatile u32 *)(ct + 0x80u);
@@ -394,20 +394,48 @@ void ahci_get_info(struct ahci_info *out) {
         *out = ahci_dev;
 }
 
-int ahci_read_sector(u32 lba, u8 *dst) {
-    if (!ahci_dev.present || !ahci_port || !dst || lba >= ahci_dev.sectors)
+int ahci_read_sectors(u32 lba, u32 count, u8 *dst) {
+    if (!ahci_dev.present || !ahci_port || !dst || count == 0u ||
+        lba >= ahci_dev.sectors || count > ahci_dev.sectors - lba)
         return 0;
-    if (!ahci_exec_port(ahci_port, ATA_CMD_READ_DMA_EXT, lba, 0, 512u))
-        return 0;
-    ahci_memcpy(dst, ahci_dma_virt + OFF_DATA, 512u);
+    u32 done = 0u;
+    while (done < count) {
+        u32 chunk = count - done;
+        if (chunk > 8u)
+            chunk = 8u;
+        u32 bytes = chunk * 512u;
+        if (!ahci_exec_port(ahci_port, ATA_CMD_READ_DMA_EXT, lba + done, 0, bytes))
+            return 0;
+        ahci_memcpy(dst + done * 512u, ahci_dma_virt + OFF_DATA, bytes);
+        done += chunk;
+    }
     return 1;
 }
 
-int ahci_write_sector(u32 lba, const u8 *src) {
-    if (!ahci_dev.present || !ahci_port || !src || lba >= ahci_dev.sectors)
+int ahci_write_sectors(u32 lba, u32 count, const u8 *src) {
+    if (!ahci_dev.present || !ahci_port || !src || count == 0u ||
+        lba >= ahci_dev.sectors || count > ahci_dev.sectors - lba)
         return 0;
-    ahci_memcpy(ahci_dma_virt + OFF_DATA, src, 512u);
-    return ahci_exec_port(ahci_port, ATA_CMD_WRITE_DMA_EXT, lba, 1, 512u);
+    u32 done = 0u;
+    while (done < count) {
+        u32 chunk = count - done;
+        if (chunk > 8u)
+            chunk = 8u;
+        u32 bytes = chunk * 512u;
+        ahci_memcpy(ahci_dma_virt + OFF_DATA, src + done * 512u, bytes);
+        if (!ahci_exec_port(ahci_port, ATA_CMD_WRITE_DMA_EXT, lba + done, 1, bytes))
+            return 0;
+        done += chunk;
+    }
+    return 1;
+}
+
+int ahci_read_sector(u32 lba, u8 *dst) {
+    return ahci_read_sectors(lba, 1u, dst);
+}
+
+int ahci_write_sector(u32 lba, const u8 *src) {
+    return ahci_write_sectors(lba, 1u, src);
 }
 
 int ahci_flush(void) {

@@ -15,6 +15,8 @@ int  nvme_present(void);
 void nvme_get_info(struct nvme_info *out);
 int  nvme_read_sector(unsigned int lba, unsigned char *dst);
 int  nvme_write_sector(unsigned int lba, const unsigned char *src);
+int  nvme_read_sectors(unsigned int lba, unsigned int count, unsigned char *dst);
+int  nvme_write_sectors(unsigned int lba, unsigned int count, const unsigned char *src);
 int  nvme_flush(void);
 
 #endif /* MINIOS_NVME_H */

@@ -16,6 +16,8 @@ int  blk_select(int index);
 void blk_get_info(struct blk_info *out);
 int  blk_read_sector(unsigned int lba, unsigned char *dst);
 int  blk_write_sector(unsigned int lba, const unsigned char *src);
+int  blk_read_sectors(unsigned int lba, unsigned int count, unsigned char *dst);
+int  blk_write_sectors(unsigned int lba, unsigned int count, const unsigned char *src);
 int  blk_flush(void);
 
 #endif /* MINIOS_BLK_H */

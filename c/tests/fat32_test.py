@@ -200,18 +200,23 @@ def make_lfn_entries(long_name: str, short11: bytes) -> bytes:
     return bytes(out)
 
 
-def create_seeded_fat32_disk(img_path: Path) -> dict[str, int]:
-    """Create a 40 MB MBR-partitioned FAT32 image with host seed files."""
-    disk_mb = 40
-    total_sectors = disk_mb * 2048
+def create_seeded_fat32_disk(img_path: Path, spc: int = 1) -> dict[str, int]:
+    """Create an MBR-partitioned FAT32 image with host seed files.
+
+    ``spc`` is the cluster size in sectors.  FAT32 requires >= 65525 clusters,
+    so a bigger cluster needs a bigger volume: spc=1 keeps the historical
+    40 MB baseline, spc=8 grows to ~270 MB.  Multi-sector cluster sizes are
+    what exercise the bulk block I/O path in fat32_read/fat32_write.
+    """
     part_lba = 2048
-    part_secs = total_sectors - part_lba
-    spc = 1
     rsvd = 32
     nfats = 2
     fat_sz = 620
+    part_secs = max(79872, 65525 * spc + rsvd + nfats * fat_sz + 32)
+    part_secs = (part_secs + 2047) // 2048 * 2048
+    total_sectors = part_secs + part_lba
     data_secs = part_secs - rsvd - nfats * fat_sz
-    assert data_secs >= 65525
+    assert data_secs // spc >= 65525
 
     buf = bytearray(total_sectors * 512)
 
@@ -305,7 +310,8 @@ def create_seeded_fat32_disk(img_path: Path) -> dict[str, int]:
     fsi = bytearray(512)
     struct.pack_into("<I", fsi, 0, 0x41615252)
     struct.pack_into("<IIII", fsi, 484, 0x61417272,
-                     data_secs - (5 + t5b_nclus), t5b_start + t5b_nclus, 0xAA550000)
+                     data_secs // spc - (5 + t5b_nclus),
+                     t5b_start + t5b_nclus, 0xAA550000)
     # Set final signature word at offset 508 properly (0xAA550000 == bytes 00 00 55 AA)
     struct.pack_into("<I", fsi, 508, 0xAA550000)
     buf[voff + 512:voff + 1024] = fsi
@@ -640,14 +646,16 @@ def boot_qemu(td_path: Path, disk_img: Path, log: Path, name: str) -> tuple[subp
     return p, Hmp(port)
 
 
-def main() -> int:
+def main(spc: int = 1) -> int:
     if not IMAGE.exists() or IMAGE.stat().st_size != 1_474_560:
         raise SystemExit(f"bad MiniOS-C.img: {IMAGE}")
 
     with tempfile.TemporaryDirectory() as td:
         td_path = Path(td)
         disk_img = td_path / "fat32_hd.img"
-        info = create_seeded_fat32_disk(disk_img)
+        info = create_seeded_fat32_disk(disk_img, spc)
+        print(f"[fat32_test] cluster size = {spc} sector(s), "
+              f"{disk_img.stat().st_size // (1024 * 1024)} MB volume", flush=True)
 
         # ---- Session 1 ----
         log1 = td_path / "session1.log"
@@ -861,4 +869,6 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    import sys
+    _spc = int(sys.argv[1]) if len(sys.argv) > 1 else 1
+    raise SystemExit(main(_spc))

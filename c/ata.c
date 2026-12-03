@@ -202,10 +202,11 @@ void ata_get_info(struct ata_info *out) {
     *out = ata_dev;
 }
 
-static int ata_setup_lba28(u32 lba, u8 cmd) {
+static int ata_setup_lba28(u32 lba, u8 sec_cnt, u8 cmd) {
     u16 io = ata_dev.io_base;
     u16 ctrl = ata_dev.ctrl_base;
-    if (!ata_dev.present || lba >= ata_dev.sectors || lba >= 0x10000000u)
+    if (!ata_dev.present || sec_cnt == 0u || lba >= ata_dev.sectors ||
+        (u32)sec_cnt > ata_dev.sectors - lba || lba + (u32)sec_cnt > 0x10000000u)
         return 0;
 
     if (ata_use_lba) {
@@ -214,12 +215,12 @@ static int ata_setup_lba28(u32 lba, u8 cmd) {
         if (!ata_wait_not_bsy(io))
             return 0;
 
-        ata_outb(io + 2u, 1u);
+        ata_outb(io + 2u, sec_cnt);
         ata_outb(io + 3u, (u8)(lba & 0xFFu));
         ata_outb(io + 4u, (u8)((lba >> 8) & 0xFFu));
         ata_outb(io + 5u, (u8)((lba >> 16) & 0xFFu));
     } else {
-        if (ata_heads == 0u || ata_spt == 0u)
+        if (ata_heads == 0u || ata_spt == 0u || sec_cnt != 1u)
             return 0;
         u32 track = lba / (u32)ata_spt;
         u32 sect = (lba % (u32)ata_spt) + 1u;
@@ -240,33 +241,71 @@ static int ata_setup_lba28(u32 lba, u8 cmd) {
     return 1;
 }
 
-int ata_read_sector(unsigned int lba, unsigned char *dst) {
-    if (!dst || !ata_setup_lba28(lba, ATA_CMD_READ_PIO))
+int ata_read_sectors(unsigned int lba, unsigned int count, unsigned char *dst) {
+    if (!dst || count == 0u || !ata_dev.present ||
+        lba >= ata_dev.sectors || count > ata_dev.sectors - lba)
         return 0;
     u16 io = ata_dev.io_base;
-    if (!ata_wait_ready(io, 1))
-        return 0;
-    for (u32 i = 0; i < 256u; i++) {
-        u16 w = ata_inw(io);
-        dst[i * 2u] = (u8)(w & 0xFFu);
-        dst[i * 2u + 1u] = (u8)(w >> 8);
+    u32 max_chunk = ata_use_lba ? 8u : 1u;
+    u32 done = 0u;
+    while (done < count) {
+        u32 chunk = count - done;
+        if (chunk > max_chunk)
+            chunk = max_chunk;
+        if (!ata_setup_lba28(lba + done, (u8)chunk, ATA_CMD_READ_PIO))
+            return 0;
+        for (u32 s = 0; s < chunk; s++) {
+            if (!ata_wait_ready(io, 1))
+                return 0;
+            u8 *p = dst + (done + s) * 512u;
+            for (u32 i = 0; i < 256u; i++) {
+                u16 w = ata_inw(io);
+                p[i * 2u] = (u8)(w & 0xFFu);
+                p[i * 2u + 1u] = (u8)(w >> 8);
+            }
+            ata_io_delay(ata_dev.ctrl_base);
+        }
+        done += chunk;
     }
-    ata_io_delay(ata_dev.ctrl_base);
     return 1;
 }
 
-int ata_write_sector(unsigned int lba, const unsigned char *src) {
-    if (!src || !ata_setup_lba28(lba, ATA_CMD_WRITE_PIO))
+int ata_write_sectors(unsigned int lba, unsigned int count, const unsigned char *src) {
+    if (!src || count == 0u || !ata_dev.present ||
+        lba >= ata_dev.sectors || count > ata_dev.sectors - lba)
         return 0;
     u16 io = ata_dev.io_base;
-    if (!ata_wait_ready(io, 1))
-        return 0;
-    for (u32 i = 0; i < 256u; i++) {
-        u16 w = (u16)src[i * 2u] | ((u16)src[i * 2u + 1u] << 8);
-        ata_outw(io, w);
+    u32 max_chunk = ata_use_lba ? 8u : 1u;
+    u32 done = 0u;
+    while (done < count) {
+        u32 chunk = count - done;
+        if (chunk > max_chunk)
+            chunk = max_chunk;
+        if (!ata_setup_lba28(lba + done, (u8)chunk, ATA_CMD_WRITE_PIO))
+            return 0;
+        for (u32 s = 0; s < chunk; s++) {
+            if (!ata_wait_ready(io, 1))
+                return 0;
+            const u8 *p = src + (done + s) * 512u;
+            for (u32 i = 0; i < 256u; i++) {
+                u16 w = (u16)p[i * 2u] | ((u16)p[i * 2u + 1u] << 8);
+                ata_outw(io, w);
+            }
+            ata_io_delay(ata_dev.ctrl_base);
+        }
+        if (!ata_wait_ready(io, 0))
+            return 0;
+        done += chunk;
     }
-    ata_io_delay(ata_dev.ctrl_base);
-    return ata_wait_ready(io, 0);
+    return 1;
+}
+
+int ata_read_sector(unsigned int lba, unsigned char *dst) {
+    return ata_read_sectors(lba, 1u, dst);
+}
+
+int ata_write_sector(unsigned int lba, const unsigned char *src) {
+    return ata_write_sectors(lba, 1u, src);
 }
 
 int ata_flush(void) {

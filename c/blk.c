@@ -127,6 +127,34 @@ int blk_write_sector(unsigned int lba, const unsigned char *src) {
     return 0;
 }
 
+int blk_read_sectors(unsigned int lba, unsigned int count, unsigned char *dst) {
+    if (count == 0u)
+        return 1;
+    if (blk_backend == BLK_ATA)
+        return ata_read_sectors(lba, count, dst);
+    if (blk_backend == BLK_AHCI)
+        return ahci_read_sectors(lba, count, dst);
+    if (blk_backend == BLK_NVME)
+        return nvme_read_sectors(lba, count, dst);
+    if (blk_backend == BLK_USB)
+        return xhci_msc_read_sectors(lba, count, dst);
+    return 0;
+}
+
+int blk_write_sectors(unsigned int lba, unsigned int count, const unsigned char *src) {
+    if (count == 0u)
+        return 1;
+    if (blk_backend == BLK_ATA)
+        return ata_write_sectors(lba, count, src);
+    if (blk_backend == BLK_AHCI)
+        return ahci_write_sectors(lba, count, src);
+    if (blk_backend == BLK_NVME)
+        return nvme_write_sectors(lba, count, src);
+    if (blk_backend == BLK_USB)
+        return xhci_msc_write_sectors(lba, count, src);
+    return 0;
+}
+
 int blk_flush(void) {
     if (blk_backend == BLK_ATA)
         return ata_flush();

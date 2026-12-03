@@ -556,38 +556,68 @@ void xhci_msc_get_info(struct xhci_msc_info *out) {
     xhci_memcpy(out->model, xhci_msc.model, 44u);
 }
 
-int xhci_msc_read_sector(unsigned int lba, unsigned char *dst) {
+int xhci_msc_read_sectors(unsigned int lba, unsigned int count, unsigned char *dst) {
     u8 cdb[10];
-    if (!xhci_msc.present || !dst || lba >= xhci_msc.sectors)
+    if (!xhci_msc.present || !dst || count == 0u ||
+        lba >= xhci_msc.sectors || count > xhci_msc.sectors - lba)
         return 0;
-    xhci_memzero(cdb, 10u);
-    cdb[0] = 0x28u;                  /* READ(10) */
-    cdb[2] = (u8)(lba >> 24);
-    cdb[3] = (u8)(lba >> 16);
-    cdb[4] = (u8)(lba >> 8);
-    cdb[5] = (u8)lba;
-    cdb[7] = 0u;                     /* 1 block (bytes 7..8 = transfer length) */
-    cdb[8] = 1u;
-    if (!xhci_msc_bot(cdb, 10u, 512u, 1))
-        return 0;
-    xhci_memcpy(dst, xhci_core_virt + CORE_OFF_MSC_DATA, 512u);
+    u32 done = 0u;
+    while (done < count) {
+        u32 chunk = count - done;
+        if (chunk > 6u) /* fits in page 5 (+0x5200..+0x5DFF, 3072 B, no page cross) */
+            chunk = 6u;
+        u32 cur = lba + done;
+        u32 bytes = chunk * 512u;
+        xhci_memzero(cdb, 10u);
+        cdb[0] = 0x28u;              /* READ(10) */
+        cdb[2] = (u8)(cur >> 24);
+        cdb[3] = (u8)(cur >> 16);
+        cdb[4] = (u8)(cur >> 8);
+        cdb[5] = (u8)cur;
+        cdb[7] = 0u;
+        cdb[8] = (u8)chunk;
+        if (!xhci_msc_bot(cdb, 10u, bytes, 1))
+            return 0;
+        xhci_memcpy(dst + done * 512u, xhci_core_virt + CORE_OFF_MSC_DATA, bytes);
+        done += chunk;
+    }
     return 1;
 }
 
-int xhci_msc_write_sector(unsigned int lba, const unsigned char *src) {
+int xhci_msc_write_sectors(unsigned int lba, unsigned int count, const unsigned char *src) {
     u8 cdb[10];
-    if (!xhci_msc.present || !src || lba >= xhci_msc.sectors)
+    if (!xhci_msc.present || !src || count == 0u ||
+        lba >= xhci_msc.sectors || count > xhci_msc.sectors - lba)
         return 0;
-    xhci_memcpy(xhci_core_virt + CORE_OFF_MSC_DATA, src, 512u);
-    xhci_memzero(cdb, 10u);
-    cdb[0] = 0x2Au;                  /* WRITE(10) */
-    cdb[2] = (u8)(lba >> 24);
-    cdb[3] = (u8)(lba >> 16);
-    cdb[4] = (u8)(lba >> 8);
-    cdb[5] = (u8)lba;
-    cdb[7] = 0u;                     /* 1 block (bytes 7..8 = transfer length) */
-    cdb[8] = 1u;
-    return xhci_msc_bot(cdb, 10u, 512u, 0);
+    u32 done = 0u;
+    while (done < count) {
+        u32 chunk = count - done;
+        if (chunk > 6u)
+            chunk = 6u;
+        u32 cur = lba + done;
+        u32 bytes = chunk * 512u;
+        xhci_memcpy(xhci_core_virt + CORE_OFF_MSC_DATA, src + done * 512u, bytes);
+        xhci_memzero(cdb, 10u);
+        cdb[0] = 0x2Au;              /* WRITE(10) */
+        cdb[2] = (u8)(cur >> 24);
+        cdb[3] = (u8)(cur >> 16);
+        cdb[4] = (u8)(cur >> 8);
+        cdb[5] = (u8)cur;
+        cdb[7] = 0u;
+        cdb[8] = (u8)chunk;
+        if (!xhci_msc_bot(cdb, 10u, bytes, 0))
+            return 0;
+        done += chunk;
+    }
+    return 1;
+}
+
+int xhci_msc_read_sector(unsigned int lba, unsigned char *dst) {
+    return xhci_msc_read_sectors(lba, 1u, dst);
+}
+
+int xhci_msc_write_sector(unsigned int lba, const unsigned char *src) {
+    return xhci_msc_write_sectors(lba, 1u, src);
 }
 
 int xhci_msc_flush(void) {
