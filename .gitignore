@@ -18,6 +18,10 @@ __pycache__/
 
 # Scratch files
 /screenshots/*.bin
+# clock_term_test.py output: it renders the live RTC time, so it would differ
+# on every run and leave the tree dirty.  The curated stage screenshots that
+# live under screenshots/ stay tracked.
+/screenshots/c-clock-app.png
 /MiniOS-C-paintc.img
 /MiniOS-C.iso
 /platform.info
