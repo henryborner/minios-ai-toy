@@ -70,8 +70,18 @@ int kernel_fdc_lock(void);
 void kernel_fdc_unlock(void);
 int kernel_ata_lock(void);
 void kernel_ata_unlock(void);
+static int hd_vol_index(const char *s) {
+    if (!s || s[1] != ':')
+        return -1;
+    char c = s[0];
+    if (c >= 'a' && c <= 'z')
+        c = (char)(c - 'a' + 'A');
+    if (c >= 'D' && c <= (char)('D' + FAT32_MAX_VOLS - 1))
+        return (int)(c - 'D');
+    return -1;
+}
 static int is_hd_path(const char *s) {
-    return s && (s[0] == 'D' || s[0] == 'd') && s[1] == ':';
+    return hd_vol_index(s) >= 0;
 }
 static const char *strip_c_drive(const char *s) {
     if (s && (s[0] == 'C' || s[0] == 'c') && s[1] == ':') {
@@ -7535,10 +7545,10 @@ static int fd_rename(const char *old_name, const char *new_name) {
     char kold[256], knew[256];
     copy_cstr(old_name, kold, sizeof(kold));
     copy_cstr(new_name, knew, sizeof(knew));
-    int ohd = is_hd_path(kold);
-    int nhd = is_hd_path(knew);
-    if (ohd || nhd) {
-        if (!ohd || !nhd)
+    int ov = hd_vol_index(kold);
+    int nv = hd_vol_index(knew);
+    if (ov >= 0 || nv >= 0) {
+        if (ov < 0 || nv < 0 || ov != nv)
             return -1;
         __asm__ __volatile__("sti");
         int r = -1;
@@ -8825,14 +8835,20 @@ void kmain(void) {
         net_init();
     if (blk_init()) {
         int nblk = blk_device_count();
-        int mounted = 0;
-        for (int bi = 0; bi < nblk; bi++) {
-            if (blk_select(bi) && fat32_mount()) {
-                mounted = 1;
-                break;
+        int vol = 0;
+        for (int bi = 0; bi < nblk && vol < FAT32_MAX_VOLS; bi++) {
+            if (fat32_mount_at(vol, bi)) {
+                struct blk_info binfo;
+                blk_dev_get_info(bi, &binfo);
+                serial_puts("[blk] mounted ");
+                serial_putc((char)('D' + vol));
+                serial_puts(": (");
+                serial_puts(binfo.backend);
+                serial_puts(")\r\n");
+                vol++;
             }
         }
-        if (!mounted && nblk > 0)
+        if (nblk > 0)
             (void)blk_select(0);
     }
     gui_shell_boot(ctrl_seen || ctrl_down);

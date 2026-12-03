@@ -638,7 +638,10 @@ static void rt_norm_path(const char *in, char *out, size_t cap) {
         return;
     }
 
-    if ((in[0] == 'D' || in[0] == 'd') && in[1] == ':') {
+    if (in[1] == ':' && ((in[0] >= 'D' && in[0] <= 'G') || (in[0] >= 'd' && in[0] <= 'g'))) {
+        char drv = in[0];
+        if (drv >= 'a' && drv <= 'z')
+            drv = (char)(drv - 'a' + 'A');
         const char *p = in + 2;
         while (*p == '/' || *p == '\\')
             p++;
@@ -646,7 +649,7 @@ static void rt_norm_path(const char *in, char *out, size_t cap) {
             out[0] = 0;
             return;
         }
-        out[n++] = 'D';
+        out[n++] = drv;
         out[n++] = ':';
         out[n++] = '/';
         while (*p && n + 1 < cap) {

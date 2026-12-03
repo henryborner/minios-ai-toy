@@ -1032,7 +1032,10 @@ static void rt_norm_path(const char *in, char *out, size_t cap) {
             out[0] = 0;
         return;
     }
-    if ((in[0] == 'D' || in[0] == 'd') && in[1] == ':') {
+    if (in[1] == ':' && ((in[0] >= 'D' && in[0] <= 'G') || (in[0] >= 'd' && in[0] <= 'g'))) {
+        char drv = in[0];
+        if (drv >= 'a' && drv <= 'z')
+            drv = (char)(drv - 'a' + 'A');
         p = in + 2;
         while (*p == '/' || *p == '\\')
             p++;
@@ -1040,7 +1043,7 @@ static void rt_norm_path(const char *in, char *out, size_t cap) {
             out[0] = 0;
             return;
         }
-        out[n++] = 'D';
+        out[n++] = drv;
         out[n++] = ':';
         out[n++] = '/';
         while (*p && n + 1 < cap) {
@@ -1163,8 +1166,9 @@ int rename(const char *oldpath, const char *newpath) {
         return -1;
     if (sys_rename(on, nn) == 0)
         return 0;
-    if (((on[0] == 'D' && on[1] == ':') ? 1 : 0) ==
-        ((nn[0] == 'D' && nn[1] == ':') ? 1 : 0))
+    char od = (on[1] == ':' && on[0] >= 'D' && on[0] <= 'G') ? on[0] : 'C';
+    char nd = (nn[1] == ':' && nn[0] >= 'D' && nn[0] <= 'G') ? nn[0] : 'C';
+    if (od == nd)
         return -1;
     if (sys_stat_file(on, &st) < 0 || st.kind == 4u)
         return -1;

@@ -9,7 +9,8 @@ extern void *kernel_alloc_pages_zero(unsigned int pages);
 
 #define CACHE_SLOTS 32u
 
-static struct fat32_state {
+struct fat32_state {
+    int blk_idx;
     u8 mounted;
     u8 nfats;
     u8 fsinfo_dirty;
@@ -32,7 +33,11 @@ static struct fat32_state {
     u8 cache_valid[CACHE_SLOTS];
     u8 cache_dirty[CACHE_SLOTS];
     u32 cache_tick;
-} f32;
+};
+
+static struct fat32_state f32_vols[FAT32_MAX_VOLS];
+static struct fat32_state *cur_vol = &f32_vols[0];
+#define f32 (*cur_vol)
 
 /* Scratch buffers are file-scope so the small kernel stack stays safe. */
 static char s_lfn[261];
@@ -113,7 +118,7 @@ static u32 sec_pick_slot(u32 lba, int *out_hit) {
 
 static int sec_flush_slot(u32 idx) {
     if (idx < CACHE_SLOTS && f32.cache_valid[idx] && f32.cache_dirty[idx]) {
-        if (!blk_write_sector(f32.cache_lba[idx], f32.cache + idx * 512u))
+        if (!blk_dev_write_sector(f32.blk_idx, f32.cache_lba[idx], f32.cache + idx * 512u))
             return 0;
         f32.cache_dirty[idx] = 0u;
     }
@@ -157,7 +162,7 @@ static u8 *sec_read(u32 lba) {
         return 0;
     f32.cache_valid[s] = 0u;
     u8 *buf = f32.cache + s * 512u;
-    if (!blk_read_sector(lba, buf))
+    if (!blk_dev_read_sector(f32.blk_idx, lba, buf))
         return 0;
     f32.cache_valid[s] = 1u;
     f32.cache_dirty[s] = 0u;
@@ -659,9 +664,13 @@ static int try_mount_vbr(u32 lba) {
     return 1;
 }
 
-int fat32_mount(void) {
+int fat32_mount_at(int vol_idx, int blk_idx) {
+    if (vol_idx < 0 || vol_idx >= FAT32_MAX_VOLS)
+        return 0;
+    cur_vol = &f32_vols[vol_idx];
     struct blk_info bi;
-    blk_get_info(&bi);
+    blk_dev_get_info(blk_idx, &bi);
+    f32.blk_idx = blk_idx;
     f32.mounted = 0u;
     if (!bi.present)
         return 0;
@@ -707,13 +716,30 @@ int fat32_mount(void) {
     return 0;
 }
 
-int fat32_mounted(void) {
-    return f32.mounted ? 1 : 0;
+int fat32_mount(void) {
+    int bi = blk_current();
+    if (bi < 0)
+        bi = 0;
+    return fat32_mount_at(0, bi);
 }
 
-int fat32_flush(void) {
-    if (!f32.mounted)
+int fat32_vol_mounted(int vol_idx) {
+    if (vol_idx < 0 || vol_idx >= FAT32_MAX_VOLS)
         return 0;
+    return f32_vols[vol_idx].mounted ? 1 : 0;
+}
+
+int fat32_mounted(void) {
+    for (int i = 0; i < FAT32_MAX_VOLS; i++) {
+        if (f32_vols[i].mounted)
+            return 1;
+    }
+    return 0;
+}
+
+static int flush_cur_vol(void) {
+    if (!f32.mounted)
+        return 1;
     if (f32.fsinfo_dirty && f32.fsinfo_lba) {
         u8 *fi = sec_read(f32.fsinfo_lba);
         if (!fi)
@@ -726,7 +752,21 @@ int fat32_flush(void) {
     }
     if (!sec_flush_all())
         return 0;
-    return blk_flush();
+    return blk_dev_flush(f32.blk_idx);
+}
+
+int fat32_flush(void) {
+    int any = 0;
+    int ok = 1;
+    for (int i = 0; i < FAT32_MAX_VOLS; i++) {
+        if (!f32_vols[i].mounted)
+            continue;
+        any = 1;
+        cur_vol = &f32_vols[i];
+        if (!flush_cur_vol())
+            ok = 0;
+    }
+    return (any && ok) ? 1 : 0;
 }
 
 static u32 fat32_clus_to_kb(u32 clus, u32 spc) {
@@ -739,8 +779,11 @@ static u32 fat32_clus_to_kb(u32 clus, u32 spc) {
     return clus >> 1u;
 }
 
-int fat32_statfs(struct fat32_statfs *out) {
-    if (!f32.mounted || !out)
+int fat32_statfs_vol(int vol_idx, struct fat32_statfs *out) {
+    if (vol_idx < 0 || vol_idx >= FAT32_MAX_VOLS || !out)
+        return -1;
+    cur_vol = &f32_vols[vol_idx];
+    if (!f32.mounted)
         return -1;
     out->total_kb = fat32_clus_to_kb(f32.total_clus, f32.spc);
     out->free_kb = (f32.free_clus != 0xFFFFFFFFu)
@@ -749,6 +792,10 @@ int fat32_statfs(struct fat32_statfs *out) {
     out->cluster_bytes = f32.clus_bytes;
     copy_bytes(out->label, f32.label, 16u);
     return 0;
+}
+
+int fat32_statfs(struct fat32_statfs *out) {
+    return fat32_statfs_vol(0, out);
 }
 
 struct dir_loc {
@@ -1082,10 +1129,31 @@ static int dir_is_empty(u32 dir_clus) {
     return 1;
 }
 
+static int vol_from_path(const char *p) {
+    if (!p || p[1] != ':')
+        return -1;
+    char c = p[0];
+    if (c >= 'a' && c <= 'z')
+        c = (char)(c - 'a' + 'A');
+    if (c >= 'D' && c <= (char)('D' + FAT32_MAX_VOLS - 1))
+        return (int)(c - 'D');
+    return -1;
+}
+
+static int select_vol_for_path(const char *path) {
+    int v = vol_from_path(path);
+    if (v < 0)
+        v = 0;
+    if (v >= FAT32_MAX_VOLS)
+        return -1;
+    cur_vol = &f32_vols[v];
+    return f32.mounted ? v : -1;
+}
+
 static const char *strip_hd_prefix(const char *p) {
     if (!p)
         return 0;
-    if ((p[0] == 'D' || p[0] == 'd') && p[1] == ':')
+    if (vol_from_path(p) >= 0)
         p += 2;
     while (*p == '/' || *p == '\\')
         p++;
@@ -1304,6 +1372,8 @@ static u32 file_clus_at(struct fat32_file *f, u32 target_idx, int alloc_missing)
 }
 
 int fat32_stat(const char *path, unsigned int *out_size, unsigned int *out_kind) {
+    if (select_vol_for_path(path) < 0)
+        return -1;
     struct dir_loc loc;
     if (!resolve_path(path, &loc))
         return -1;
@@ -1315,9 +1385,11 @@ int fat32_stat(const char *path, unsigned int *out_size, unsigned int *out_kind)
 }
 
 int fat32_open(const char *path, unsigned int flags, struct fat32_file *out) {
-    if (!f32.mounted || !path || !out)
+    int vol = select_vol_for_path(path);
+    if (vol < 0 || !f32.mounted || !path || !out)
         return -1;
     zero_bytes(out, sizeof(*out));
+    out->vol = (u8)vol;
 
     struct dir_loc loc;
     if (resolve_path(path, &loc)) {
@@ -1377,7 +1449,10 @@ int fat32_open(const char *path, unsigned int flags, struct fat32_file *out) {
 }
 
 int fat32_read(struct fat32_file *f, unsigned char *buf, unsigned int len) {
-    if (!f32.mounted || !f || !buf)
+    if (!f || f->vol >= FAT32_MAX_VOLS)
+        return -1;
+    cur_vol = &f32_vols[f->vol];
+    if (!f32.mounted || !buf)
         return -1;
     if (f->offset >= f->size || len == 0u)
         return 0;
@@ -1402,7 +1477,7 @@ int fat32_read(struct fat32_file *f, unsigned char *buf, unsigned int len) {
                 nsec = 8u;
             u32 lba = clus_to_lba(clus) + sec_in_clus;
             if (!sec_sync_range(lba, nsec, 0) ||
-                !blk_read_sectors(lba, nsec, buf + done))
+                !blk_dev_read_sectors(f32.blk_idx, lba, nsec, buf + done))
                 return done ? (int)done : -1;
             u32 bytes = nsec << 9;
             f->offset += bytes;
@@ -1424,7 +1499,10 @@ int fat32_read(struct fat32_file *f, unsigned char *buf, unsigned int len) {
 }
 
 int fat32_write(struct fat32_file *f, const unsigned char *buf, unsigned int len) {
-    if (!f32.mounted || !f || !buf || !f->writable)
+    if (!f || f->vol >= FAT32_MAX_VOLS || !f->writable)
+        return -1;
+    cur_vol = &f32_vols[f->vol];
+    if (!f32.mounted || !buf)
         return -1;
     if (f->append)
         f->offset = f->size;
@@ -1450,7 +1528,7 @@ int fat32_write(struct fat32_file *f, const unsigned char *buf, unsigned int len
             if (nsec > 8u)
                 nsec = 8u;
             (void)sec_sync_range(lba, nsec, 1);
-            if (!blk_write_sectors(lba, nsec, buf + done))
+            if (!blk_dev_write_sectors(f32.blk_idx, lba, nsec, buf + done))
                 break;
             u32 bytes = nsec << 9;
             f->offset += bytes;
@@ -1490,6 +1568,9 @@ int fat32_write(struct fat32_file *f, const unsigned char *buf, unsigned int len
 }
 
 int fat32_seek(struct fat32_file *f, int offset, int whence) {
+    if (!f || f->vol >= FAT32_MAX_VOLS)
+        return -1;
+    cur_vol = &f32_vols[f->vol];
     if (!f)
         return -1;
     int base = 0;
@@ -1509,6 +1590,9 @@ int fat32_seek(struct fat32_file *f, int offset, int whence) {
 }
 
 int fat32_close(struct fat32_file *f) {
+    if (!f || f->vol >= FAT32_MAX_VOLS)
+        return 0;
+    cur_vol = &f32_vols[f->vol];
     if (!f)
         return -1;
     if (f->dirty && f32.mounted) {
@@ -1522,6 +1606,8 @@ int fat32_close(struct fat32_file *f) {
 }
 
 int fat32_unlink(const char *path) {
+    if (select_vol_for_path(path) < 0)
+        return -1;
     struct dir_loc loc;
     if (!resolve_path(path, &loc) || loc.is_root || loc.is_dir ||
         loc.dir_lba == 0u)
@@ -1543,6 +1629,8 @@ int fat32_unlink(const char *path) {
 }
 
 int fat32_mkdir(const char *path) {
+    if (select_vol_for_path(path) < 0)
+        return -1;
     struct dir_loc loc;
     if (resolve_path(path, &loc))
         return -1; /* already exists */
@@ -1612,6 +1700,8 @@ int fat32_mkdir(const char *path) {
 }
 
 int fat32_rmdir(const char *path) {
+    if (select_vol_for_path(path) < 0)
+        return -1;
     struct dir_loc loc;
     if (!resolve_path(path, &loc) || loc.is_root || !loc.is_dir ||
         loc.dir_lba == 0u)
@@ -1635,6 +1725,12 @@ int fat32_rmdir(const char *path) {
 }
 
 int fat32_rename(const char *old_path, const char *new_path) {
+    int vo = vol_from_path(old_path);
+    int vn = vol_from_path(new_path);
+    if (vo < 0) vo = 0;
+    if (vn < 0) vn = 0;
+    if (vo != vn || select_vol_for_path(old_path) < 0)
+        return -1;
     struct dir_loc old_loc;
     if (!resolve_path_ex(old_path, &old_loc, s_old_name, sizeof(s_old_name)) ||
         old_loc.is_root || old_loc.dir_lba == 0u)
@@ -1717,6 +1813,8 @@ int fat32_rename(const char *old_path, const char *new_path) {
 int fat32_readdir(const char *dir_path, unsigned int index,
                   char *out_name, unsigned int out_cap,
                   unsigned int *out_size, unsigned int *out_kind) {
+    if (select_vol_for_path(dir_path) < 0)
+        return 0;
     struct dir_loc loc;
     if (!resolve_path(dir_path, &loc) || !loc.is_dir)
         return 0;
@@ -1814,6 +1912,8 @@ int fat32_readdir(const char *dir_path, unsigned int index,
 
 int fat32_load_file_to(const char *path, unsigned char *dst,
                        unsigned int max, unsigned int *out_size) {
+    if (select_vol_for_path(path) < 0)
+        return -1;
     struct fat32_file f;
     if (!dst || !out_size)
         return 0;

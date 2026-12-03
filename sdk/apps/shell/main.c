@@ -179,7 +179,13 @@ static void shell_resolve_path(const char *arg, char out[256]) {
     }
 
     int is_c = ((arg[0] == 'C' || arg[0] == 'c') && arg[1] == ':');
-    int is_d = ((arg[0] == 'D' || arg[0] == 'd') && arg[1] == ':');
+    int is_d = (arg[1] == ':' && ((arg[0] >= 'D' && arg[0] <= 'G') || (arg[0] >= 'd' && arg[0] <= 'g')));
+    char hd_drv = (g_cwd[0] >= 'D' && g_cwd[0] <= 'G') ? g_cwd[0] : 'D';
+    if (is_d) {
+        hd_drv = arg[0];
+        if (hd_drv >= 'a' && hd_drv <= 'z')
+            hd_drv = (char)(hd_drv - 'a' + 'A');
+    }
 
     if (is_c) {
         const char *p = arg + 2;
@@ -267,7 +273,7 @@ static void shell_resolve_path(const char *arg, char out[256]) {
     }
 
     int o = 0;
-    out[o++] = 'D';
+    out[o++] = hd_drv;
     out[o++] = ':';
     out[o++] = '/';
     for (int i = 0; i < nseg; i++) {
@@ -293,11 +299,15 @@ static int shell_is_dir_path(const char *resolved) {
         return 0;
     if (strcmp(resolved, "C:/") == 0)
         return 1;
-    if (strcmp(resolved, "D:/") == 0) {
-        struct minios_diskinfo di;
-        return minios_disk_info(&di) == 0 && di.mounted != 0u;
+    if (resolved[0] >= 'D' && resolved[0] <= 'G' && strcmp(resolved + 1, ":/") == 0) {
+        if (resolved[0] == 'D') {
+            struct minios_diskinfo di;
+            return minios_disk_info(&di) == 0 && di.mounted != 0u;
+        }
+        struct minios_stat st;
+        return minios_stat(resolved, &st) == 0;
     }
-    if (strncmp(resolved, "D:/", 3) == 0) {
+    if (resolved[0] >= 'D' && resolved[0] <= 'G' && strncmp(resolved + 1, ":/", 2) == 0) {
         struct minios_stat st;
         return minios_stat(resolved, &st) == 0 && st.kind == MINIOS_FS_FAT32_DIR;
     }
@@ -313,8 +323,8 @@ static int shell_join_dir_base(const char *dir, const char *base, char out[256])
     copy_lfn_comp(base, lbase, sizeof(lbase));
     if (!lbase[0])
         return 0;
-    if (strcmp(dir, "D:/") == 0)
-        snprintf(out, 256, "D:/%s", lbase);
+    if (dir[0] >= 'D' && dir[0] <= 'G' && strcmp(dir + 1, ":/") == 0)
+        snprintf(out, 256, "%c:/%s", dir[0], lbase);
     else
         snprintf(out, 256, "%s/%s", dir, lbase);
     return 1;

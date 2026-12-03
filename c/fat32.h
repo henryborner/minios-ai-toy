@@ -11,6 +11,8 @@
 #define FAT32_KIND_FILE 3u
 #define FAT32_KIND_DIR  4u
 
+#define FAT32_MAX_VOLS  4
+
 struct fat32_file {
     unsigned int first_clus;
     unsigned int cur_clus;
@@ -22,7 +24,7 @@ struct fat32_file {
     unsigned char writable;
     unsigned char append;
     unsigned char dirty;
-    unsigned char _pad;
+    unsigned char vol;
 };
 
 struct fat32_statfs {
@@ -33,9 +35,12 @@ struct fat32_statfs {
 };
 
 int fat32_mount(void);
+int fat32_mount_at(int vol_idx, int blk_idx);
 int fat32_mounted(void);
+int fat32_vol_mounted(int vol_idx);
 int fat32_flush(void);
 int fat32_statfs(struct fat32_statfs *out);
+int fat32_statfs_vol(int vol_idx, struct fat32_statfs *out);
 int fat32_stat(const char *path, unsigned int *out_size, unsigned int *out_kind);
 int fat32_open(const char *path, unsigned int flags, struct fat32_file *out);
 int fat32_read(struct fat32_file *f, unsigned char *buf, unsigned int len);
