@@ -1636,7 +1636,7 @@ static int run_desktop(void) {
         }
 
         if (!ui.dirty && !need_draw) {
-            minios_sleep_ms(had_ev ? 16 : 32);
+            (void)minios_canvas_wait(250u);
             continue;
         }
         ui.dirty = 1;
@@ -2064,7 +2064,7 @@ int main(int argc, char **argv) {
         }
 
         if (!ui.dirty) {
-            minios_sleep_ms(16);
+            (void)minios_canvas_wait(250u);
             continue;
         }
 

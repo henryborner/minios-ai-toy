@@ -3580,6 +3580,8 @@ static void canvas_pixel(int x, int y, u32 color) {
         canvas_target[y * canvas_active->buf_w + x] = canvas_col8(color);
 }
 
+extern void kernel_wake_canvas_owner(u32 pid);
+
 static void canvas_push_event(u32 type, int x, int y, u32 buttons, u32 key) {
     u8 next = (u8)((canvas_qhead + 1) & 31);
     if (next == canvas_qtail)
@@ -3594,6 +3596,14 @@ static void canvas_push_event(u32 type, int x, int y, u32 buttons, u32 key) {
     e->width = (u32)canvas_w;
     e->height = (u32)canvas_h;
     canvas_qhead = next;
+    if (canvas_active && canvas_active->owner_pid)
+        kernel_wake_canvas_owner(canvas_active->owner_pid);
+}
+
+int gui_canvas_has_event(void) {
+    if (canvas_current_slot() < 0)
+        return 0;
+    return (canvas_qhead != canvas_qtail) ? 1 : 0;
 }
 
 int gui_canvas_w(void) {

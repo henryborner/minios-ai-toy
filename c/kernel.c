@@ -2019,6 +2019,7 @@ struct task {
     u32 sig_ignored;
     u8 wait_kbd;
     u8 wait_fdc;
+    u8 wait_canvas;
     kmutex_t *wait_mutex;
     u8 wait_pipe_write;
     u8 pipe_w_id;
@@ -2981,6 +2982,7 @@ static void __attribute__((unused)) task_clear_all(void) {
         tasks[t].sig_ignored = 0;
         tasks[t].wait_kbd = 0;
         tasks[t].wait_fdc = 0;
+        tasks[t].wait_canvas = 0;
         tasks[t].wait_mutex = 0;
         tasks[t].kesp = 0;
         tasks[t].tf = 0;
@@ -3391,6 +3393,7 @@ static int task_create(const char *name, const u8 *src, const u8 *end) {
     tasks[slot].sig_ignored = 0;
     tasks[slot].wait_kbd = 0;
     tasks[slot].wait_fdc = 0;
+    tasks[slot].wait_canvas = 0;
     tasks[slot].wait_mutex = 0;
     fpu_task_default(tasks[slot].fpu);
     task_set_name(slot, name);
@@ -3592,6 +3595,7 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
     tasks[slot].sig_ignored = 0;
     tasks[slot].wait_kbd = 0;
     tasks[slot].wait_fdc = 0;
+    tasks[slot].wait_canvas = 0;
     tasks[slot].wait_mutex = 0;
     fpu_task_default(tasks[slot].fpu);
     for (int f = 0; f < MAX_FDS; f++)
@@ -3900,6 +3904,7 @@ static void sched_timer_tick(u32 *frame) {
             (int)(ticks - tasks[t].sleep_until) >= 0) {
             tasks[t].sleep_until = 0;
             tasks[t].wait_fdc = 0;
+            tasks[t].wait_canvas = 0;
             tasks[t].state = TASK_READY;
         }
     }
@@ -4283,6 +4288,7 @@ int task_signal_pid(u32 pid, u8 sig) {
         tasks[t].sleep_until = 0;
         tasks[t].wait_kbd = 0;
         tasks[t].wait_fdc = 0;
+        tasks[t].wait_canvas = 0;
         tasks[t].wait_mutex = 0;
         tasks[t].waiting_pid = WAIT_NONE;
         tasks[t].wait_pipe = 0;
@@ -4492,6 +4498,10 @@ int task_bg_pid(u32 pid) {
             tasks[t].state = TASK_READY;
         } else if (tasks[t].wait_fdc) {
             tasks[t].wait_fdc = 0;
+            tasks[t].sleep_until = 0;
+            tasks[t].state = TASK_READY;
+        } else if (tasks[t].wait_canvas) {
+            tasks[t].wait_canvas = 0;
             tasks[t].sleep_until = 0;
             tasks[t].state = TASK_READY;
         } else if (tasks[t].wait_kbd != 0) {
@@ -4818,6 +4828,43 @@ static void task_sleep_block(u32 ms, u32 frame) {
     tasks[current_task].sleep_until = ticks + ms / 10 + 1;
     SYS_RET(frame) = 0;
     sched_yield();
+}
+
+void kernel_wake_canvas_owner(u32 pid) {
+    if (pid == 0u || !scheduler_active)
+        return;
+    u32 flags = irq_save_flags();
+    for (int t = 1; t < task_cap; t++) {
+        if (tasks[t].state == TASK_BLOCKED && tasks[t].wait_canvas &&
+            tasks[t].pid == pid) {
+            tasks[t].wait_canvas = 0;
+            tasks[t].sleep_until = 0;
+            tasks[t].state = TASK_READY;
+            break;
+        }
+    }
+    irq_restore_flags(flags);
+}
+
+static void task_canvas_wait_block(u32 ms, u32 frame) {
+    if (gui_canvas_has_event()) {
+        SYS_RET(frame) = 1u;
+        return;
+    }
+    if (ms == 0u || !scheduler_active ||
+        current_task <= 0 || current_task >= task_cap) {
+        SYS_RET(frame) = 0u;
+        return;
+    }
+    if (ms > 60000u)
+        ms = 60000u;
+    tasks[current_task].wait_canvas = 1;
+    tasks[current_task].sleep_until = ticks + ms / 10u + 1u;
+    tasks[current_task].state = TASK_BLOCKED;
+    sched_yield();
+    tasks[current_task].wait_canvas = 0;
+    tasks[current_task].sleep_until = 0;
+    SYS_RET(frame) = gui_canvas_has_event() ? 1u : 0u;
 }
 
 int run_pack_program(const char *name) {
@@ -7799,6 +7846,8 @@ static void sys_canvas(u32 arg, u32 frame) {
             SYS_RET(frame) = (u32)gui_clip_get(req.buf, req.max);
         else
             SYS_RET(frame) = 0xFFFFFFFFu;
+    } else if (op == 13) {
+        task_canvas_wait_block(title, frame);
     } else {
         SYS_RET(frame) = 0xFFFFFFFFu;
     }

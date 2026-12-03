@@ -85,6 +85,7 @@ int gui_canvas_w(void);
 int gui_canvas_h(void);
 int gui_canvas_cmd(const struct gui_canvas_cmd *cmd);
 int gui_canvas_event(struct gui_canvas_event *out);
+int gui_canvas_has_event(void);
 
 extern int scr_w;
 extern int scr_h;

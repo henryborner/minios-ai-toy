@@ -926,7 +926,7 @@ int main(int argc, char **argv) {
         if (minios_poll_ctrl_c())
             break;
         if (!got_ev && !g_save_fp)
-            minios_sleep_ms(16);
+            (void)minios_canvas_wait(250u);
     }
 
     if (g_save_fp) {

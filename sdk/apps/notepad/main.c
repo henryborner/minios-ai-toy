@@ -1468,7 +1468,7 @@ int main(int argc, char **argv) {
         }
 
         if (!ui.dirty) {
-            minios_sleep_ms(16);
+            (void)minios_canvas_wait(250u);
             continue;
         }
 

@@ -551,7 +551,7 @@ int main(int argc, char **argv) {
             else if (g_tab == 1) dirty = 1;
         }
         if (dirty && running) { last_theme = minios_get_theme(); render(); }
-        else minios_sleep_ms(16);
+        else if (running) (void)minios_canvas_wait(250u);
     }
 
     minios_canvas_capture(0);
