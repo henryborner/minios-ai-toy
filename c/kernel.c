@@ -4092,6 +4092,51 @@ static void crash_disk_dump(u32 vector) {
     serial_puts(ok ? "BSOD disk dump OK\r\n" : "BSOD disk dump FAILED\r\n");
 }
 
+/* Is the 4 KiB page containing `addr` present in the address space that is
+ * currently loaded?  The BSOD backtrace follows EBP, which on a corrupted
+ * stack is an arbitrary number, and taking a second fault inside the fault
+ * handler turns a useful dump into a reboot - so every dereference has to be
+ * proved mapped first.
+ *
+ * The walk itself cannot fault: it dereferences page tables through the 4 KiB
+ * direct map, and page tables always come from the frame pool (>= 8 MiB),
+ * which is inside the window direct_ptr() maps.  A PDPE/PDE that is present
+ * but points at a garbage physical address still lands somewhere the direct
+ * map covers, so the Present checks below bound the walk, they are not the
+ * only thing keeping it alive.
+ *
+ * PAE CR3 only guarantees 32-byte alignment, and boot_pdpt is declared
+ * aligned(32) rather than page aligned, so the low 5 bits are the only ones
+ * that may be dropped.
+ *
+ * Page tables themselves can sit below DIRECT_PHYS_START - boot_pdpt lives in
+ * kernel .bss at ~1-3 MiB - and direct_ptr() only defines the window from
+ * 4 MiB upwards (it would hand back an address below DIRECT_BASE that is not
+ * mapped).  Everything under 4 MiB is identity mapped, so use the physical
+ * address directly there. */
+static const void *bsod_phys_ptr(u32 phys) {
+    if (phys < DIRECT_PHYS_START)
+        return (const void *)phys;
+    return direct_ptr(phys);
+}
+
+static int bsod_page_present(u32 addr) {
+    u32 cr3;
+    __asm__ __volatile__("mov %%cr3, %0" : "=r"(cr3));
+    const u64 *pdpt = (const u64 *)bsod_phys_ptr(cr3 & 0xFFFFFFE0u);
+    u64 pdpe = pdpt[(addr >> 30) & 3u];
+    if ((pdpe & 1ULL) == 0)
+        return 0;
+    const u64 *pd = (const u64 *)bsod_phys_ptr((u32)(pdpe & PAE_ADDR_MASK));
+    u64 pde = pd[(addr >> 21) & 0x1FFu];
+    if ((pde & 1ULL) == 0)
+        return 0;
+    if ((pde & 0x80ULL) != 0)          /* 2 MiB page: covers the whole range */
+        return 1;
+    const u64 *pt = (const u64 *)bsod_phys_ptr((u32)(pde & PAE_ADDR_MASK));
+    return (pt[(addr >> 12) & 0x1FFu] & 1ULL) != 0;
+}
+
 static void bsod_show(u32 vector, u32 *frame) {
     __asm__ __volatile__("cli");
     crash_log_len = 0;
@@ -4137,6 +4182,10 @@ static void bsod_show(u32 vector, u32 *frame) {
         u32 bp = frame[2];
         for (int depth = 0; depth < 6; depth++) {
             if ((bp & 3u) != 0u || bp < 0x10000u || bp >= 0x3FFFF0u)
+                break;
+            /* bp+4 can straddle into the next 4 KiB page, which may be one of
+             * the task guard pages - check both ends before touching memory. */
+            if (!bsod_page_present(bp) || !bsod_page_present(bp + 4u))
                 break;
             u32 next_bp = *(const u32 *)bp;
             u32 ret_ip = *(const u32 *)(bp + 4u);
