@@ -278,28 +278,28 @@ def main() -> int:
         "-ffreestanding", "-fno-pic", "-fno-pie", "-fno-stack-protector",
         "-fno-builtin", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
         "-mno-sse", "-mno-mmx", "-mno-80387", "-msoft-float",
-        "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "kernel.c", "-o", str(kernel_o),
+        "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections", "-fno-omit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "kernel.c", "-o", str(kernel_o),
     ])
     run([
         clang, "--target=i386-unknown-none-elf", "-m32", "-march=i586",
         "-ffreestanding", "-fno-pic", "-fno-pie", "-fno-stack-protector",
         "-fno-builtin", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
         "-mno-sse", "-mno-mmx", "-mno-80387", "-msoft-float",
-        "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "umpz.c", "-o", str(umpz_o),
+        "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections", "-fno-omit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "umpz.c", "-o", str(umpz_o),
     ])
     run([
         clang, "--target=i386-unknown-none-elf", "-m32", "-march=i586",
         "-ffreestanding", "-fno-pic", "-fno-pie", "-fno-stack-protector",
         "-fno-builtin", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
         "-mno-sse", "-mno-mmx", "-mno-80387", "-msoft-float",
-        "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "gui.c", "-o", str(gui_o),
+        "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections", "-fno-omit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "gui.c", "-o", str(gui_o),
     ])
     run([
         clang, "--target=i386-unknown-none-elf", "-m32", "-march=i586",
         "-ffreestanding", "-fno-pic", "-fno-pie", "-fno-stack-protector",
         "-fno-builtin", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
         "-mno-sse", "-mno-mmx", "-mno-80387", "-msoft-float",
-        "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections", "-fomit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "fdc.c", "-o", str(fdc_o),
+        "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections", "-fno-omit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "fdc.c", "-o", str(fdc_o),
     ])
     for src_name, obj_path in [
         ("pci.c", pci_o),
@@ -318,7 +318,7 @@ def main() -> int:
             "-fno-builtin", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
             "-mno-sse", "-mno-mmx", "-mno-80387", "-msoft-float",
             "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections",
-            "-fomit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra",
+            "-fno-omit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra",
             "-c", src_name, "-o", str(obj_path),
         ])
     run([
