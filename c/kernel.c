@@ -4181,7 +4181,17 @@ static void bsod_show(u32 vector, u32 *frame) {
         bsod_hex(&x, &y, "eax:    ", frame[7]);
         u32 bp = frame[2];
         for (int depth = 0; depth < 6; depth++) {
-            if ((bp & 3u) != 0u || bp < 0x10000u || bp >= 0x3FFFF0u)
+            /* A kernel stack is either task 0's static one just under 4 MiB,
+             * or a Ring-3 task's, which is allocated from the frame pool and
+             * therefore lives in the 12 MiB 4 KiB direct window at
+             * DIRECT_BASE.  Both are legitimate EBP values - the original
+             * "bp < 0x3FFFF0" only admitted the first, which is why a fault
+             * taken on a task's kernel stack never produced a single bt line.
+             * The 8-byte tail keeps bp + 4 inside the window. */
+            int in_low_kstack = (bp >= 0x10000u && bp < 0x3FFFF0u);
+            int in_dir_kstack = (bp >= DIRECT_BASE &&
+                                 bp < DIRECT_BASE + (LOW_POOL_END - DIRECT_PHYS_START) - 8u);
+            if ((bp & 3u) != 0u || (!in_low_kstack && !in_dir_kstack))
                 break;
             /* bp+4 can straddle into the next 4 KiB page, which may be one of
              * the task guard pages - check both ends before touching memory. */
