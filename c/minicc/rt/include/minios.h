@@ -279,6 +279,15 @@ static inline int minios_canvas_wait(uint32_t timeout_ms) {
     return (int)ret;
 }
 
+static inline int minios_klog_read(char *buf, uint32_t cap) {
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80"
+                         : "=a"(ret)
+                         : "a"(38u), "b"(11u), "c"((uint32_t)buf), "d"(cap)
+                         : "memory", "cc");
+    return (int)ret;
+}
+
 /* ---- Network (SYS_NET) ---- */
 #define MINIOS_SYS_NET 45u
 #define MINIOS_NET_OP_INFO    (0u)

@@ -482,7 +482,7 @@ static const char *const k_builtin_names[] = {
     "rmdir", "mv", "hdinfo", "cat", "grep",
     "head", "wc", "cp", "rm", "touch", "ps", "jobs", "kill", "stop", "bg",
     "fg", "mem", "uptime", "sync", "files", "sysinfo", "about", "newcon",
-    "theme", "reboot", "halt", "shutdown", "poweroff", "sh", "exec", "exit", "cc", "py", "python",
+    "dmesg", "theme", "reboot", "halt", "shutdown", "poweroff", "sh", "exec", "exit", "cc", "py", "python",
     "calc", "clock", "top", "snake", "life", "games", "paint", "bench", "demos",
     "plot", "futil", "df", "xxd", "edit", "selftest", "metrics", "regress",
     "upload", "uploadb", "download", "keymap", "cpu", "time", "date", NULL
@@ -864,7 +864,7 @@ static int is_builtin_cmd(const char *cmd) {
         "mkdir", "rmdir", "mv", "hdinfo", "cat", "grep",
         "head", "wc", "cp", "rm", "touch", "ps", "jobs", "kill", "stop", "bg",
         "fg", "mem", "uptime", "sync", "files", "sysinfo", "about", "newcon",
-        "theme", "reboot", "halt", "shutdown", "poweroff", "sh", "exit", NULL
+        "dmesg", "theme", "reboot", "halt", "shutdown", "poweroff", "sh", "exit", NULL
     };
     for (int i = 0; list[i]; i++)
         if (ci_eq(cmd, list[i]))
@@ -1553,6 +1553,47 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         }
         sink_puts(out, "console limit reached.\n");
         return 1;
+    }
+    if (ci_eq(cmd, "dmesg")) {
+        char *kb = (char *)malloc(16384u);
+        if (!kb) {
+            sink_puts(out, "dmesg: out of memory\n");
+            return 1;
+        }
+        int n = minios_klog_read(kb, 16383u);
+        if (n < 0) {
+            free(kb);
+            sink_puts(out, "dmesg: read failed\n");
+            return 1;
+        }
+        kb[n] = '\0';
+        int max_lines = 0;
+        if (argc >= 2) {
+            for (const char *q = argv[1]; *q >= '0' && *q <= '9'; q++)
+                max_lines = max_lines * 10 + (*q - '0');
+        }
+        const char *start = kb;
+        if (max_lines > 0 && n > 0) {
+            int seen = 0;
+            int idx = n - 1;
+            if (kb[idx] == '\n') idx--;
+            while (idx >= 0) {
+                if (kb[idx] == '\n') {
+                    seen++;
+                    if (seen >= max_lines) {
+                        start = kb + idx + 1;
+                        break;
+                    }
+                }
+                idx--;
+            }
+        }
+        if (*start)
+            sink_puts(out, start);
+        if (n > 0 && kb[n - 1] != '\n')
+            sink_puts(out, "\n");
+        free(kb);
+        return 0;
     }
     if (ci_eq(cmd, "theme")) {
         if (argc < 2) {

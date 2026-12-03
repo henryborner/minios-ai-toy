@@ -330,11 +330,28 @@ static void serial_init(void) {
     serial_ready = 1;
 }
 
-static void serial_putc(char ch) {
+#define KLOG_SIZE 16384u
+#define KLOG_MASK (KLOG_SIZE - 1u)
+static char klog_buf[KLOG_SIZE];
+static u32 klog_head;
+
+static void klog_putc(char ch) {
+    if (ch == '\r')
+        return;
+    klog_buf[klog_head & KLOG_MASK] = ch;
+    klog_head++;
+}
+
+static void serial_putc_raw(char ch) {
     if (!serial_ready)
         return;
     while (!(inb(COM1 + 5) & 0x20)) {}
     outb(COM1, (u8)ch);
+}
+
+static void serial_putc(char ch) {
+    klog_putc(ch);
+    serial_putc_raw(ch);
 }
 
 void serial_puts(const char *s) {
@@ -4117,6 +4134,22 @@ static void bsod_show(u32 vector, u32 *frame) {
         bsod_hex(&x, &y, "edx:    ", frame[5]);
         bsod_hex(&x, &y, "ecx:    ", frame[6]);
         bsod_hex(&x, &y, "eax:    ", frame[7]);
+        u32 bp = frame[2];
+        for (int depth = 0; depth < 6; depth++) {
+            if ((bp & 3u) != 0u || bp < 0x10000u || bp >= 0x3FFFF0u)
+                break;
+            u32 next_bp = *(const u32 *)bp;
+            u32 ret_ip = *(const u32 *)(bp + 4u);
+            if (ret_ip == 0u)
+                break;
+            char lbl[8];
+            lbl[0] = 'b'; lbl[1] = 't'; lbl[2] = (char)('0' + depth);
+            lbl[3] = ':'; lbl[4] = ' '; lbl[5] = ' '; lbl[6] = ' '; lbl[7] = 0;
+            bsod_hex(&x, &y, lbl, ret_ip);
+            if (next_bp <= bp)
+                break;
+            bp = next_bp;
+        }
     } else {
         bsod_puts(&x, &y, "double fault task gate\n");
         bsod_hex(&x, &y, "old eip: ", tss.eip);
@@ -7903,7 +7936,7 @@ static void sys_hw_io(u32 arg, u32 frame) {
     } else if (op == 1) {
         if (b <= 65536 && user_ptr_ok(a, b)) {
             for (u32 i = 0; i < b; i++)
-                serial_putc((char)((const u8 *)a)[i]);
+                serial_putc_raw((char)((const u8 *)a)[i]);
             SYS_RET(frame) = b;
         } else {
             SYS_RET(frame) = 0;
@@ -8140,6 +8173,24 @@ static void sys_sys_ctl(u32 arg, u32 frame) {
         memset(&rtc, 0, sizeof(rtc));
         kernel_rtc_read(&rtc);
         r = copy_to_user(a1, &rtc, sizeof(rtc)) ? 0 : -1;
+    } else if (op == 11) {
+        u32 cap = SYS_ARG3(frame);
+        if (cap > KLOG_SIZE)
+            cap = KLOG_SIZE;
+        if (!user_ptr_writable(a1, cap)) {
+            r = -1;
+        } else {
+            u32 flags = irq_save_flags();
+            u32 total = klog_head;
+            u32 live = (total > KLOG_SIZE) ? KLOG_SIZE : total;
+            u32 n = (live < cap) ? live : cap;
+            u32 start = total - n;
+            u8 *dst = (u8 *)a1;
+            for (u32 i = 0; i < n; i++)
+                dst[i] = (u8)klog_buf[(start + i) & KLOG_MASK];
+            irq_restore_flags(flags);
+            r = (int)n;
+        }
     } else if (op == 3) {
         gui_theme((int)a1);
         r = 0;
