@@ -309,6 +309,9 @@ def create_seeded_fat32_disk(img_path: Path, spc: int = 1) -> dict[str, int]:
     # FSInfo
     fsi = bytearray(512)
     struct.pack_into("<I", fsi, 0, 0x41615252)
+    # FSInfo stores the free cluster count in *clusters*; it only looked like
+    # sectors because every volume used to be spc=1.  Getting this wrong makes
+    # the guest trust a bogus free count and misbehave on spc>1 volumes.
     struct.pack_into("<IIII", fsi, 484, 0x61417272,
                      data_secs // spc - (5 + t5b_nclus),
                      t5b_start + t5b_nclus, 0xAA550000)

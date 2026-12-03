@@ -71,6 +71,12 @@ jobs:
       - name: Run ATA/FAT32 disk suite
         run: python3 c/tests/fat32_test.py
 
+      # Same suite on 4 KiB clusters (8 sectors).  Every volume above uses
+      # spc=1, which makes fat32_read/fat32_write never reach the multi-sector
+      # bulk path added in 429befa; this pass is what covers blk_*_sectors.
+      - name: Run ATA/FAT32 disk suite (8-sector clusters, bulk block I/O)
+        run: python3 c/tests/fat32_test.py 8
+
       - name: Run headless Ring-3 Desktop & Paint GUI suite
         run: python3 c/tests/desktop_gui_test.py
 
