@@ -2340,6 +2340,20 @@ static int kernel_net_lock(void) {
     }
 }
 
+static int kernel_net_trylock(void) {
+    if (current_task < 0 || current_task >= task_cap)
+        return 0;
+    u32 flags = irq_save_flags();
+    if (net_lock_owner < 0 || net_lock_owner == current_task) {
+        net_lock_owner = current_task;
+        net_lock_depth++;
+        irq_restore_flags(flags);
+        return 1;
+    }
+    irq_restore_flags(flags);
+    return 0;
+}
+
 static void kernel_net_unlock(void) {
     u32 flags = irq_save_flags();
     if (net_lock_owner == current_task) {
@@ -8550,8 +8564,10 @@ void kmain(void) {
         task_reap_done();
         gui_shell_poll();
         kernel_keyboard_led_poll();
-        if (net_lock_owner < 0)
+        if (kernel_net_trylock()) {
             net_poll_once(16u);
+            kernel_net_unlock();
+        }
         if (autoexec_pending && (int)(ticks - autoexec_at) >= 0) {
             autoexec_pending = 0;
             if (ctrl_seen || ctrl_down)

@@ -177,7 +177,7 @@ static int e1000_dev_supported(u16 did)
     case 0x101Du: case 0x101Eu: case 0x1026u: case 0x1027u:
     case 0x1028u: case 0x1075u: case 0x1076u: case 0x1077u:
     case 0x1078u: case 0x1079u: case 0x107Au: case 0x107Bu:
-    case 0x107Cu:
+    case 0x107Cu: case 0x10D3u:
         return 1;
     default:
         return 0;

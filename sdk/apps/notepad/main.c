@@ -78,6 +78,9 @@ struct undo_snap { char *data; int bytes; int row; int col; };
 static struct undo_snap g_undo[UNDO_MAX];
 static int g_undo_cnt = 0;
 static int g_undo_bytes = 0;
+static struct undo_snap g_redo[UNDO_MAX];
+static int g_redo_cnt = 0;
+static int g_redo_bytes = 0;
 static int g_undo_typing = 0;
 
 static void ed_undo_clear(void);
@@ -94,8 +97,9 @@ static const char *const k_menu_file[9] = {
     "---",
     "Exit\tCtrl+Q"
 };
-static const char *const k_menu_edit[17] = {
+static const char *const k_menu_edit[18] = {
     "Undo\tCtrl+Z",
+    "Redo\tCtrl+Y",
     "Copy Line\tCtrl+C",
     "Cut Line\tCtrl+X",
     "Paste\tCtrl+V",
@@ -596,35 +600,40 @@ static void ensure_cursor_visible(int vis_rows, int vis_cols) {
     if (g_left < 0) g_left = 0;
 }
 
-static void ed_undo_clear(void) {
-    for (int i = 0; i < g_undo_cnt; i++)
-        free(g_undo[i].data);
+static void ed_snap_clear(struct undo_snap *stk, int *cnt, int *bytes) {
+    for (int i = 0; i < *cnt; i++)
+        free(stk[i].data);
     for (int i = 0; i < UNDO_MAX; i++) {
-        g_undo[i].data = NULL;
-        g_undo[i].bytes = 0;
+        stk[i].data = NULL;
+        stk[i].bytes = 0;
     }
-    g_undo_cnt = 0;
-    g_undo_bytes = 0;
+    *cnt = 0;
+    *bytes = 0;
+}
+
+static void ed_undo_clear(void) {
+    ed_snap_clear(g_undo, &g_undo_cnt, &g_undo_bytes);
+    ed_snap_clear(g_redo, &g_redo_cnt, &g_redo_bytes);
     g_undo_typing = 0;
 }
 
-static void ed_undo_push(void) {
+static void ed_snap_push(struct undo_snap *stk, int *cnt, int *bytes) {
     int need = 0;
     for (int r = 0; r < g_nlines; r++)
         need += (int)strlen(g_lines[r]) + 1;
     if (need <= 0)
         return;
-    while (g_undo_cnt >= UNDO_MAX ||
-           (g_undo_cnt > 0 && g_undo_bytes + need > UNDO_MEM_CAP)) {
-        if (g_undo_cnt <= 0)
+    while (*cnt >= UNDO_MAX ||
+           (*cnt > 0 && *bytes + need > UNDO_MEM_CAP)) {
+        if (*cnt <= 0)
             break;
-        g_undo_bytes -= g_undo[0].bytes;
-        free(g_undo[0].data);
-        for (int i = 0; i + 1 < g_undo_cnt; i++)
-            g_undo[i] = g_undo[i + 1];
-        g_undo_cnt--;
+        *bytes -= stk[0].bytes;
+        free(stk[0].data);
+        for (int i = 0; i + 1 < *cnt; i++)
+            stk[i] = stk[i + 1];
+        (*cnt)--;
     }
-    if (g_undo_cnt >= UNDO_MAX || g_undo_bytes + need > UNDO_MEM_CAP)
+    if (*cnt >= UNDO_MAX || *bytes + need > UNDO_MEM_CAP)
         return;
     char *buf = (char *)malloc((size_t)need);
     if (!buf)
@@ -639,33 +648,16 @@ static void ed_undo_push(void) {
             buf[p++] = '\n';
     }
     buf[p] = '\0';
-    g_undo[g_undo_cnt].data = buf;
-    g_undo[g_undo_cnt].bytes = need;
-    g_undo[g_undo_cnt].row = g_row;
-    g_undo[g_undo_cnt].col = g_col;
-    g_undo_cnt++;
-    g_undo_bytes += need;
+    stk[*cnt].data = buf;
+    stk[*cnt].bytes = need;
+    stk[*cnt].row = g_row;
+    stk[*cnt].col = g_col;
+    (*cnt)++;
+    *bytes += need;
 }
 
-static void ed_undo_pop(int vis_rows, int vis_cols) {
-    if (g_undo_cnt <= 0) {
-        strcpy(g_status, "Nothing to undo");
-        g_undo_typing = 0;
-        return;
-    }
-    g_undo_cnt--;
-    g_undo_bytes -= g_undo[g_undo_cnt].bytes;
-    char *data = g_undo[g_undo_cnt].data;
-    int row = g_undo[g_undo_cnt].row;
-    int col = g_undo[g_undo_cnt].col;
-    g_undo[g_undo_cnt].data = NULL;
-    g_undo[g_undo_cnt].bytes = 0;
-    if (!data) {
-        strcpy(g_status, "Nothing to undo");
-        g_undo_typing = 0;
-        return;
-    }
-
+static void ed_snap_restore(char *data, int row, int col,
+                            int vis_rows, int vis_cols, const char *msg) {
     g_nlines = 0;
     int p = 0;
     int len = (int)strlen(data);
@@ -704,7 +696,56 @@ static void ed_undo_pop(int vis_rows, int vis_cols) {
     g_mod = 1;
     g_undo_typing = 0;
     ensure_cursor_visible(vis_rows, vis_cols);
-    strcpy(g_status, "Undo");
+    strcpy(g_status, msg);
+}
+
+static void ed_undo_push(void) {
+    ed_snap_clear(g_redo, &g_redo_cnt, &g_redo_bytes);
+    ed_snap_push(g_undo, &g_undo_cnt, &g_undo_bytes);
+}
+
+static void ed_undo_pop(int vis_rows, int vis_cols) {
+    if (g_undo_cnt <= 0) {
+        strcpy(g_status, "Nothing to undo");
+        g_undo_typing = 0;
+        return;
+    }
+    g_undo_cnt--;
+    g_undo_bytes -= g_undo[g_undo_cnt].bytes;
+    char *data = g_undo[g_undo_cnt].data;
+    int row = g_undo[g_undo_cnt].row;
+    int col = g_undo[g_undo_cnt].col;
+    g_undo[g_undo_cnt].data = NULL;
+    g_undo[g_undo_cnt].bytes = 0;
+    if (!data) {
+        strcpy(g_status, "Nothing to undo");
+        g_undo_typing = 0;
+        return;
+    }
+    ed_snap_push(g_redo, &g_redo_cnt, &g_redo_bytes);
+    ed_snap_restore(data, row, col, vis_rows, vis_cols, "Undo");
+}
+
+static void ed_redo_pop(int vis_rows, int vis_cols) {
+    if (g_redo_cnt <= 0) {
+        strcpy(g_status, "Nothing to redo");
+        g_undo_typing = 0;
+        return;
+    }
+    g_redo_cnt--;
+    g_redo_bytes -= g_redo[g_redo_cnt].bytes;
+    char *data = g_redo[g_redo_cnt].data;
+    int row = g_redo[g_redo_cnt].row;
+    int col = g_redo[g_redo_cnt].col;
+    g_redo[g_redo_cnt].data = NULL;
+    g_redo[g_redo_cnt].bytes = 0;
+    if (!data) {
+        strcpy(g_status, "Nothing to redo");
+        g_undo_typing = 0;
+        return;
+    }
+    ed_snap_push(g_undo, &g_undo_cnt, &g_undo_bytes);
+    ed_snap_restore(data, row, col, vis_rows, vis_cols, "Redo");
 }
 
 static void ed_insert_char(char ch) {
@@ -1252,6 +1293,11 @@ static void handle_editor_key(UiCtx *u, int k, int vis_rows, int vis_cols) {
         u->dirty = 1;
         return;
     }
+    if (k == 25) { /* Ctrl+Y redo */
+        ed_redo_pop(vis_rows, vis_cols);
+        u->dirty = 1;
+        return;
+    }
     if (k == 8 && ctrl) { /* Ctrl+H replace */
         strcpy(g_prompt_buf, g_find_buf);
         g_modal = MODAL_REPL_FIND;
@@ -1716,42 +1762,43 @@ int main(int argc, char **argv) {
             else if (mi == 6) run_current_file();
             else if (mi == 8) request_action(&ui, PEND_EXIT);
         } else if (open_menu == 1) {
-            int mi = ui_menu_popup(&ui, 501, menu_xs[1], MENU_H, 194, k_menu_edit, 17);
+            int mi = ui_menu_popup(&ui, 501, menu_xs[1], MENU_H, 194, k_menu_edit, 18);
             if (mi == 0) { ed_undo_pop(vis_rows, vis_cols); ui.dirty = 1; }
-            else if (mi == 1) ed_copy_line();
-            else if (mi == 2) { ed_cut_line(); ensure_cursor_visible(vis_rows, vis_cols); }
-            else if (mi == 3) ed_paste(vis_rows, vis_cols);
-            else if (mi == 4) { ed_select_all(); ensure_cursor_visible(vis_rows, vis_cols); }
-            else if (mi == 6) {
+            else if (mi == 1) { ed_redo_pop(vis_rows, vis_cols); ui.dirty = 1; }
+            else if (mi == 2) ed_copy_line();
+            else if (mi == 3) { ed_cut_line(); ensure_cursor_visible(vis_rows, vis_cols); }
+            else if (mi == 4) ed_paste(vis_rows, vis_cols);
+            else if (mi == 5) { ed_select_all(); ensure_cursor_visible(vis_rows, vis_cols); }
+            else if (mi == 7) {
                 ed_delete_line();
                 ensure_cursor_visible(vis_rows, vis_cols);
                 strcpy(g_status, "Deleted line");
-            } else if (mi == 7) {
+            } else if (mi == 8) {
                 ed_dup_line();
                 ensure_cursor_visible(vis_rows, vis_cols);
                 strcpy(g_status, "Duplicated line");
-            } else if (mi == 8) {
+            } else if (mi == 9) {
                 for (int s = 0; s < 4; s++) ed_insert_char(' ');
                 ensure_cursor_visible(vis_rows, vis_cols);
-            } else if (mi == 10) {
+            } else if (mi == 11) {
                 ed_clear_sel(); g_row = 0; g_col = 0;
                 ensure_cursor_visible(vis_rows, vis_cols);
-            } else if (mi == 11) {
+            } else if (mi == 12) {
                 g_row = g_nlines - 1;
                 g_col = (int)strlen(g_lines[g_row]);
                 ensure_cursor_visible(vis_rows, vis_cols);
-            } else if (mi == 13) {
+            } else if (mi == 14) {
                 strcpy(g_prompt_buf, g_find_buf);
                 g_modal = MODAL_FIND;
                 ui.dirty = 1;
-            } else if (mi == 14) {
+            } else if (mi == 15) {
                 ed_find_next(vis_rows, vis_cols);
                 ui.dirty = 1;
-            } else if (mi == 15) {
+            } else if (mi == 16) {
                 strcpy(g_prompt_buf, g_find_buf);
                 g_modal = MODAL_REPL_FIND;
                 ui.dirty = 1;
-            } else if (mi == 16) {
+            } else if (mi == 17) {
                 fmt_int(g_prompt_buf, g_row + 1);
                 g_modal = MODAL_GOTO;
                 ui.dirty = 1;

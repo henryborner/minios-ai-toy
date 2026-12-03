@@ -178,7 +178,17 @@ class UdpEcho:
             pass
 
 
-def main() -> int:
+# Both PCI IDs the driver claims to support, so the allow-list in c/e1000.c
+# cannot drift away from what actually works.
+#   0x100E = 82540EM, QEMU -device e1000   (classic emulated NIC)
+#   0x10D3 = 82574L,  QEMU -device e1000e  (PCIe e1000e, needs its own entry)
+CASES = [
+    ("e1000", "Intel e1000 (82540EM, 0x100E)"),
+    ("e1000e", "Intel e1000e (82574L, 0x10D3)"),
+]
+
+
+def main(nic: str = "e1000", human: str = "Intel e1000") -> int:
     ovmf = find_ovmf()
     if not ISO.exists():
         raise SystemExit(f"missing {ISO}; run python c/build_c.py first")
@@ -198,7 +208,7 @@ def main() -> int:
             "-drive", f"id=cd0,file={ISO},media=cdrom,readonly=on,if=none",
             "-device", "ide-cd,drive=cd0,bus=ide.0",
             "-netdev", "user,id=n0",
-            "-device", "e1000,netdev=n0",
+            "-device", f"{nic},netdev=n0",
             "-vga", "std",
             "-display", "none",
             "-monitor", f"tcp:127.0.0.1:{port},server,nowait",
@@ -210,8 +220,8 @@ def main() -> int:
         try:
             boot_data = wait_for(log, b"[e1000] mac=", 0, 30.0)
             m = re.search(rb"\[e1000\] mac=([0-9A-Fa-f:]{17}) link=1", boot_data)
-            assert m, f"missing e1000 mac/link line: {boot_data[-800:]!r}"
-            print(f"[PASS] 1. q35 + OVMF UEFI detected Intel e1000, MAC {m.group(1).decode()}", flush=True)
+            assert m, f"missing e1000 mac/link line ({nic}): {boot_data[-800:]!r}"
+            print(f"[PASS] 1. q35 + OVMF UEFI detected {human}, MAC {m.group(1).decode()}", flush=True)
 
             time.sleep(3.5)
             h = Hmp(port)
@@ -268,9 +278,19 @@ def main() -> int:
                 p.wait(timeout=5)
             echo.close()
 
-    print("\n[net_test] ALL Q35 + OVMF UEFI + PCI e1000 ARP/ICMP/UDP CHECKS PASSED!", flush=True)
+    print(f"\n[net_test] ALL Q35 + OVMF UEFI + PCI {nic} ARP/ICMP/UDP CHECKS PASSED!", flush=True)
+    return 0
+
+
+def run_all() -> int:
+    for nic, human in CASES:
+        print(f"\n[net_test] === {nic} ===", flush=True)
+        rc = main(nic, human)
+        if rc != 0:
+            return rc
+    print(f"\n[net_test] ALL {len(CASES)} NIC VARIANTS PASSED", flush=True)
     return 0
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run_all())
