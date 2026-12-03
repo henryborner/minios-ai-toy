@@ -482,10 +482,10 @@ static const char *const k_builtin_names[] = {
     "rmdir", "mv", "hdinfo", "cat", "grep",
     "head", "wc", "cp", "rm", "touch", "ps", "jobs", "kill", "stop", "bg",
     "fg", "mem", "uptime", "sync", "files", "sysinfo", "about", "newcon",
-    "dmesg", "theme", "reboot", "halt", "shutdown", "poweroff", "sh", "exec", "exit", "cc", "py", "python",
+    "dmesg", "time", "theme", "reboot", "halt", "shutdown", "poweroff", "sh", "exec", "exit", "cc", "py", "python",
     "calc", "clock", "top", "snake", "life", "games", "paint", "bench", "demos",
     "plot", "futil", "df", "xxd", "edit", "selftest", "metrics", "regress",
-    "upload", "uploadb", "download", "keymap", "cpu", "time", "date", NULL
+    "upload", "uploadb", "download", "keymap", "cpu", "date", NULL
 };
 
 static void hist_push(const char *line) {
@@ -864,7 +864,7 @@ static int is_builtin_cmd(const char *cmd) {
         "mkdir", "rmdir", "mv", "hdinfo", "cat", "grep",
         "head", "wc", "cp", "rm", "touch", "ps", "jobs", "kill", "stop", "bg",
         "fg", "mem", "uptime", "sync", "files", "sysinfo", "about", "newcon",
-        "dmesg", "theme", "reboot", "halt", "shutdown", "poweroff", "sh", "exit", NULL
+        "dmesg", "time", "theme", "reboot", "halt", "shutdown", "poweroff", "sh", "exit", NULL
     };
     for (int i = 0; list[i]; i++)
         if (ci_eq(cmd, list[i]))
@@ -954,6 +954,8 @@ static int builtin_wc_src(struct in_src *in, struct out_sink *out, const char *l
     return 0;
 }
 
+static int run_single_external(struct stage *st, int bg);
+
 static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out,
                        int depth) {
     const char *cmd = st->argv[0];
@@ -965,7 +967,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         sink_puts(out, "Files:  ls cd pwd mkdir rmdir cp mv rm touch cat grep head wc sh edit xxd df hdinfo\n");
         sink_puts(out, "Drives: C: (MiniFS/RAMFS)  D: (ATA/FAT32)\n");
         sink_puts(out, "Apps:   py [= EXPR] calc clock cc exec NAME.MEX demo top paint snake life\n");
-        sink_puts(out, "Proc:   ps jobs kill stop bg fg newcon mem uptime sync\n");
+        sink_puts(out, "Proc:   ps jobs kill stop bg fg newcon mem uptime time sync\n");
         sink_puts(out, "System: files sysinfo about theme [dark|light|classic|midnight|amber] clear ver\n");
         sink_puts(out, "Serial: upload NAME | uploadb NAME SIZE | download NAME\n");
         sink_puts(out, "Syntax: cmd1 | cmd2 | cmd > FILE | cmd >> FILE | cmd < FILE | cmd & | a ; b | $?\n");
@@ -1495,10 +1497,58 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
             uint32_t h = s / 3600u;
             uint32_t m = (s % 3600u) / 60u;
             uint32_t sec = s % 60u;
-            sink_printf(out, "Uptime: %02u:%02u:%02u (%u ticks)\n",
-                        (unsigned)h, (unsigned)m, (unsigned)sec, (unsigned)si.ticks);
+            uint64_t us = 0;
+            uint32_t khz = minios_tsc_khz();
+            uint32_t sub_ms = 0;
+            if (minios_uptime_us(&us) == 0) {
+                uint32_t lo_ms = (uint32_t)(us / 1000ULL);
+                sub_ms = lo_ms % 1000u;
+            }
+            if (khz > 0u) {
+                uint32_t mhz = (khz + 500u) / 1000u;
+                sink_printf(out, "Uptime: %02u:%02u:%02u.%03u (%u ticks, TSC %u MHz)\n",
+                            (unsigned)h, (unsigned)m, (unsigned)sec, (unsigned)sub_ms,
+                            (unsigned)si.ticks, (unsigned)(mhz ? mhz : khz));
+            } else {
+                sink_printf(out, "Uptime: %02u:%02u:%02u.%03u (%u ticks, PIT)\n",
+                            (unsigned)h, (unsigned)m, (unsigned)sec, (unsigned)sub_ms,
+                            (unsigned)si.ticks);
+            }
         }
         return 0;
+    }
+    if (ci_eq(cmd, "time")) {
+        if (argc < 2) {
+            sink_puts(out, "usage: time <command> [args...]\n");
+            return 1;
+        }
+        struct stage sub;
+        memset(&sub, 0, sizeof(sub));
+        for (int i = 1; i < argc && sub.argc < ARGV_MAX - 1; i++)
+            sub.argv[sub.argc++] = argv[i];
+        sub.argv[sub.argc] = NULL;
+        size_t rpos = 0;
+        for (int i = 0; i < sub.argc; i++) {
+            if (i > 0 && rpos + 1 < sizeof(sub.raw))
+                sub.raw[rpos++] = ' ';
+            const char *a = sub.argv[i];
+            while (*a && rpos + 1 < sizeof(sub.raw))
+                sub.raw[rpos++] = *a++;
+        }
+        sub.raw[rpos] = '\0';
+        uint64_t t0 = 0, t1 = 0;
+        (void)minios_uptime_us(&t0);
+        int rc;
+        if (is_builtin_cmd(sub.argv[0]))
+            rc = run_builtin(&sub, in, out, depth + 1);
+        else
+            rc = run_single_external(&sub, 0);
+        (void)minios_uptime_us(&t1);
+        uint64_t dt = (t1 >= t0) ? (t1 - t0) : 0ULL;
+        uint32_t ms = (uint32_t)(dt / 1000ULL);
+        uint32_t rem_us = (uint32_t)(dt % 1000ULL);
+        sink_printf(out, "elapsed: %u.%03u ms\n", (unsigned)ms, (unsigned)rem_us);
+        return rc;
     }
     if (ci_eq(cmd, "sync")) {
         sink_puts(out, "Saving RAMFS to floppy...\n");

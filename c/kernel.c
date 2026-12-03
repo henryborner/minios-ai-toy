@@ -1296,6 +1296,118 @@ static void pit_init(void) {
     outb(0x40, (u8)(divisor >> 8));
 }
 
+/* -----------------------------------------------------------------------------
+ * High-resolution monotonic clock (PIT-ch2 calibrated RDTSC with PIT-ch0 fallback)
+ * ----------------------------------------------------------------------------- */
+static u32 clock_tsc_khz;
+static u64 clock_tsc_boot;
+static u64 clock_last_us;
+
+static u64 udiv64_32(u64 num, u32 den) {
+    u32 hi = (u32)(num >> 32);
+    u32 lo = (u32)num;
+    u32 q_hi = 0, q_lo, rem;
+    if (hi >= den) {
+        q_hi = hi / den;
+        hi = hi % den;
+    }
+    __asm__("divl %2" : "=a"(q_lo), "=d"(rem) : "r"(den), "a"(lo), "d"(hi));
+    return ((u64)q_hi << 32) | (u64)q_lo;
+}
+
+static inline u64 rdtsc64(void) {
+    u32 lo, hi;
+    __asm__ __volatile__("rdtsc" : "=a"(lo), "=d"(hi));
+    return ((u64)hi << 32) | (u64)lo;
+}
+
+static int cpu_has_tsc(void) {
+    u32 f1, f2;
+    __asm__ __volatile__(
+        "pushfl; popl %0; movl %0, %1; xorl $0x200000, %1;"
+        "pushl %1; popfl; pushfl; popl %1; pushl %0; popfl"
+        : "=&r"(f1), "=&r"(f2) : : "cc");
+    if (((f1 ^ f2) & 0x200000u) == 0u)
+        return 0;
+    u32 a, b, c, d;
+    __asm__ __volatile__("cpuid" : "=a"(a), "=b"(b), "=c"(c), "=d"(d) : "a"(1u));
+    (void)a; (void)b; (void)c;
+    return (d & (1u << 4)) != 0u;
+}
+
+static void clock_init(void) {
+    clock_tsc_khz = 0;
+    clock_tsc_boot = 0;
+    clock_last_us = 0;
+    if (cpu_has_tsc()) {
+        /* Calibrate RDTSC against PIT Channel 2 one-shot (~10.000 ms, 11932 ticks
+         * at 1,193,182 Hz). Keep speaker data bit (bit 1) cleared so it is silent. */
+        u8 p61 = inb(0x61);
+        outb(0x61, (u8)(p61 & ~0x03u));
+        outb(0x43, 0xB0u);              /* ch2, lobyte/hibyte, mode 0 */
+        outb(0x42, (u8)(11932u & 0xFFu));
+        outb(0x42, (u8)(11932u >> 8));
+        outb(0x61, (u8)((p61 & ~0x02u) | 0x01u));
+        u64 t0 = rdtsc64();
+        u32 iters = 0;
+        while ((inb(0x61) & 0x20u) == 0u && iters < 5000000u)
+            iters++;
+        u64 t1 = rdtsc64();
+        outb(0x61, (u8)(p61 & ~0x03u));
+        if (iters < 5000000u && t1 > t0) {
+            u64 dt = t1 - t0;
+            if (dt >= 10000ULL && dt <= 0xFFFFFFFFULL) {
+                clock_tsc_khz = (u32)dt / 10u;
+                clock_tsc_boot = t1;
+            }
+        }
+    }
+    if (clock_tsc_khz > 0u) {
+        serial_puts("[clock] RDTSC calibrated: ");
+        u32 mhz = (clock_tsc_khz + 500u) / 1000u;
+        char buf[16];
+        int n = 0;
+        u32 v = mhz ? mhz : clock_tsc_khz;
+        do { buf[n++] = (char)('0' + (v % 10u)); v /= 10u; } while (v && n < 15);
+        while (n > 0) serial_putc(buf[--n]);
+        serial_puts(mhz ? " MHz (PIT ch2)\r\n" : " kHz (PIT ch2)\r\n");
+    } else {
+        serial_puts("[clock] PIT ch0 fallback\r\n");
+    }
+}
+
+u64 kernel_uptime_us(void) {
+    u32 flags = irq_save_flags();
+    u64 us;
+    if (clock_tsc_khz > 0u) {
+        u64 now = rdtsc64();
+        u64 delta = (now >= clock_tsc_boot) ? (now - clock_tsc_boot) : 0ULL;
+        u64 ms = udiv64_32(delta, clock_tsc_khz);
+        u32 rem = (u32)(delta - ms * (u64)clock_tsc_khz);
+        us = ms * 1000ULL + udiv64_32((u64)rem * 1000ULL, clock_tsc_khz);
+    } else {
+        u32 t = ticks;
+        outb(0x43, 0x00u);              /* latch ch0 */
+        u32 lo = inb(0x40);
+        u32 hi = inb(0x40);
+        u32 cnt = (hi << 8) | lo;
+        if (cnt > 11932u) cnt = 11932u;
+        u32 sub_us = ((11932u - cnt) * 10000u) / 11932u;
+        us = (u64)t * 10000ULL + (u64)sub_us;
+    }
+    if (us < clock_last_us)
+        us = clock_last_us;
+    clock_last_us = us;
+    irq_restore_flags(flags);
+    return us;
+}
+
+void kernel_udelay(u32 us) {
+    u64 target = kernel_uptime_us() + (u64)us;
+    while (kernel_uptime_us() < target)
+        __asm__ __volatile__("pause");
+}
+
 static void interrupts_setup(void) {
     __asm__ __volatile__("cli");
 
@@ -8250,6 +8362,11 @@ static void sys_sys_ctl(u32 arg, u32 frame) {
             irq_restore_flags(flags);
             r = (int)n;
         }
+    } else if (op == 12) {
+        u64 us = kernel_uptime_us();
+        r = copy_to_user(a1, &us, sizeof(us)) ? 0 : -1;
+    } else if (op == 13) {
+        r = (int)clock_tsc_khz;
     } else if (op == 3) {
         gui_theme((int)a1);
         r = 0;
@@ -8695,6 +8812,7 @@ void kmain(void) {
     gui_init();
     df_tss_init();
     interrupts_setup();
+    clock_init();
     idt_set_flags(0x80, (u32)syscall_stub, 0xEE);
     mouse_init();
 

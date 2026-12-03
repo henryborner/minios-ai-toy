@@ -288,6 +288,24 @@ static inline int minios_klog_read(char *buf, uint32_t cap) {
     return (int)ret;
 }
 
+static inline int minios_uptime_us(uint64_t *out_us) {
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80"
+                         : "=a"(ret)
+                         : "a"(38u), "b"(12u), "c"((uint32_t)out_us)
+                         : "memory", "cc");
+    return (int)ret;
+}
+
+static inline uint32_t minios_tsc_khz(void) {
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80"
+                         : "=a"(ret)
+                         : "a"(38u), "b"(13u)
+                         : "memory", "cc");
+    return ret;
+}
+
 /* ---- Network (SYS_NET) ---- */
 #define MINIOS_SYS_NET 45u
 #define MINIOS_NET_OP_INFO    (0u)

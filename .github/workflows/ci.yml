@@ -68,6 +68,9 @@ jobs:
       - name: Run kernel klog/dmesg and syscall-boundary suite
         run: python3 c/tests/kernel_k4_test.py
 
+      - name: Run kernel high-res monotonic clock and time builtin suite
+        run: python3 c/tests/kernel_k5_test.py
+
       - name: Run RTC clock, scrollback, and clipboard suite
         run: python3 c/tests/clock_term_test.py
 
