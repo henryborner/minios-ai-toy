@@ -104,6 +104,47 @@ int main(void) {
         errs++;
     }
     if (rename("E:/K6_E.TXT", "E:/K6_E2.TXT") != 0) {
+        /* Diagnostics, all through the serial log so CI shows them: is the
+         * source still there, does an ordinary D: rename work, and does
+         * repeating the raw syscall succeed (transient vs permanent)? */
+        struct minios_stat st_old, st_new;
+        int have_old = minios_stat("E:/K6_E.TXT", &st_old);
+        int have_new = minios_stat("E:/K6_E2.TXT", &st_new);
+        uint32_t raw_retry, raw_d;
+        __asm__ __volatile__("int $0x80"
+                             : "=a"(raw_retry)
+                             : "a"(40u), "b"((uint32_t)"E:/K6_E.TXT"),
+                               "c"((uint32_t)"E:/K6_E2.TXT")
+                             : "memory", "cc");
+        __asm__ __volatile__("int $0x80"
+                             : "=a"(raw_d)
+                             : "a"(40u), "b"((uint32_t)"D:/K6_D.TXT"),
+                               "c"((uint32_t)"D:/K6_D2.TXT")
+                             : "memory", "cc");
+        char dbg[96];
+        int dp = 0;
+        const char *p = "K6DIAG stat_old=";
+        while (*p) dbg[dp++] = *p++;
+        dbg[dp++] = (char)('0' + (have_old < 0 ? 9 : have_old));
+        p = " stat_new=";
+        while (*p) dbg[dp++] = *p++;
+        dbg[dp++] = (char)('0' + (have_new < 0 ? 9 : have_new));
+        p = " retry=";
+        while (*p) dbg[dp++] = *p++;
+        for (int sh = 28; sh >= 0; sh -= 4) {
+            unsigned int nib = (raw_retry >> sh) & 15u;
+            dbg[dp++] = (char)(nib < 10u ? ('0' + nib) : ('a' + nib - 10u));
+        }
+        p = " d_rename=";
+        while (*p) dbg[dp++] = *p++;
+        for (int sh = 28; sh >= 0; sh -= 4) {
+            unsigned int nib = (raw_d >> sh) & 15u;
+            dbg[dp++] = (char)(nib < 10u ? ('0' + nib) : ('a' + nib - 10u));
+        }
+        dbg[dp++] = '\r';
+        dbg[dp++] = '\n';
+        dbg[dp] = '\0';
+        log_str(dbg);
         fail("intra_vol_e_rename");
         errs++;
     }
