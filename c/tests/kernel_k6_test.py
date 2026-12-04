@@ -2,8 +2,8 @@
 """Phase K6 simultaneous multi-disk FAT32 mount (D: + E:) & cross-volume safety test.
 
 Verifies on MiniOS-C.img in headless QEMU with two simultaneous block devices
-(IDE ATA -> D: with spc=8, and SATA AHCI -> E: with spc=4):
-  1. Boot log mounts both D: (ATA) and E: (AHCI).
+(IDE ATA -> D: with spc=8, and NVMe -> E: with spc=4):
+  1. Boot log mounts both D: (ATA) and E: (NVME).
   2. K6PROBE.MEX keeps files open on D: and E: simultaneously, writes/reads
      interleaved payloads, verifies cache/device isolation, rejects cross-volume
      rename (`D:/...` -> `E:/...`) and unmounted drive access (`F:/...`), and
@@ -201,7 +201,7 @@ def main() -> int:
         ], cwd=str(ROOT), check=True, stdout=subprocess.DEVNULL)
 
         disk_d = td_path / "disk_d_ata.img"
-        disk_e = td_path / "disk_e_sata.img"
+        disk_e = td_path / "disk_e_nvme.img"
         create_seeded_fat32_disk(disk_d, spc=8)
         create_seeded_fat32_disk(disk_e, spc=4)
 
@@ -214,9 +214,8 @@ def main() -> int:
             QEMU, "-name", "minios-k6",
             "-drive", f"file={priv_img},if=floppy,format=raw,readonly=on",
             "-drive", f"file={disk_d},if=ide,format=raw",
-            "-drive", f"file={disk_e},if=none,id=sata0,format=raw",
-            "-device", "ich9-ahci,id=sa",
-            "-device", "ide-hd,bus=sa.0,drive=sata0",
+            "-drive", f"file={disk_e},if=none,id=nvme0,format=raw",
+            "-device", "nvme,serial=K6NVME01,drive=nvme0",
             "-boot", "a", "-m", "128", "-vga", "std",
             "-display", "none",
             "-monitor", f"tcp:127.0.0.1:{port},server,nowait",
@@ -226,8 +225,8 @@ def main() -> int:
         try:
             boot_log = wait_for(log, b"syscall from CPL=3", 0, 35.0)
             assert b"[blk] mounted D: (ATA)" in boot_log, f"missing D: ATA mount in log: {boot_log[:800]!r}"
-            assert b"[blk] mounted E: (AHCI)" in boot_log, f"missing E: AHCI mount in log: {boot_log[:800]!r}"
-            print("[PASS] 1. Kernel mounted D: (ATA) and E: (AHCI) simultaneously", flush=True)
+            assert b"[blk] mounted E: (NVME)" in boot_log, f"missing E: NVME mount in log: {boot_log[:800]!r}"
+            print("[PASS] 1. Kernel mounted D: (ATA) and E: (NVME) simultaneously", flush=True)
 
             time.sleep(3.5)
             h = Hmp(port)
@@ -266,7 +265,7 @@ def main() -> int:
         assert b"OMEGA_ON_DRIVE_E_VOLUME_1" in raw_e, "E: missing OMEGA_ON_DRIVE_E_VOLUME_1!"
         assert b"ALPHA_ON_DRIVE_D_VOLUME_0" in raw_e, "E: missing cross-volume copy FROM_D.TXT!"
         assert b"OMEGA_ON_DRIVE_E_VOLUME_1" not in raw_d, "D: contaminated by E: data!"
-        print("[PASS] 4. Independent ATA (D:) & AHCI (E:) FAT32 persistence verified", flush=True)
+        print("[PASS] 4. Independent ATA (D:) & NVMe (E:) FAT32 persistence verified", flush=True)
 
     print("KERNEL K6 (MULTI-DISK SIMULTANEOUS MOUNT) TEST PASS", flush=True)
     return 0

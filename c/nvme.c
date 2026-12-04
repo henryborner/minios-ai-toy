@@ -165,14 +165,15 @@ static int nvme_fault(void) {
     return 0;
 }
 
-/* Submit one 64-byte command and synchronously poll its completion entry.
- * fault_on_timeout exists because a FLUSH makes the emulator fsync the host
- * file, which can take far longer than any ordinary command: timing that out
- * must not run nvme_fault() and disable the controller for the rest of the
- * session, or one slow flush costs the whole disk. */
+/* Submit one 64-byte command and synchronously poll its completion entry
+ * strictly against the monotonic microsecond clock (no fixed spin cap that
+ * cuts off early during a slow host fsync).  A genuine wall-clock timeout
+ * leaves an in-flight SQE whose late CQE would desync cq_head, so it must
+ * fault the controller rather than keep using a desynchronized queue. */
 static int nvme_submit_wait(struct nvme_queue *q, u8 opcode, u32 nsid,
                             u32 prp1, u32 cdw10, u32 cdw11, u32 cdw12,
-                            u32 timeout_ticks, int fault_on_timeout) {
+                            u32 timeout_ms) {
+    extern u64 kernel_uptime_us(void);
     if (nvme_faulted)
         return 0;
     u16 cid = ++nvme_next_cid;
@@ -194,9 +195,9 @@ static int nvme_submit_wait(struct nvme_queue *q, u8 opcode, u32 nsid,
     q->sq_tail = (u16)((q->sq_tail + 1u) & (NVME_Q_DEPTH - 1u));
     nvme_ring_sq_db(q->qid, q->sq_tail);
 
-    u32 start = kernel_ticks();
+    u64 deadline = kernel_uptime_us() + (u64)timeout_ms * 1000ULL;
     volatile u32 *cqe = q->cq + ((u32)q->cq_head * 4u);
-    for (u32 spin = 0; spin < 20000000u; spin++) {
+    for (u32 spin = 0;; spin++) {
         NVME_BARRIER();
         u32 dw3 = cqe[3];
         u8 phase = (u8)((dw3 >> 16) & 1u);
@@ -209,21 +210,58 @@ static int nvme_submit_wait(struct nvme_queue *q, u8 opcode, u32 nsid,
                 q->cq_phase ^= 1u;
             nvme_ring_cq_db(q->qid, q->cq_head);
 
-            return (status == 0u && done_cid == cid) ? 1 : 0;
+            if (status != 0u || done_cid != cid) {
+                /* Diagnostic only: an error completion is a different failure
+                 * from the timeout below, and saying which one it was is the
+                 * difference between a driver bug and a slow host. */
+                extern void serial_puts(const char *s);
+                const char *hx = "0123456789ABCDEF";
+                char m[48];
+                int n = 0;
+                const char *t = "[nvme] status=";
+                while (*t) m[n++] = *t++;
+                m[n++] = hx[(status >> 8) & 15u];
+                m[n++] = hx[(status >> 4) & 15u];
+                m[n++] = hx[status & 15u];
+                m[n++] = ' ';
+                m[n++] = 'o';
+                m[n++] = 'p';
+                m[n++] = '=';
+                m[n++] = hx[(opcode >> 4) & 15u];
+                m[n++] = hx[opcode & 15u];
+                m[n++] = '\r';
+                m[n++] = '\n';
+                m[n] = 0;
+                serial_puts(m);
+                return 0;
+            }
+            return 1;
         }
-        if ((spin & 0x3FFu) == 0u) {
-            if ((u32)(kernel_ticks() - start) >= timeout_ticks)
-                return fault_on_timeout ? nvme_fault() : 0;
+        if ((spin & 0xFFu) == 0u) {
+            if (kernel_uptime_us() >= deadline) {
+                extern void serial_puts(const char *s);
+                const char *hx = "0123456789ABCDEF";
+                char m[32];
+                int n = 0;
+                const char *t = "[nvme] timeout op=";
+                while (*t) m[n++] = *t++;
+                m[n++] = hx[(opcode >> 4) & 15u];
+                m[n++] = hx[opcode & 15u];
+                m[n++] = '\r';
+                m[n++] = '\n';
+                m[n] = 0;
+                serial_puts(m);
+                return nvme_fault();
+            }
             __asm__ __volatile__("pause");
         }
     }
-    return fault_on_timeout ? nvme_fault() : 0;
 }
 
 static int nvme_submit(struct nvme_queue *q, u8 opcode, u32 nsid,
                        u32 prp1, u32 cdw10, u32 cdw11, u32 cdw12) {
     return nvme_submit_wait(q, opcode, nsid, prp1, cdw10, cdw11, cdw12,
-                            500u, 1);
+                            5000u);
 }
 
 static void nvme_parse_model(const u8 *id_ctrl, char *out) {
@@ -531,9 +569,9 @@ int nvme_flush(void) {
         serial_puts("[nvme] flush: controller not present\r\n");
         return 0;
     }
-    /* 3000 ticks (30 s) and no fault penalty: see nvme_submit_wait(). */
+    /* True 30 s wall-clock budget via monotonic clock. */
     if (!nvme_submit_wait(&nvme_io_q, NVME_IO_FLUSH, nvme_dev.nsid,
-                          0u, 0u, 0u, 0u, 3000u, 0)) {
+                          0u, 0u, 0u, 0u, 30000u)) {
         serial_puts("[nvme] flush: FLUSH command failed\r\n");
         return 0;
     }

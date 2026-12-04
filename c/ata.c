@@ -18,7 +18,7 @@ typedef unsigned int   u32;
 #define ATA_CMD_CACHE_FLUSH 0xE7u
 #define ATA_CMD_IDENTIFY    0xECu
 
-#define ATA_POLL_LIMIT 200000u
+#define ATA_WAIT_US 5000000ULL /* 5 s wall-clock via monotonic clock */
 
 static struct ata_info ata_dev;
 static u8  ata_use_lba;
@@ -52,52 +52,74 @@ static void ata_io_delay(u16 ctrl) {
     (void)ata_inb(ctrl);
 }
 
-/* ATA_POLL_LIMIT bounds the spin, but it is an iteration count and each pass
- * is one port read: that is a few milliseconds at most, which a drive stays
- * well inside for ordinary commands but not for FLUSH CACHE - the emulator
- * fsyncs the host file there, and a loaded host can sit in that for tens of
- * milliseconds.  A timed-out FLUSH also leaves the channel BSY, so the next
- * sector write fails too.  Give both waits a wall-clock budget as well. */
-#define ATA_WAIT_TICKS 500u /* 100 Hz ticks -> 5 s */
+/* Poll strictly against the kernel monotonic microsecond clock (no fixed
+ * iteration cap that cuts off early when a host fsync takes tens of ms). */
+/* Diagnostic only: name the status byte a wait gave up on, so a stuck-BSY
+ * (0xA0/0x80-style) can be told apart from a floating bus or an error. */
+static void ata_dbg_stuck(const char *tag, u8 status) {
+    extern void serial_puts(const char *s);
+    const char *h = "0123456789ABCDEF";
+    char m[56];
+    int n = 0;
+    while (*tag && n < 40)
+        m[n++] = *tag++;
+    m[n++] = '0';
+    m[n++] = 'x';
+    m[n++] = h[(status >> 4) & 15u];
+    m[n++] = h[status & 15u];
+    m[n++] = '\r';
+    m[n++] = '\n';
+    m[n] = 0;
+    serial_puts(m);
+}
 
 static int ata_wait_not_bsy(u16 io) {
-    extern u32 kernel_ticks(void);
-    u32 start = kernel_ticks();
-    for (u32 i = 0; i < ATA_POLL_LIMIT; i++) {
-        u8 s = ata_inb(io + 7);
-        if (s == 0xFFu)
+    extern unsigned long long kernel_uptime_us(void);
+    unsigned long long deadline = kernel_uptime_us() + ATA_WAIT_US;
+    u8 s = 0xFFu;
+    for (u32 i = 0;; i++) {
+        s = ata_inb(io + 7);
+        if (s == 0xFFu) {
+            ata_dbg_stuck("[ata] wait_not_bsy: floating bus, status=", s);
             return 0;
+        }
         if (!(s & ATA_SR_BSY))
             return 1;
-        if ((i & 0x3FFu) == 0u &&
-            (u32)(kernel_ticks() - start) >= ATA_WAIT_TICKS)
-            return 0;
+        if ((i & 0x3Fu) == 0u) {
+            if (kernel_uptime_us() >= deadline) {
+                ata_dbg_stuck("[ata] wait_not_bsy: still BSY, status=", s);
+                return 0;
+            }
+            __asm__ __volatile__("pause");
+        }
     }
-    return 0;
 }
 
 static int ata_wait_ready(u16 io, int want_drq) {
-    extern u32 kernel_ticks(void);
-    u32 start = kernel_ticks();
-    for (u32 i = 0; i < ATA_POLL_LIMIT; i++) {
+    extern unsigned long long kernel_uptime_us(void);
+    unsigned long long deadline = kernel_uptime_us() + ATA_WAIT_US;
+    for (u32 i = 0;; i++) {
         u8 s = ata_inb(io + 7);
         if (s == 0xFFu)
             return 0;
         if (s & ATA_SR_BSY) {
-            if ((i & 0x3FFu) == 0u &&
-                (u32)(kernel_ticks() - start) >= ATA_WAIT_TICKS)
-                return 0;
+            if ((i & 0x3Fu) == 0u) {
+                if (kernel_uptime_us() >= deadline)
+                    return 0;
+                __asm__ __volatile__("pause");
+            }
             continue;
         }
         if (s & (ATA_SR_ERR | ATA_SR_DF))
             return 0;
         if (!want_drq || (s & ATA_SR_DRQ))
             return 1;
-        if ((i & 0x3FFu) == 0u &&
-            (u32)(kernel_ticks() - start) >= ATA_WAIT_TICKS)
-            return 0;
+        if ((i & 0x3Fu) == 0u) {
+            if (kernel_uptime_us() >= deadline)
+                return 0;
+            __asm__ __volatile__("pause");
+        }
     }
-    return 0;
 }
 
 static int ata_probe_one(u16 io, u16 ctrl, u8 slave) {
