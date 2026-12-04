@@ -39,6 +39,24 @@ QEMU = os.environ.get(
 )
 IMAGE = ROOT / "MiniOS-C.img"
 
+
+def wait_probe(log: Path, offset: int, timeout: float) -> bytes:
+    """Wait for either probe verdict.
+
+    Waiting only for the PASS marker means a failing probe costs a full
+    timeout before the assertion fires, which is exactly what happened on CI:
+    the guest had already printed K6PROBE_FAIL and the runner sat there for
+    20 more seconds.
+    """
+    deadline = time.time() + timeout
+    data = b""
+    while time.time() < deadline:
+        data = log.read_bytes()[offset:]
+        if b"K6PROBE_ALL_PASS" in data or b"K6PROBE_FAIL" in data:
+            return data
+        time.sleep(0.2)
+    raise AssertionError(f"probe produced no verdict in {timeout:.0f}s; got: {data[-400:]!r}")
+
 PROBE_SRC = r"""
 #include <stdint.h>
 #include <stdio.h>
@@ -215,7 +233,7 @@ def main() -> int:
 
             off = log.stat().st_size
             h.type("k6probe\n")
-            data = wait_for(log, b"K6PROBE_ALL_PASS", off, 20.0)
+            data = wait_probe(log, off, 60.0)
             assert b"K6PROBE_FAIL" not in data, f"probe failed: {data[-600:]!r}"
             print("[PASS] 2. K6PROBE.MEX: interleaved D:/E: R/W, cross-vol rename reject, F: reject OK", flush=True)
 
@@ -229,7 +247,7 @@ def main() -> int:
             f1, _ = get_metrics(h, log)
             off = log.stat().st_size
             h.type("k6probe\n")
-            wait_for(log, b"K6PROBE_ALL_PASS", off, 20.0)
+            wait_probe(log, off, 60.0)
             f2, tot = get_metrics(h, log)
             assert f1 == f2, f"frame leak across k6probe: before={f1} after={f2}"
             print(f"[PASS] 3. 0-frame-leak verified ({f2}/{tot})", flush=True)

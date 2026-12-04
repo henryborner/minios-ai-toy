@@ -1032,7 +1032,7 @@ static void rt_norm_path(const char *in, char *out, size_t cap) {
             out[0] = 0;
         return;
     }
-    if (in[1] == ':' && ((in[0] >= 'D' && in[0] <= 'G') || (in[0] >= 'd' && in[0] <= 'g'))) {
+    if (((in[0] >= 'D' && in[0] <= 'G') || (in[0] >= 'd' && in[0] <= 'g')) && in[1] == ':') {
         char drv = in[0];
         if (drv >= 'a' && drv <= 'z')
             drv = (char)(drv - 'a' + 'A');

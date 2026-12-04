@@ -71,7 +71,7 @@ void kernel_fdc_unlock(void);
 int kernel_ata_lock(void);
 void kernel_ata_unlock(void);
 static int hd_vol_index(const char *s) {
-    if (!s || s[1] != ':')
+    if (!s || !s[0] || s[1] != ':')
         return -1;
     char c = s[0];
     if (c >= 'a' && c <= 'z')

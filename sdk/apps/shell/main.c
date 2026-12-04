@@ -179,7 +179,7 @@ static void shell_resolve_path(const char *arg, char out[256]) {
     }
 
     int is_c = ((arg[0] == 'C' || arg[0] == 'c') && arg[1] == ':');
-    int is_d = (arg[1] == ':' && ((arg[0] >= 'D' && arg[0] <= 'G') || (arg[0] >= 'd' && arg[0] <= 'g')));
+    int is_d = (((arg[0] >= 'D' && arg[0] <= 'G') || (arg[0] >= 'd' && arg[0] <= 'g')) && arg[1] == ':');
     char hd_drv = (g_cwd[0] >= 'D' && g_cwd[0] <= 'G') ? g_cwd[0] : 'D';
     if (is_d) {
         hd_drv = arg[0];

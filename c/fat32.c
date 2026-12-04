@@ -742,20 +742,46 @@ static int flush_cur_vol(void) {
         return 1;
     if (f32.fsinfo_dirty && f32.fsinfo_lba) {
         u8 *fi = sec_read(f32.fsinfo_lba);
-        if (!fi)
+        if (!fi) {
+            { extern void serial_puts(const char *s); serial_puts("[fat32] flush: fsinfo read failed\r\n"); }
             return 0;
+        }
         wr32(fi + 488, f32.free_clus);
         wr32(fi + 492, f32.next_free);
-        if (!sec_commit(fi))
+        if (!sec_commit(fi)) {
+            { extern void serial_puts(const char *s); serial_puts("[fat32] flush: fsinfo write failed\r\n"); }
             return 0;
+        }
         f32.fsinfo_dirty = 0u;
     }
-    if (!sec_flush_all())
+    if (!sec_flush_all()) {
+        { extern void serial_puts(const char *s); serial_puts("[fat32] flush: cached sector write failed\r\n"); }
         return 0;
-    return blk_dev_flush(f32.blk_idx);
+    }
+    if (!blk_dev_flush(f32.blk_idx)) {
+        /* Naming the volume matters: a flush that fails on one disk used to
+         * poison operations on another. */
+        extern void serial_puts(const char *s);
+        const char *p = "[fat32] flush: device flush failed on volume ";
+        char msg[56];
+        int n = 0;
+        while (*p && n < 50)
+            msg[n++] = *p++;
+        msg[n++] = (char)('D' + (int)(cur_vol - &f32_vols[0]));
+        msg[n++] = '\r';
+        msg[n++] = '\n';
+        msg[n] = 0;
+        serial_puts(msg);
+        return 0;
+    }
+    return 1;
 }
 
 int fat32_flush(void) {
+    /* Flush every mounted volume.  cur_vol is process-global, so put it back
+     * where it was: callers that keep using the filesystem after a flush
+     * would otherwise be silently retargeted at the last mounted volume. */
+    struct fat32_state *saved = cur_vol;
     int any = 0;
     int ok = 1;
     for (int i = 0; i < FAT32_MAX_VOLS; i++) {
@@ -766,6 +792,7 @@ int fat32_flush(void) {
         if (!flush_cur_vol())
             ok = 0;
     }
+    cur_vol = saved;
     return (any && ok) ? 1 : 0;
 }
 
@@ -1130,7 +1157,7 @@ static int dir_is_empty(u32 dir_clus) {
 }
 
 static int vol_from_path(const char *p) {
-    if (!p || p[1] != ':')
+    if (!p || !p[0] || p[1] != ':')
         return -1;
     char c = p[0];
     if (c >= 'a' && c <= 'z')
@@ -1599,7 +1626,9 @@ int fat32_close(struct fat32_file *f) {
         if (!sync_dirent(f))
             return -1;
         f->dirty = 0u;
-        if (!fat32_flush())
+        /* Only this handle's volume: another volume failing to flush must not
+         * turn a successful close into an error. */
+        if (!flush_cur_vol())
             return -1;
     }
     return 0;
@@ -1625,7 +1654,7 @@ int fat32_unlink(const char *path) {
     }
     if (!dir_delete_slot(loc.parent_clus, loc.dir_lba, loc.dir_off, name11))
         return -1;
-    return fat32_flush() ? 0 : -1;
+    return flush_cur_vol() ? 0 : -1;
 }
 
 int fat32_mkdir(const char *path) {
@@ -1696,7 +1725,7 @@ int fat32_mkdir(const char *path) {
         return -1;
     }
 
-    return fat32_flush() ? 0 : -1;
+    return flush_cur_vol() ? 0 : -1;
 }
 
 int fat32_rmdir(const char *path) {
@@ -1721,7 +1750,7 @@ int fat32_rmdir(const char *path) {
     }
     if (!dir_delete_slot(loc.parent_clus, loc.dir_lba, loc.dir_off, name11))
         return -1;
-    return fat32_flush() ? 0 : -1;
+    return flush_cur_vol() ? 0 : -1;
 }
 
 int fat32_rename(const char *old_path, const char *new_path) {
@@ -1807,7 +1836,7 @@ int fat32_rename(const char *old_path, const char *new_path) {
                 return -1;
         }
     }
-    return fat32_flush() ? 0 : -1;
+    return flush_cur_vol() ? 0 : -1;
 }
 
 int fat32_readdir(const char *dir_path, unsigned int index,
