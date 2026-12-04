@@ -984,7 +984,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         sink_puts(out, "MiniOS 2.0 Ring-3 Shell (SHELL.MEX)\n");
         sink_puts(out, "Files:  ls cd pwd mkdir rmdir cp mv rm touch cat grep head wc sh edit xxd df hdinfo\n");
         sink_puts(out, "Drives: C: (MiniFS/RAMFS)  D:-G: (FAT32)\n");
-        sink_puts(out, "Apps:   py [= EXPR] calc clock cc exec NAME.MEX demo top paint snake life\n");
+        sink_puts(out, "Apps:   py [= EXPR] calc clock cc exec NAME.MEX demo top paint snake life net web\n");
         sink_puts(out, "Proc:   ps jobs kill stop bg fg newcon mem uptime time sync\n");
         sink_puts(out, "System: files sysinfo about theme [dark|light|classic|midnight|amber] clear ver\n");
         sink_puts(out, "Serial: upload NAME | uploadb NAME SIZE | download NAME\n");

@@ -68,6 +68,10 @@ static int  g_hov_link = -1;
 
 static char g_hist[MAX_HIST][256];
 static int  g_hist_n = 0;
+static char g_fwd[MAX_HIST][256];
+static int  g_fwd_n = 0;
+static int  g_win_w = 600;
+static int  g_win_h = 400;
 
 static const char *const k_home_html =
     "<html><head><title>MiniOS Web 2.0</title></head><body>"
@@ -544,6 +548,69 @@ static void layout_html(const char *html, int view_w)
         push_line("(empty document)", ST_NORMAL, 0, -1);
 }
 
+static void paint_loading_status(const char *url)
+{
+    int sy = g_win_h - STATUS_H;
+    if (sy < NAV_H) return;
+    minios_canvas_rect(0, sy, g_win_w, 1, ui_bdr());
+    minios_canvas_rect(0, sy + 1, g_win_w, STATUS_H - 1, ui_surf());
+    char lbuf[160];
+    snprintf(lbuf, sizeof(lbuf), "Loading %s...", url);
+    ui_label_sec(8, sy + 6, lbuf, g_win_w - 16);
+    minios_canvas_present();
+}
+
+static int decode_chunked_inplace(char *buf, int len)
+{
+    int r = 0, w = 0;
+    while (r < len) {
+        while (r < len && (buf[r] == '\r' || buf[r] == '\n' || buf[r] == ' '))
+            r++;
+        int csz = 0;
+        int any = 0;
+        while (r < len) {
+            char c = buf[r];
+            int d = -1;
+            if (c >= '0' && c <= '9') d = c - '0';
+            else if (c >= 'a' && c <= 'f') d = 10 + (c - 'a');
+            else if (c >= 'A' && c <= 'F') d = 10 + (c - 'A');
+            else break;
+            csz = (csz << 4) | d;
+            any = 1;
+            r++;
+        }
+        if (!any) break;
+        while (r < len && buf[r] != '\n') r++;
+        if (r < len && buf[r] == '\n') r++;
+        if (csz <= 0) break;
+        if (csz > len - r) csz = len - r;
+        if (w != r) memmove(buf + w, buf + r, (size_t)csz);
+        w += csz;
+        r += csz;
+    }
+    buf[w] = '\0';
+    return w;
+}
+
+static int header_is_chunked(const char *hdr, int hend)
+{
+    const char *p = hdr;
+    while (p < hdr + hend) {
+        if (ci_starts(p, "Transfer-Encoding:")) {
+            const char *nl = strchr(p, '\n');
+            const char *end = (nl && nl < hdr + hend) ? nl : (hdr + hend);
+            for (const char *q = p + 18; q + 7 <= end; q++) {
+                if (ci_starts(q, "chunked"))
+                    return 1;
+            }
+        }
+        const char *nl = strchr(p, '\n');
+        if (!nl) break;
+        p = nl + 1;
+    }
+    return 0;
+}
+
 static int find_header_end(const char *buf, int len)
 {
     for (int i = 0; i + 3 < len; i++) {
@@ -654,9 +721,12 @@ static int fetch_http_once(const char *url, char *redir_out, size_t redir_cap)
         }
     }
 
+    int is_chunked = header_is_chunked(g_raw, hend);
     int blen = total - hend;
     memmove(g_raw, g_raw + hend, (size_t)blen);
     g_raw[blen] = '\0';
+    if (is_chunked)
+        blen = decode_chunked_inplace(g_raw, blen);
     snprintf(g_status, sizeof(g_status), "%s (%d B)", sline, blen);
     return 0;
 }
@@ -664,6 +734,7 @@ static int fetch_http_once(const char *url, char *redir_out, size_t redir_cap)
 static void load_url(const char *url, int view_w, int push_hist)
 {
     if (!url || !url[0]) return;
+    if (push_hist) g_fwd_n = 0;
     if (push_hist && g_cur_url[0] && strcmp(g_cur_url, url) != 0) {
         if (g_hist_n < MAX_HIST) {
             snprintf(g_hist[g_hist_n++], sizeof(g_hist[0]), "%s", g_cur_url);
@@ -703,6 +774,7 @@ static void load_url(const char *url, int view_w, int push_hist)
             snprintf(g_status, sizeof(g_status), "Loaded local file (%u B)", (unsigned)n);
         }
     } else {
+        paint_loading_status(url);
         char cur[256];
         char redir[256];
         snprintf(cur, sizeof(cur), "%s", url);
@@ -764,6 +836,8 @@ int main(int argc, char **argv)
         ui_ctx_begin_frame(&ui);
         int w = ui.w;
         int h = ui.h;
+        g_win_w = w;
+        g_win_h = h;
         (void)ui_theme_sync();
         if (w != last_w && w > 200) {
             last_w = w;
@@ -773,27 +847,39 @@ int main(int argc, char **argv)
         /* 1. Top Navigation Bar */
         ui_toolbar(0, 0, w, NAV_H);
         int nav_y = 5;
-        if (ui_tool_btn(&ui, 10, 6, nav_y, 46, 22, "Back", 0)) {
+        if (ui_tool_btn(&ui, 10, 6, nav_y, 44, 22, "Back", 0)) {
             if (g_hist_n > 0) {
+                if (g_fwd_n < MAX_HIST)
+                    snprintf(g_fwd[g_fwd_n++], sizeof(g_fwd[0]), "%s", g_cur_url);
                 char prev[256];
                 snprintf(prev, sizeof(prev), "%s", g_hist[--g_hist_n]);
                 load_url(prev, w - SB_W, 0);
                 ui.dirty = 1;
             }
         }
-        if (ui_tool_btn(&ui, 11, 55, nav_y, 54, 22, "Reload", 0)) {
+        if (ui_tool_btn(&ui, 16, 53, nav_y, 36, 22, "Fwd", 0)) {
+            if (g_fwd_n > 0) {
+                if (g_hist_n < MAX_HIST)
+                    snprintf(g_hist[g_hist_n++], sizeof(g_hist[0]), "%s", g_cur_url);
+                char nxt[256];
+                snprintf(nxt, sizeof(nxt), "%s", g_fwd[--g_fwd_n]);
+                load_url(nxt, w - SB_W, 0);
+                ui.dirty = 1;
+            }
+        }
+        if (ui_tool_btn(&ui, 11, 92, nav_y, 52, 22, "Reload", 0)) {
             char cur[256];
             snprintf(cur, sizeof(cur), "%s", g_cur_url);
             load_url(cur, w - SB_W, 0);
             ui.dirty = 1;
         }
-        if (ui_tool_btn(&ui, 12, 112, nav_y, 46, 22, "Home", 0)) {
+        if (ui_tool_btn(&ui, 12, 147, nav_y, 44, 22, "Home", 0)) {
             load_url("about:home", w - SB_W, 1);
             ui.dirty = 1;
         }
-        int url_w = w - 208;
+        int url_w = w - 241;
         if (url_w < 80) url_w = 80;
-        int tb_res = ui_textbox(&ui, 13, 162, nav_y, url_w, 22,
+        int tb_res = ui_textbox(&ui, 13, 195, nav_y, url_w, 22,
                                 g_url_bar, (int)sizeof(g_url_bar), "http://...");
         if (tb_res == 1 || ui_tool_btn(&ui, 14, w - 42, nav_y, 36, 22, "Go", 0)) {
             char next[256];

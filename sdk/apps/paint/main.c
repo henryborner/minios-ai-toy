@@ -929,10 +929,8 @@ int main(int argc, char **argv) {
             (void)minios_canvas_wait(250u);
     }
 
-    if (g_save_fp) {
-        fclose(g_save_fp);
-        g_save_fp = NULL;
-    }
+    while (g_save_fp)
+        step_save_ppm();
     minios_canvas_capture(0);
     minios_canvas_batch(0);
     minios_canvas_close();

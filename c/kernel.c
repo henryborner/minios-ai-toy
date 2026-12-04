@@ -4136,6 +4136,7 @@ static void task_exit(u32 status) {
     int cid = tasks[me].console_id;
     adopt_children(me);
     pipe_release_task(me);
+    net_tcp_release_owner(tasks[me].pid);
     tasks[me].exit_code = status;
     tasks[me].state = TASK_DONE;
     tasks[me].reap_pending = 1;
@@ -8963,6 +8964,8 @@ static void sys_net(u32 arg, u32 frame) {
                 __asm__ __volatile__("sti");
                 int h = net_tcp_connect(req.dst_ip, req.dst_port, tmo);
                 __asm__ __volatile__("cli");
+                if (h >= 0 && current_task >= 0 && current_task < task_cap)
+                    net_tcp_set_owner(h, tasks[current_task].pid);
                 kernel_net_unlock();
                 SYS_RET(frame) = (h >= 0) ? (u32)h : 0xFFFFFFFFu;
             }
@@ -8980,13 +8983,20 @@ static void sys_net(u32 arg, u32 frame) {
             if (!kernel_net_lock()) {
                 SYS_RET(frame) = 0xFFFFFFFFu;
             } else {
-                if (req.len)
-                    (void)copy_from_user(k_net_tx, req.buf_ptr, req.len);
-                __asm__ __volatile__("sti");
-                int n = net_tcp_send((int)req.handle, k_net_tx, req.len, tmo);
-                __asm__ __volatile__("cli");
-                kernel_net_unlock();
-                SYS_RET(frame) = (n >= 0) ? (u32)n : 0xFFFFFFFFu;
+                u32 pid = (current_task >= 0 && current_task < task_cap) ? tasks[current_task].pid : 0u;
+                if (!net_tcp_is_owner((int)req.handle, pid)) {
+                    kernel_net_unlock();
+                    task_set_errno(K_EBADF);
+                    SYS_RET(frame) = 0xFFFFFFFFu;
+                } else {
+                    if (req.len)
+                        (void)copy_from_user(k_net_tx, req.buf_ptr, req.len);
+                    __asm__ __volatile__("sti");
+                    int n = net_tcp_send((int)req.handle, k_net_tx, req.len, tmo);
+                    __asm__ __volatile__("cli");
+                    kernel_net_unlock();
+                    SYS_RET(frame) = (n >= 0) ? (u32)n : 0xFFFFFFFFu;
+                }
             }
         } else {
             task_set_errno(K_EFAULT);
@@ -9002,18 +9012,25 @@ static void sys_net(u32 arg, u32 frame) {
             if (!kernel_net_lock()) {
                 SYS_RET(frame) = 0xFFFFFFFFu;
             } else {
-                __asm__ __volatile__("sti");
-                int n = net_tcp_recv((int)req.handle, k_net_rx, req.len, tmo);
-                __asm__ __volatile__("cli");
-                if (n < 0) {
+                u32 pid = (current_task >= 0 && current_task < task_cap) ? tasks[current_task].pid : 0u;
+                if (!net_tcp_is_owner((int)req.handle, pid)) {
+                    kernel_net_unlock();
+                    task_set_errno(K_EBADF);
                     SYS_RET(frame) = 0xFFFFFFFFu;
-                } else if (n == 0) {
-                    SYS_RET(frame) = 0u;
                 } else {
-                    SYS_RET(frame) = copy_to_user(req.buf_ptr, k_net_rx, (u32)n)
-                                         ? (u32)n : 0xFFFFFFFFu;
+                    __asm__ __volatile__("sti");
+                    int n = net_tcp_recv((int)req.handle, k_net_rx, req.len, tmo);
+                    __asm__ __volatile__("cli");
+                    if (n < 0) {
+                        SYS_RET(frame) = 0xFFFFFFFFu;
+                    } else if (n == 0) {
+                        SYS_RET(frame) = 0u;
+                    } else {
+                        SYS_RET(frame) = copy_to_user(req.buf_ptr, k_net_rx, (u32)n)
+                                             ? (u32)n : 0xFFFFFFFFu;
+                    }
+                    kernel_net_unlock();
                 }
-                kernel_net_unlock();
             }
         } else {
             task_set_errno(K_EFAULT);
@@ -9024,11 +9041,18 @@ static void sys_net(u32 arg, u32 frame) {
         if (!kernel_net_lock()) {
             SYS_RET(frame) = 0xFFFFFFFFu;
         } else {
-            __asm__ __volatile__("sti");
-            int r = net_tcp_close((int)handle);
-            __asm__ __volatile__("cli");
-            kernel_net_unlock();
-            SYS_RET(frame) = (r == 0) ? 0u : 0xFFFFFFFFu;
+            u32 pid = (current_task >= 0 && current_task < task_cap) ? tasks[current_task].pid : 0u;
+            if (!net_tcp_is_owner((int)handle, pid)) {
+                kernel_net_unlock();
+                task_set_errno(K_EBADF);
+                SYS_RET(frame) = 0xFFFFFFFFu;
+            } else {
+                __asm__ __volatile__("sti");
+                int r = net_tcp_close((int)handle);
+                __asm__ __volatile__("cli");
+                kernel_net_unlock();
+                SYS_RET(frame) = (r == 0) ? 0u : 0xFFFFFFFFu;
+            }
         }
     } else {
         SYS_RET(frame) = 0xFFFFFFFFu;

@@ -2364,7 +2364,10 @@ int main(int argc, char **argv) {
             else fmt_size(szbuf, it->size);
             strcpy(kbuf, file_type_label(it->name, it->kind));
             if (it->kind == 2u) strcat(kbuf, "*");
-            else if (it->kind == 3u) strcat(kbuf, " D:");
+            else if (it->kind == 3u) {
+                char dt[4]; dt[0] = ' '; dt[1] = (char)('D' + (g_drive > 0 ? g_drive - 1 : 0)); dt[2] = ':'; dt[3] = '\0';
+                strcat(kbuf, dt);
+            }
             const char *cells[3] = { it->name, szbuf, kbuf };
             int ry = body_y + 2 + HDR_H + i * ROW_H;
             if (g_modal == MODAL_NONE && ui.mouse_rpressed &&
@@ -2681,7 +2684,9 @@ int main(int argc, char **argv) {
                 ui.dirty = 1;
             }
         } else if (g_modal == MODAL_MKDIR) {
-            int mres = ui_modal_prompt(&ui, 225, "New Folder (D:)",
+            char mtitle[24];
+            snprintf(mtitle, sizeof(mtitle), "New Folder (%c:)", (char)('D' + (g_drive > 0 ? g_drive - 1 : 0)));
+            int mres = ui_modal_prompt(&ui, 225, mtitle,
                                        "Enter folder name (FAT32 LFN):",
                                        g_prompt_buf, sizeof(g_prompt_buf),
                                        "Create", "Cancel");
@@ -2756,8 +2761,11 @@ int main(int argc, char **argv) {
                 make_full_path(l1, (int)sizeof(l1), it->name);
                 if (it->kind == 4u) strcpy(szb, "<DIR>");
                 else fmt_size(szb, it->size);
-                const char *fs = (it->kind == 1u) ? "MiniFS RO"
-                               : (it->kind == 2u) ? "RAMFS RW" : "FAT32 D:";
+                char fsbuf[16];
+                if (it->kind == 1u) strcpy(fsbuf, "MiniFS RO");
+                else if (it->kind == 2u) strcpy(fsbuf, "RAMFS RW");
+                else snprintf(fsbuf, sizeof(fsbuf), "FAT32 %c:", (char)('D' + (g_drive > 0 ? g_drive - 1 : 0)));
+                const char *fs = fsbuf;
                 snprintf(l2, sizeof(l2), "%s | %s | %s",
                          file_type_label(it->name, it->kind), szb, fs);
             } else {

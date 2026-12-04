@@ -151,21 +151,28 @@ def main() -> int:
                 hits.append(self.path)
             if self.path == "/index.html":
                 body = PAGE1_HTML
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
             elif self.path == "/page2.html":
-                body = PAGE2_HTML
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html")
+                self.send_header("Transfer-Encoding", "chunked")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                mid = len(PAGE2_HTML) // 2
+                for part in (PAGE2_HTML[:mid], PAGE2_HTML[mid:]):
+                    self.wfile.write(f"{len(part):x}\r\n".encode() + part + b"\r\n")
+                self.wfile.write(b"0\r\n\r\n")
             else:
                 self.send_response(404)
                 self.send_header("Content-Length", "9")
                 self.send_header("Connection", "close")
                 self.end_headers()
                 self.wfile.write(b"NOT FOUND")
-                return
-            self.send_response(200)
-            self.send_header("Content-Type", "text/html")
-            self.send_header("Content-Length", str(len(body)))
-            self.send_header("Connection", "close")
-            self.end_headers()
-            self.wfile.write(body)
 
     class _Srv(socketserver.ThreadingMixIn, http.server.HTTPServer):
         daemon_threads = True
@@ -241,10 +248,12 @@ def main() -> int:
                 shutil.copy2(p2_ppm, shots_dir / "n2_web_browser.ppm")
                 print(f"[PASS] 3. Hyperlink click navigated to /page2.html (viewport diff={diff_nav})", flush=True)
 
-                # 4. Click Back toolbar button (x=6..52, y=5..27) -> reloads /index.html
-                mouse_click(h, cx + 28, cy + 16, settle=1.0)
+                # 4. Click Back (x=6..50) -> /index.html, then Fwd (x=53..89) -> /page2.html
+                mouse_click(h, cx + 26, cy + 16, settle=1.0)
                 wait_hit("/index.html", 2, 10.0)
-                print("[PASS] 4. Back toolbar button returned to /index.html", flush=True)
+                mouse_click(h, cx + 70, cy + 16, settle=1.0)
+                wait_hit("/page2.html", 2, 10.0)
+                print("[PASS] 4. Back -> /index.html & Fwd -> /page2.html (chunked) OK", flush=True)
 
                 # 5. Close via Ctrl+Q and verify 0-frame-leak
                 h.key("ctrl-q")

@@ -21,5 +21,8 @@ int  net_tcp_connect(unsigned int dst_ip, unsigned short dst_port, unsigned int 
 int  net_tcp_send(int handle, const unsigned char *data, unsigned int len, unsigned int timeout_ms);
 int  net_tcp_recv(int handle, unsigned char *out, unsigned int max_len, unsigned int timeout_ms);
 int  net_tcp_close(int handle);
+void net_tcp_set_owner(int handle, unsigned int pid);
+int  net_tcp_is_owner(int handle, unsigned int pid);
+void net_tcp_release_owner(unsigned int pid);
 
 #endif /* MINIOS_NET_H */

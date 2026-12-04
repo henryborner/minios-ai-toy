@@ -53,6 +53,7 @@ struct net_tcp_conn {
     unsigned short src_port;
     unsigned short dst_port;
     unsigned int dst_ip;
+    unsigned int owner_pid;
     unsigned int snd_una;
     unsigned int snd_nxt;
     unsigned int rcv_nxt;
@@ -855,8 +856,36 @@ int net_tcp_close(int handle)
         }
     }
     c->in_use = 0u;
+    c->owner_pid = 0u;
     c->state = TCP_ST_CLOSED;
     return 0;
+}
+
+void net_tcp_set_owner(int handle, unsigned int pid)
+{
+    if (handle < 0 || (unsigned int)handle >= NET_TCP_MAX) return;
+    if (net_tcps[handle].in_use)
+        net_tcps[handle].owner_pid = pid;
+}
+
+int net_tcp_is_owner(int handle, unsigned int pid)
+{
+    if (handle < 0 || (unsigned int)handle >= NET_TCP_MAX) return 0;
+    return net_tcps[handle].in_use &&
+           (net_tcps[handle].owner_pid == 0u || net_tcps[handle].owner_pid == pid);
+}
+
+void net_tcp_release_owner(unsigned int pid)
+{
+    unsigned int i;
+    if (pid == 0u) return;
+    for (i = 0u; i < NET_TCP_MAX; i++) {
+        if (net_tcps[i].in_use && net_tcps[i].owner_pid == pid) {
+            net_tcps[i].in_use = 0u;
+            net_tcps[i].owner_pid = 0u;
+            net_tcps[i].state = TCP_ST_CLOSED;
+        }
+    }
 }
 
 static int net_dns_skip_name(const unsigned char *buf, unsigned int len, unsigned int off)
