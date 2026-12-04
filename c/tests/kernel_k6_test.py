@@ -175,6 +175,32 @@ int main(void) {
         errs++;
     }
 
+    /* 5. Per-volume disk_info_vol (SYS_SYS_CTL op 14) + boundary checks. */
+    struct minios_diskinfo di0, di1, di2;
+    if (minios_disk_info_vol(0u, &di0) != 0 || !di0.present || !di0.mounted ||
+        di0.cluster_bytes != 4096u) {
+        fail("disk_info_vol0");
+        errs++;
+    }
+    if (minios_disk_info_vol(1u, &di1) != 0 || !di1.present || !di1.mounted ||
+        di1.cluster_bytes != 2048u) {
+        fail("disk_info_vol1");
+        errs++;
+    }
+    if (minios_disk_info_vol(2u, &di2) != 0 || di2.mounted != 0u) {
+        fail("disk_info_vol2_unmounted");
+        errs++;
+    }
+    if (minios_disk_info_vol(4u, &di2) != -1) {
+        fail("disk_info_vol_oob");
+        errs++;
+    }
+    if (minios_disk_info_vol(0u, (struct minios_diskinfo *)0) != -1 ||
+        minios_disk_info_vol(0u, (struct minios_diskinfo *)0x00100000u) != -1) {
+        fail("disk_info_vol_bad_ptr");
+        errs++;
+    }
+
     if (errs == 0) {
         log_str("K6PROBE_ALL_PASS\r\n");
         printf("K6PROBE_ALL_PASS\n");
@@ -237,8 +263,20 @@ def main() -> int:
             assert b"K6PROBE_FAIL" not in data, f"probe failed: {data[-600:]!r}"
             print("[PASS] 2. K6PROBE.MEX: interleaved D:/E: R/W, cross-vol rename reject, F: reject OK", flush=True)
 
-            # Shell cross-volume copy via redirection + sync
+            # Shell cross-volume copy, E: drive switch + mkdir/cd, and multi-vol hdinfo
             h.type("cat D:/K6_D.TXT > E:/FROM_D.TXT\n")
+            time.sleep(1.0)
+            h.type("E:\n")
+            time.sleep(0.5)
+            h.type("mkdir SUB\n")
+            time.sleep(0.8)
+            h.type("cd SUB\n")
+            time.sleep(0.5)
+            h.type("echo K7_SUB_OK > F.TXT\n")
+            time.sleep(0.8)
+            h.type("C:\n")
+            time.sleep(0.5)
+            h.type("hdinfo > D:/HDINFO.TXT\n")
             time.sleep(1.0)
             h.type("sync\n")
             time.sleep(1.5)
@@ -265,7 +303,10 @@ def main() -> int:
         assert b"OMEGA_ON_DRIVE_E_VOLUME_1" in raw_e, "E: missing OMEGA_ON_DRIVE_E_VOLUME_1!"
         assert b"ALPHA_ON_DRIVE_D_VOLUME_0" in raw_e, "E: missing cross-volume copy FROM_D.TXT!"
         assert b"OMEGA_ON_DRIVE_E_VOLUME_1" not in raw_d, "D: contaminated by E: data!"
-        print("[PASS] 4. Independent ATA (D:) & NVMe (E:) FAT32 persistence verified", flush=True)
+        assert b"K7_SUB_OK" in raw_e, "E:/SUB/F.TXT missing after E: + mkdir + cd!"
+        assert b"FAT32 D: mounted" in raw_d and b"cluster=4096 B" in raw_d, "D:/HDINFO.TXT missing D: info!"
+        assert b"FAT32 E: mounted" in raw_d and b"cluster=2048 B" in raw_d, "D:/HDINFO.TXT missing E: info!"
+        print("[PASS] 4. Independent ATA (D:) & NVMe (E:) persistence + E: shell + multi-vol hdinfo verified", flush=True)
 
     print("KERNEL K6 (MULTI-DISK SIMULTANEOUS MOUNT) TEST PASS", flush=True)
     return 0

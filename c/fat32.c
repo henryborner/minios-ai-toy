@@ -729,6 +729,12 @@ int fat32_vol_mounted(int vol_idx) {
     return f32_vols[vol_idx].mounted ? 1 : 0;
 }
 
+int fat32_vol_blk_index(int vol_idx) {
+    if (vol_idx < 0 || vol_idx >= FAT32_MAX_VOLS || !f32_vols[vol_idx].mounted)
+        return -1;
+    return f32_vols[vol_idx].blk_idx;
+}
+
 int fat32_mounted(void) {
     for (int i = 0; i < FAT32_MAX_VOLS; i++) {
         if (f32_vols[i].mounted)

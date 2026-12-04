@@ -294,20 +294,28 @@ static FILE *shell_fopen(const char *path, const char *mode) {
     return fopen(rpath, mode);
 }
 
+static int is_hd_drv_letter(char c) {
+    return (c >= 'D' && c <= 'G') || (c >= 'd' && c <= 'g');
+}
+
+static int is_hd_resolved(const char *s) {
+    return s && s[0] >= 'D' && s[0] <= 'G' && s[1] == ':' && s[2] == '/';
+}
+
+static int is_hd_root(const char *s) {
+    return is_hd_resolved(s) && s[3] == '\0';
+}
+
 static int shell_is_dir_path(const char *resolved) {
     if (!resolved || !resolved[0])
         return 0;
     if (strcmp(resolved, "C:/") == 0)
         return 1;
-    if (resolved[0] >= 'D' && resolved[0] <= 'G' && strcmp(resolved + 1, ":/") == 0) {
-        if (resolved[0] == 'D') {
-            struct minios_diskinfo di;
-            return minios_disk_info(&di) == 0 && di.mounted != 0u;
-        }
-        struct minios_stat st;
-        return minios_stat(resolved, &st) == 0;
+    if (is_hd_root(resolved)) {
+        struct minios_diskinfo di;
+        return minios_disk_info_vol((uint32_t)(resolved[0] - 'D'), &di) == 0 && di.mounted != 0u;
     }
-    if (resolved[0] >= 'D' && resolved[0] <= 'G' && strncmp(resolved + 1, ":/", 2) == 0) {
+    if (is_hd_resolved(resolved)) {
         struct minios_stat st;
         return minios_stat(resolved, &st) == 0 && st.kind == MINIOS_FS_FAT32_DIR;
     }
@@ -866,7 +874,7 @@ static int read_interactive_line(char *out, int cap) {
 /* ------------------------------------------------------------------------- */
 
 static int is_builtin_cmd(const char *cmd) {
-    if ((cmd[0] == 'C' || cmd[0] == 'c' || cmd[0] == 'D' || cmd[0] == 'd') &&
+    if ((cmd[0] == 'C' || cmd[0] == 'c' || is_hd_drv_letter(cmd[0])) &&
         cmd[1] == ':' && cmd[2] == 0)
         return 1;
     static const char *const list[] = {
@@ -975,7 +983,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
     if (ci_eq(cmd, "help")) {
         sink_puts(out, "MiniOS 2.0 Ring-3 Shell (SHELL.MEX)\n");
         sink_puts(out, "Files:  ls cd pwd mkdir rmdir cp mv rm touch cat grep head wc sh edit xxd df hdinfo\n");
-        sink_puts(out, "Drives: C: (MiniFS/RAMFS)  D: (ATA/FAT32)\n");
+        sink_puts(out, "Drives: C: (MiniFS/RAMFS)  D:-G: (FAT32)\n");
         sink_puts(out, "Apps:   py [= EXPR] calc clock cc exec NAME.MEX demo top paint snake life\n");
         sink_puts(out, "Proc:   ps jobs kill stop bg fg newcon mem uptime time sync\n");
         sink_puts(out, "System: files sysinfo about theme [dark|light|classic|midnight|amber] clear ver\n");
@@ -984,18 +992,22 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         sink_puts(out, "Keys:   Tab=complete  Up/Down=history  Ctrl-C=break  Ctrl-\\=force kill  Ctrl-L=clear\n");
         return 0;
     }
-    if ((cmd[0] == 'C' || cmd[0] == 'c' || cmd[0] == 'D' || cmd[0] == 'd') &&
+    if ((cmd[0] == 'C' || cmd[0] == 'c' || is_hd_drv_letter(cmd[0])) &&
         cmd[1] == ':' && cmd[2] == 0) {
         if (cmd[0] == 'C' || cmd[0] == 'c') {
             strcpy(g_cwd, "C:/");
             return 0;
         }
+        char drv = (cmd[0] >= 'a' && cmd[0] <= 'z') ? (char)(cmd[0] - 'a' + 'A') : cmd[0];
         struct minios_diskinfo di;
-        if (minios_disk_info(&di) == 0 && di.mounted) {
-            strcpy(g_cwd, "D:/");
+        if (minios_disk_info_vol((uint32_t)(drv - 'D'), &di) == 0 && di.mounted) {
+            g_cwd[0] = drv;
+            g_cwd[1] = ':';
+            g_cwd[2] = '/';
+            g_cwd[3] = 0;
             return 0;
         }
-        sink_puts(out, "D: drive not ready.\n");
+        sink_printf(out, "%c: drive not ready.\n", drv);
         return 1;
     }
     if (ci_eq(cmd, "pwd")) {
@@ -1025,7 +1037,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         for (int i = 1; i < argc; i++) {
             char target[256];
             shell_resolve_path(argv[i], target);
-            if (strncmp(target, "D:/", 3) != 0 || strcmp(target, "D:/") == 0 ||
+            if (!is_hd_resolved(target) || is_hd_root(target) ||
                 minios_mkdir(target) != 0) {
                 sink_printf(out, "mkdir: failed to create %s\n", argv[i]);
                 rc = 1;
@@ -1042,7 +1054,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         for (int i = 1; i < argc; i++) {
             char target[256];
             shell_resolve_path(argv[i], target);
-            if (strncmp(target, "D:/", 3) != 0 || strcmp(target, "D:/") == 0 ||
+            if (!is_hd_resolved(target) || is_hd_root(target) ||
                 minios_rmdir(target) != 0) {
                 sink_printf(out, "rmdir: failed to remove %s\n", argv[i]);
                 rc = 1;
@@ -1058,7 +1070,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         char src[256], dst[256];
         shell_resolve_path(argv[1], src);
         shell_resolve_path(argv[2], dst);
-        if (strcmp(src, "C:/") == 0 || strcmp(src, "D:/") == 0) {
+        if (strcmp(src, "C:/") == 0 || is_hd_root(src)) {
             sink_puts(out, "mv: invalid source\n");
             return 1;
         }
@@ -1078,23 +1090,39 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
     }
     if (ci_eq(cmd, "hdinfo")) {
         struct minios_diskinfo di;
-        if (minios_disk_info(&di) != 0 || !di.present) {
+        if (minios_disk_info_vol(0u, &di) != 0 || !di.present) {
+            /* D: itself is absent - say so, but still report whichever of
+             * E:-G: did mount instead of returning early. */
             sink_puts(out, "ATA disk: none\n");
-            return 0;
+        } else {
+            sink_printf(out, "ATA disk: %s (%u sectors, %u MB)\n",
+                        di.model[0] ? di.model : "(unknown)",
+                        (unsigned)di.total_sectors,
+                        (unsigned)(di.total_sectors / 2048u));
+            if (!di.mounted) {
+                sink_puts(out, "FAT32 D: not mounted\n");
+            } else {
+                sink_printf(out, "FAT32 D: mounted, label='%s', cluster=%u B, %u / %u KiB free\n",
+                            di.label[0] ? di.label : "(none)",
+                            (unsigned)di.cluster_bytes,
+                            (unsigned)di.free_kb,
+                            (unsigned)di.total_kb);
+            }
         }
-        sink_printf(out, "ATA disk: %s (%u sectors, %u MB)\n",
-                    di.model[0] ? di.model : "(unknown)",
-                    (unsigned)di.total_sectors,
-                    (unsigned)(di.total_sectors / 2048u));
-        if (!di.mounted) {
-            sink_puts(out, "FAT32 D: not mounted\n");
-            return 0;
+        for (uint32_t v = 1u; v < 4u; v++) {
+            if (minios_disk_info_vol(v, &di) == 0 && di.mounted) {
+                char drv = (char)('D' + v);
+                sink_printf(out, "Disk %c: %s (%u sectors, %u MB)\n",
+                            drv, di.model[0] ? di.model : "(unknown)",
+                            (unsigned)di.total_sectors,
+                            (unsigned)(di.total_sectors / 2048u));
+                sink_printf(out, "FAT32 %c: mounted, label='%s', cluster=%u B, %u / %u KiB free\n",
+                            drv, di.label[0] ? di.label : "(none)",
+                            (unsigned)di.cluster_bytes,
+                            (unsigned)di.free_kb,
+                            (unsigned)di.total_kb);
+            }
         }
-        sink_printf(out, "FAT32 D: mounted, label='%s', cluster=%u B, %u / %u KiB free\n",
-                    di.label[0] ? di.label : "(none)",
-                    (unsigned)di.cluster_bytes,
-                    (unsigned)di.free_kb,
-                    (unsigned)di.total_kb);
         return 0;
     }
     if (ci_eq(cmd, "ver")) {
@@ -1125,7 +1153,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         struct minios_dirent de;
         if (!shell_is_dir_path(target)) {
             struct minios_stat st_f;
-            if (strncmp(target, "D:/", 3) == 0 && minios_stat(target, &st_f) == 0) {
+            if (is_hd_resolved(target) && minios_stat(target, &st_f) == 0) {
                 if (!out->is_tty) {
                     sink_printf(out, "%s\n", shell_path_base(target));
                 } else {
@@ -1852,7 +1880,7 @@ static int resolve_external(struct stage *st, struct resolved_exec *rx) {
     int nbases = 0;
     if (explicit_path) {
         shell_resolve_path(cmd, bases[nbases++]);
-    } else if (g_cwd[0] == 'D') {
+    } else if (g_cwd[0] >= 'D' && g_cwd[0] <= 'G') {
         shell_resolve_path(cmd, bases[nbases++]);
         upper_name(cmd, bases[nbases++]);
     } else {
@@ -1862,7 +1890,7 @@ static int resolve_external(struct stage *st, struct resolved_exec *rx) {
         for (int e = 0; exts[e]; e++) {
             char cand[264];
             snprintf(cand, sizeof(cand), "%s%s", bases[bi], exts[e]);
-            if (strncmp(cand, "D:/", 3) != 0 && strlen(cand) > 15)
+            if (!is_hd_resolved(cand) && strlen(cand) > 15)
                 continue;
             if (strlen(cand) >= 255)
                 continue;

@@ -38,6 +38,7 @@ int fat32_mount(void);
 int fat32_mount_at(int vol_idx, int blk_idx);
 int fat32_mounted(void);
 int fat32_vol_mounted(int vol_idx);
+int fat32_vol_blk_index(int vol_idx);
 int fat32_flush(void);
 int fat32_statfs(struct fat32_statfs *out);
 int fat32_statfs_vol(int vol_idx, struct fat32_statfs *out);

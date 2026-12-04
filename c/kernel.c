@@ -8331,6 +8331,8 @@ static void sys_proc_ctl(u32 arg, u32 frame) {
     SYS_RET(frame) = (u32)r;
 }
 
+static void fill_disk_info(int vol_idx, struct user_diskinfo *di);
+
 static void sys_sys_ctl(u32 arg, u32 frame) {
     (void)arg;
     u32 op = SYS_ARG1(frame);
@@ -8377,6 +8379,15 @@ static void sys_sys_ctl(u32 arg, u32 frame) {
         r = copy_to_user(a1, &us, sizeof(us)) ? 0 : -1;
     } else if (op == 13) {
         r = (int)clock_tsc_khz;
+    } else if (op == 14) {
+        u32 out = SYS_ARG3(frame);
+        if (a1 >= (u32)FAT32_MAX_VOLS) {
+            r = -1;
+        } else {
+            struct user_diskinfo di;
+            fill_disk_info((int)a1, &di);
+            r = copy_to_user(out, &di, sizeof(di)) ? 0 : -1;
+        }
     } else if (op == 3) {
         gui_theme((int)a1);
         r = 0;
@@ -8554,31 +8565,42 @@ static void sys_readdir_path(u32 arg, u32 frame) {
     SYS_RET(frame) = (u32)r;
 }
 
-static void sys_disk_info(u32 arg, u32 frame) {
-    (void)arg;
-    u32 out = SYS_ARG1(frame);
-    struct user_diskinfo di;
-    memset(&di, 0, sizeof(di));
-    struct blk_info bi;
-    blk_get_info(&bi);
-    di.present = bi.present;
-    di.total_sectors = bi.sectors;
-    copy_cstr(bi.model, di.model, sizeof(di.model));
-    if (fat32_mounted()) {
-        di.mounted = 1u;
+static void fill_disk_info(int vol_idx, struct user_diskinfo *di) {
+    memset(di, 0, sizeof(*di));
+    if (vol_idx < 0 || vol_idx >= FAT32_MAX_VOLS)
+        return;
+    int bi_idx = fat32_vol_blk_index(vol_idx);
+    if (bi_idx < 0 && vol_idx == 0 && blk_device_count() > 0)
+        bi_idx = 0;
+    if (bi_idx >= 0) {
+        struct blk_info bi;
+        blk_dev_get_info(bi_idx, &bi);
+        di->present = bi.present;
+        di->total_sectors = bi.sectors;
+        copy_cstr(bi.model, di->model, sizeof(di->model));
+    }
+    if (fat32_vol_mounted(vol_idx)) {
+        di->mounted = 1u;
         struct fat32_statfs fs;
         __asm__ __volatile__("sti");
         int locked = kernel_ata_lock();
-        if (locked && fat32_statfs(&fs) == 0) {
-            di.total_kb = fs.total_kb;
-            di.free_kb = fs.free_kb;
-            di.cluster_bytes = fs.cluster_bytes;
-            copy_cstr(fs.label, di.label, sizeof(di.label));
+        if (locked && fat32_statfs_vol(vol_idx, &fs) == 0) {
+            di->total_kb = fs.total_kb;
+            di->free_kb = fs.free_kb;
+            di->cluster_bytes = fs.cluster_bytes;
+            copy_cstr(fs.label, di->label, sizeof(di->label));
         }
         if (locked)
             kernel_ata_unlock();
         __asm__ __volatile__("cli");
     }
+}
+
+static void sys_disk_info(u32 arg, u32 frame) {
+    (void)arg;
+    u32 out = SYS_ARG1(frame);
+    struct user_diskinfo di;
+    fill_disk_info(0, &di);
     SYS_RET(frame) = copy_to_user(out, &di, sizeof(di)) ? 0u : 0xFFFFFFFFu;
 }
 

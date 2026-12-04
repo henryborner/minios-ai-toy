@@ -306,6 +306,15 @@ static inline uint32_t minios_tsc_khz(void) {
     return ret;
 }
 
+static inline int minios_disk_info_vol(uint32_t vol_idx, struct minios_diskinfo *out) {
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80"
+                         : "=a"(ret)
+                         : "a"(38u), "b"(14u), "c"(vol_idx), "d"((uint32_t)out)
+                         : "memory", "cc");
+    return (int)ret;
+}
+
 /* ---- Network (SYS_NET) ---- */
 #define MINIOS_SYS_NET 45u
 #define MINIOS_NET_OP_INFO    (0u)
