@@ -47,9 +47,14 @@ CFLAGS = [
     "-fno-unroll-loops", "-Wall", "-Wextra",
 ]
 
+# Objects this private kernel build links. Keep in sync with c/build_c.py: the
+# kernel references the drivers directly (kernel.o -> irq5_handler ->
+# sb16_irq_handler), so a missing object here fails the link rather than being
+# dropped, which is how A1 first appeared in CI.
 OBJECTS = [
     "entry.o", "interrupts.o", "usermode.o", "sched.o", "user_blob.o",
     "kernel.o", "umpz.o", "fdc.o", "pci.o", "xhci.o", "ata.o", "ahci.o", "nvme.o", "blk.o", "fat32.o", "e1000.o", "net.o",
+    "sb16.o",
 ]
 
 
