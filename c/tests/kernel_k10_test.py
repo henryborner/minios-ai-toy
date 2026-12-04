@@ -9,8 +9,13 @@ Verifies on MiniOS-C.img in headless QEMU with two simultaneous block devices
      - minios.diskinfo(2) unmounted and minios.diskinfo(4) / minios.diskinfo(-1) -> None
      - Unified VFS file write/read/stat/remove across C: (RAMFS), D: (FAT32), and E: (FAT32)
   3. SHELL.MEX `df > D:/K10DF.TXT` outputs C:, D:, and E: volume lines.
-  4. Headless FILES.MEX launches on C: and on E:/, renders distinct frames,
-     closes cleanly via Ctrl+Q, and leaks 0 physical frames across both sessions.
+  4. Headless FILES.MEX multi-drive UI & live interaction:
+     - Launches on C: and on E:/, asserts per-button toolbar ROI deltas:
+       C: button highlight changes, D: button stays inactive, E: button highlights,
+       and FAT32-only Mkdir toolbar region changes.
+     - Clicks the D: toolbar button with the PS/2 mouse while on E:/, asserting
+       D: highlights, E: unhighlights, C: stays inactive, and the file list updates.
+     - Closes cleanly via Ctrl+Q and leaks 0 physical frames across both sessions.
 
 Run:
     python3 c/tests/kernel_k10_test.py
@@ -67,8 +72,12 @@ def screendump(h: Hmp, dst: Path) -> Image.Image:
     raise AssertionError(f"screendump did not produce {dst}")
 
 
-def pixel_diff_count(a: Image.Image, b: Image.Image) -> int:
+def roi_diff_count(a: Image.Image, b: Image.Image, rect: tuple[int, int, int, int] | None = None) -> int:
     assert a.size == b.size, f"size mismatch: {a.size} vs {b.size}"
+    if rect is not None:
+        x, y, w, h = rect
+        a = a.crop((x, y, x + w, y + h))
+        b = b.crop((x, y, x + w, y + h))
     ba = a.tobytes()
     bb = b.tobytes()
     diff = 0
@@ -76,6 +85,46 @@ def pixel_diff_count(a: Image.Image, b: Image.Image) -> int:
         if ba[i] != bb[i] or ba[i + 1] != bb[i + 1] or ba[i + 2] != bb[i + 2]:
             diff += 1
     return diff
+
+
+def mouse_move_to(h: Hmp, x: int, y: int, chunk: int = 60) -> None:
+    """Reset PS/2 cursor to (0, 0) then push to absolute screen coordinate (x, y)."""
+    for _ in range(40):
+        h.cmd(f"mouse_move {-chunk} {-chunk}")
+    cx, cy = 0, 0
+    while cx < x or cy < y:
+        dx = min(chunk, x - cx)
+        dy = min(chunk, y - cy)
+        h.cmd(f"mouse_move {dx} {dy}")
+        cx += dx
+        cy += dy
+    time.sleep(0.05)
+
+
+def mouse_click(h: Hmp, x: int, y: int, settle: float = 0.6) -> None:
+    mouse_move_to(h, x, y)
+    h.cmd("mouse_button 1")
+    time.sleep(0.06)
+    h.cmd("mouse_button 0")
+    time.sleep(settle)
+
+
+def files_client_origin(scr_w: int, img_term: Image.Image, img_files: Image.Image) -> tuple[int, int]:
+    """Derive FILES.MEX client-area (cx, cy) from gui.c canvas slot placement."""
+    ui_hi = scr_w >= 800
+    title_h = 32 if ui_hi else 16
+    best_slot = 0
+    best_diff = -1
+    for slot in range(4):
+        wx = (180 + slot * 28) if ui_hi else ((120 + slot * 24) if scr_w >= 640 else (50 + slot * 8))
+        wy = (72 + slot * 26) if ui_hi else ((34 + slot * 22) if scr_w >= 640 else (30 + slot * 6))
+        d = roi_diff_count(img_term, img_files, (wx + 2, wy + title_h, 580, 380))
+        if d > best_diff:
+            best_diff = d
+            best_slot = slot
+    wx = (180 + best_slot * 28) if ui_hi else ((120 + best_slot * 24) if scr_w >= 640 else (50 + best_slot * 8))
+    wy = (72 + best_slot * 26) if ui_hi else ((34 + best_slot * 22) if scr_w >= 640 else (30 + best_slot * 6))
+    return (wx + 2, wy + title_h)
 
 
 K10_PY_SRC = """import os
@@ -180,7 +229,6 @@ def main() -> int:
             time.sleep(3.0)
             h.type("sync\n")
             time.sleep(1.0)
-            # Also verify via serial by running a tiny python one-liner or reading disk_d directly
             d_bytes = disk_d.read_bytes()
             assert b"C: RAMFS/frame pool:" in d_bytes, "df output missing C: line on D:/K10DF.TXT"
             assert b"D: FAT32 " in d_bytes, "df output missing D: FAT32 line on D:/K10DF.TXT"
@@ -189,15 +237,25 @@ def main() -> int:
             assert b"2048B cluster" in d_bytes, "df output missing E: 2048B cluster"
             print("[PASS] 3. Multi-volume `df` lists C:, D: (4096B), and E: (2048B)", flush=True)
 
-            # 4. Headless FILES.MEX multi-drive launch (C: and E:), Ctrl+Q close, 0-frame-leak
+            # 4. Headless FILES.MEX multi-drive toolbar ROI + mouse-click drive switch + 0-frame-leak
             f1, tot = get_metrics(h, log)
+            # Park cursor away from FILES.MEX toolbar so hover/cursor pixels never pollute ROIs
+            mouse_move_to(h, 4, 4)
             img_term = screendump(h, td_path / "term.ppm")
 
             h.type("files\n")
             time.sleep(2.5)
             img_files_c = screendump(h, td_path / "files_c.ppm")
-            diff_c = pixel_diff_count(img_term, img_files_c)
+            diff_c = roi_diff_count(img_term, img_files_c)
             assert diff_c > 5000, f"FILES.MEX (C:) did not visually render (diff={diff_c})"
+
+            cx, cy = files_client_origin(img_files_c.width, img_term, img_files_c)
+            # Toolbar button ROIs from sdk/apps/files/main.c (MENU_H=22, ty=25, h=22, bx=6 step 33)
+            roi_btn_c = (cx + 6, cy + 25, 30, 22)
+            roi_btn_d = (cx + 39, cy + 25, 30, 22)
+            roi_btn_e = (cx + 72, cy + 25, 30, 22)
+            roi_mkdir_bar = (cx + 193, cy + 25, 168, 22)
+            roi_file_list = (cx + 10, cy + 95, 280, 240)
 
             h.key("ctrl-q")
             time.sleep(1.5)
@@ -206,23 +264,44 @@ def main() -> int:
             time.sleep(2.5)
             files_e_ppm = td_path / "files_e.ppm"
             img_files_e = screendump(h, files_e_ppm)
-            diff_e_term = pixel_diff_count(img_term, img_files_e)
-            diff_e_c = pixel_diff_count(img_files_c, img_files_e)
-            assert diff_e_term > 5000, f"FILES.MEX (E:/) did not visually render (diff={diff_e_term})"
-            assert diff_e_c > 500, f"FILES.MEX (E:/) looks identical to (C:/) (diff={diff_e_c})"
+
+            dc = roi_diff_count(img_files_c, img_files_e, roi_btn_c)
+            dd = roi_diff_count(img_files_c, img_files_e, roi_btn_d)
+            de = roi_diff_count(img_files_c, img_files_e, roi_btn_e)
+            dm = roi_diff_count(img_files_c, img_files_e, roi_mkdir_bar)
+            assert dc > 50, f"C: button highlight did not change C:->E: (diff={dc})"
+            assert dd == 0, f"D: button unexpectedly changed between C: and E: (diff={dd})"
+            assert de > 50, f"E: button did not highlight on files E:/ (diff={de})"
+            assert dm > 200, f"FAT32-only Mkdir toolbar region did not change C:->E: (diff={dm})"
 
             shots_dir = ROOT / "screenshots"
             shots_dir.mkdir(exist_ok=True)
             shutil.copy2(files_e_ppm, shots_dir / "k10_files_multidrive.ppm")
 
+            # Live mouse click on D: toolbar button (center of roi_btn_d) -> park cursor -> verify switch
+            mouse_click(h, roi_btn_d[0] + 15, roi_btn_d[1] + 11, settle=1.0)
+            mouse_move_to(h, 4, 4)
+            time.sleep(0.3)
+            img_files_d = screendump(h, td_path / "files_d.ppm")
+
+            d_btn_c = roi_diff_count(img_files_e, img_files_d, roi_btn_c)
+            d_btn_d = roi_diff_count(img_files_e, img_files_d, roi_btn_d)
+            d_btn_e = roi_diff_count(img_files_e, img_files_d, roi_btn_e)
+            d_list = roi_diff_count(img_files_e, img_files_d, roi_file_list)
+            assert d_btn_c == 0, f"C: button unexpectedly changed on E:->D: click (diff={d_btn_c})"
+            assert d_btn_d > 50, f"D: button did not highlight after click (diff={d_btn_d})"
+            assert d_btn_e > 50, f"E: button did not unhighlight after click to D: (diff={d_btn_e})"
+            assert d_list > 100, f"File list did not reload after clicking D: (diff={d_list})"
+
             h.key("ctrl-q")
             time.sleep(1.5)
 
             f2, tot2 = get_metrics(h, log)
-            assert f1 == f2, f"frame leak across FILES.MEX C:/E: sessions: before={f1} after={f2}"
+            assert f1 == f2, f"frame leak across FILES.MEX C:/E:/D: sessions: before={f1} after={f2}"
             print(
-                f"[PASS] 4. Headless FILES.MEX C:/E: multi-drive & Ctrl+Q close OK "
-                f"(diff_c={diff_c}, diff_e_vs_c={diff_e_c}, 0-leak {f2}/{tot2})",
+                f"[PASS] 4. Headless FILES.MEX toolbar ROIs (C={dc},D={dd},E={de},Mkdir={dm}) "
+                f"& live mouse click E:->D: (D={d_btn_d},E={d_btn_e},list={d_list}) "
+                f"& Ctrl+Q 0-leak ({f2}/{tot2}) OK",
                 flush=True,
             )
 
