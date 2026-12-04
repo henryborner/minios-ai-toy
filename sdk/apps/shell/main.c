@@ -503,7 +503,7 @@ static const char *const k_builtin_names[] = {
     "dmesg", "time", "theme", "reboot", "halt", "shutdown", "poweroff", "sh", "exec", "exit", "cc", "py", "python",
     "calc", "clock", "top", "snake", "life", "games", "paint", "bench", "demos",
     "plot", "futil", "df", "xxd", "edit", "selftest", "metrics", "regress",
-    "upload", "uploadb", "download", "keymap", "cpu", "date", NULL
+    "upload", "uploadb", "download", "keymap", "cpu", "date", "net", "web", NULL
 };
 
 static void hist_push(const char *line) {

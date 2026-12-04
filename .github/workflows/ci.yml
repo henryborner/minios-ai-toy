@@ -119,6 +119,9 @@ jobs:
       - name: Run PCI e1000 DNS + TCP + HTTP/1.1 GET suite
         run: python3 c/tests/net_tcp_http_test.py
 
+      - name: Run headless GUI HTTP/HTML browser (WEB.MEX) suite
+        run: python3 c/tests/web_browser_test.py
+
       - name: Convert QEMU screenshots to PNG
         if: always()
         run: |

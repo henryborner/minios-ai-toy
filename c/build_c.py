@@ -402,6 +402,7 @@ def main() -> int:
     calc_mex = BUILD / "calc.mex"
     clock_mex = BUILD / "clock.mex"
     net_mex = BUILD / "net.mex"
+    web_mex = BUILD / "web.mex"
     for src_rel, out_path, app_name, extra in [
         ("sdk/apps/edit/main.c", edit_mex, "MiniOS Edit", []),
         ("sdk/apps/xxd/main.c", xxd_mex, "MiniOS Hex", []),
@@ -416,6 +417,7 @@ def main() -> int:
         ("sdk/apps/calc/main.c", calc_mex, "MiniOS Calc", ["--gui"]),
         ("sdk/apps/clock/main.c", clock_mex, "MiniOS Clock", ["--gui"]),
         ("sdk/apps/net/main.c", net_mex, "MiniOS Net", []),
+        ("sdk/apps/web/main.c", web_mex, "MiniOS Web", ["--gui"]),
     ]:
         run([
             sys.executable, str(ROOT / "sdk" / "minios-sdk.py"), "build",
@@ -491,6 +493,7 @@ def main() -> int:
         ("CALC.MEX", calc_mex),
         ("CLOCK.MEX", clock_mex),
         ("NET.MEX", net_mex),
+        ("WEB.MEX", web_mex),
         ("CC.MEX", cc_mex),
         ("HELLO.C", CDIR / "minicc" / "examples" / "HELLO.C"),
         ("DRAW.C", CDIR / "minicc" / "examples" / "DRAW.C"),
