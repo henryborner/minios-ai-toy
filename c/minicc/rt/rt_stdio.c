@@ -700,14 +700,23 @@ static void rt_norm_path(const char *in, char *out, size_t cap) {
 /* POSIX low-level I/O                                                       */
 /* ------------------------------------------------------------------------- */
 
+static void rt_sync_errno(int fallback) {
+    int ke = sys_last_errno();
+    errno = (ke > 0) ? ke : fallback;
+}
+
 int open(const char *path, int flags, ...) {
     char name[256];
     rt_norm_path(path, name, sizeof(name));
-    if (!name[0])
+    if (!name[0]) {
+        errno = EINVAL;
         return -1;
+    }
     int fd = sys_open_ex(name, (uint32_t)flags);
-    if (fd < 0)
+    if (fd < 0) {
+        rt_sync_errno(ENOENT);
         return -1;
+    }
     return fd + RT_FD_BASE;
 }
 

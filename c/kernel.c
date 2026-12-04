@@ -2170,13 +2170,44 @@ struct task {
     u8 esc_seq[4];
     u8 esc_pos;
     u8 esc_len;
+    int last_errno;
     u8 fpu[108];
 };
+
+#define K_EPERM   1
+#define K_ENOENT  2
+#define K_EIO     5
+#define K_EBADF   9
+#define K_ENOMEM  12
+#define K_EACCES  13
+#define K_EFAULT  14
+#define K_EBUSY   16
+#define K_EEXIST  17
+#define K_EXDEV   18
+#define K_ENODEV  19
+#define K_ENOTDIR 20
+#define K_EISDIR  21
+#define K_EINVAL  22
+#define K_EMFILE  24
+#define K_ENOSPC  28
+#define K_EROFS   30
+#define K_ENOSYS  38
 
 static struct task *tasks;
 static int last_created_slot = -1;
 static int task_cap;
 static int current_task;
+
+static void task_set_errno(int err) {
+    if (tasks && current_task >= 0 && current_task < task_cap)
+        tasks[current_task].last_errno = err;
+}
+
+static int task_get_errno(void) {
+    if (tasks && current_task >= 0 && current_task < task_cap)
+        return tasks[current_task].last_errno;
+    return 0;
+}
 static u32 quantum_ticks;
 static u8 task0_kstack[8192] __attribute__((aligned(16)));
 
@@ -7018,11 +7049,16 @@ static int fd_open(const char *name) {
         if (locked)
             kernel_ata_unlock();
         __asm__ __volatile__("cli");
-        if (rc != 0)
+        if (rc != 0) {
+            int fe = fat32_last_errno();
+            task_set_errno(fe ? fe : K_ENOENT);
             return -1;
+        }
         int f = fd_alloc_slot();
-        if (f < 0)
+        if (f < 0) {
+            task_set_errno(K_EMFILE);
             return -1;
+        }
         struct fd_entry *e = &tasks[current_task].fds[f];
         e->used = 1;
         e->kind = 2;
@@ -7079,11 +7115,15 @@ static int fd_open(const char *name) {
 
 static int fd_read(int fd, u8 *buf, u32 len) {
     if (fd < 1 || fd > MAX_FDS || current_task < 0 || current_task >= task_cap ||
-        !tasks[current_task].fds)
+        !tasks[current_task].fds) {
+        task_set_errno(K_EBADF);
         return -1;
+    }
     struct fd_entry *f = &tasks[current_task].fds[fd - 1];
-    if (!f->used)
+    if (!f->used) {
+        task_set_errno(K_EBADF);
         return -1;
+    }
     if (f->kind == 1) {
         if (f->ram_index >= ramfile_cap || !ramfiles[f->ram_index].used)
             return -1;
@@ -7171,8 +7211,11 @@ static int fd_open_ex(const char *name, u32 flags) {
         if (locked)
             kernel_ata_unlock();
         __asm__ __volatile__("cli");
-        if (rc != 0)
+        if (rc != 0) {
+            int fe = fat32_last_errno();
+            task_set_errno(fe ? fe : K_ENOENT);
             return -1;
+        }
         int f = fd_alloc_slot();
         if (f < 0)
             return -1;
@@ -7247,11 +7290,19 @@ static int fd_open_ex(const char *name, u32 flags) {
 
 static int fd_write(int fd, const u8 *buf, u32 len) {
     if (fd < 1 || fd > MAX_FDS || current_task < 0 || current_task >= task_cap ||
-        !tasks[current_task].fds)
+        !tasks[current_task].fds) {
+        task_set_errno(K_EBADF);
         return -1;
+    }
     struct fd_entry *f = &tasks[current_task].fds[fd - 1];
-    if (!f->used || !f->writable)
+    if (!f->used) {
+        task_set_errno(K_EBADF);
         return -1;
+    }
+    if (!f->writable) {
+        task_set_errno(K_EACCES);
+        return -1;
+    }
     if (f->kind == 2) {
         __asm__ __volatile__("sti");
         if (!kernel_ata_lock()) {
@@ -7548,8 +7599,10 @@ static int fd_rename(const char *old_name, const char *new_name) {
     int ov = hd_vol_index(kold);
     int nv = hd_vol_index(knew);
     if (ov >= 0 || nv >= 0) {
-        if (ov < 0 || nv < 0 || ov != nv)
+        if (ov < 0 || nv < 0 || ov != nv) {
+            task_set_errno(K_EXDEV);
             return -1;
+        }
         __asm__ __volatile__("sti");
         int r = -1;
         if (kernel_ata_lock()) {
@@ -7557,6 +7610,10 @@ static int fd_rename(const char *old_name, const char *new_name) {
             kernel_ata_unlock();
         }
         __asm__ __volatile__("cli");
+        if (r < 0) {
+            int fe = fat32_last_errno();
+            task_set_errno(fe ? fe : K_EIO);
+        }
         return r;
     }
     old_name = strip_c_drive(kold);
@@ -8361,6 +8418,7 @@ static void sys_sys_ctl(u32 arg, u32 frame) {
         if (cap > KLOG_SIZE)
             cap = KLOG_SIZE;
         if (!user_ptr_writable(a1, cap)) {
+            task_set_errno(K_EFAULT);
             r = -1;
         } else {
             u32 flags = irq_save_flags();
@@ -8376,18 +8434,31 @@ static void sys_sys_ctl(u32 arg, u32 frame) {
         }
     } else if (op == 12) {
         u64 us = kernel_uptime_us();
-        r = copy_to_user(a1, &us, sizeof(us)) ? 0 : -1;
+        if (copy_to_user(a1, &us, sizeof(us))) {
+            r = 0;
+        } else {
+            task_set_errno(K_EFAULT);
+            r = -1;
+        }
     } else if (op == 13) {
         r = (int)clock_tsc_khz;
     } else if (op == 14) {
         u32 out = SYS_ARG3(frame);
         if (a1 >= (u32)FAT32_MAX_VOLS) {
+            task_set_errno(K_EINVAL);
             r = -1;
         } else {
             struct user_diskinfo di;
             fill_disk_info((int)a1, &di);
-            r = copy_to_user(out, &di, sizeof(di)) ? 0 : -1;
+            if (copy_to_user(out, &di, sizeof(di))) {
+                r = 0;
+            } else {
+                task_set_errno(K_EFAULT);
+                r = -1;
+            }
         }
+    } else if (op == 15) {
+        r = task_get_errno();
     } else if (op == 3) {
         gui_theme((int)a1);
         r = 0;
@@ -8499,14 +8570,21 @@ static void sys_mkdir_call(u32 arg, u32 frame) {
     (void)arg;
     char kpath[256];
     int r = -1;
-    if (copy_str_from_user(kpath, sizeof(kpath), SYS_ARG1(frame)) &&
-        is_hd_path(kpath)) {
+    if (!copy_str_from_user(kpath, sizeof(kpath), SYS_ARG1(frame))) {
+        task_set_errno(K_EFAULT);
+    } else if (!is_hd_path(kpath)) {
+        task_set_errno(K_EROFS);
+    } else {
         __asm__ __volatile__("sti");
         if (kernel_ata_lock()) {
             r = fat32_mkdir(kpath);
             kernel_ata_unlock();
         }
         __asm__ __volatile__("cli");
+        if (r < 0) {
+            int fe = fat32_last_errno();
+            task_set_errno(fe ? fe : K_EIO);
+        }
     }
     SYS_RET(frame) = (u32)r;
 }
@@ -8515,14 +8593,21 @@ static void sys_rmdir_call(u32 arg, u32 frame) {
     (void)arg;
     char kpath[256];
     int r = -1;
-    if (copy_str_from_user(kpath, sizeof(kpath), SYS_ARG1(frame)) &&
-        is_hd_path(kpath)) {
+    if (!copy_str_from_user(kpath, sizeof(kpath), SYS_ARG1(frame))) {
+        task_set_errno(K_EFAULT);
+    } else if (!is_hd_path(kpath)) {
+        task_set_errno(K_EROFS);
+    } else {
         __asm__ __volatile__("sti");
         if (kernel_ata_lock()) {
             r = fat32_rmdir(kpath);
             kernel_ata_unlock();
         }
         __asm__ __volatile__("cli");
+        if (r < 0) {
+            int fe = fat32_last_errno();
+            task_set_errno(fe ? fe : K_EIO);
+        }
     }
     SYS_RET(frame) = (u32)r;
 }
@@ -8750,9 +8835,13 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
         else
             gui_sys_print("[kernel] syscall from non-user CS!\n");
     }
+    if (!(number == 38u && arg == 15u))
+        task_set_errno(0);
     if (number < 46u && k_syscalls[number]) {
         k_syscalls[number](arg, frame);
     } else {
+        task_set_errno(K_ENOSYS);
+        SYS_RET(frame) = 0xFFFFFFFFu;
         gui_sys_print("[ring3] unknown syscall.\n");
     }
 }

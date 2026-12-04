@@ -39,6 +39,22 @@ static struct fat32_state f32_vols[FAT32_MAX_VOLS];
 static struct fat32_state *cur_vol = &f32_vols[0];
 #define f32 (*cur_vol)
 
+#define F32_ENOENT  2
+#define F32_EIO     5
+#define F32_EACCES  13
+#define F32_EEXIST  17
+#define F32_EXDEV   18
+#define F32_ENODEV  19
+#define F32_EISDIR  21
+#define F32_EINVAL  22
+#define F32_ENOSPC  28
+
+static int f32_errno;
+
+int fat32_last_errno(void) {
+    return f32_errno;
+}
+
 /* Scratch buffers are file-scope so the small kernel stack stays safe. */
 static char s_lfn[261];
 static char s_comp[256];
@@ -1177,10 +1193,16 @@ static int select_vol_for_path(const char *path) {
     int v = vol_from_path(path);
     if (v < 0)
         v = 0;
-    if (v >= FAT32_MAX_VOLS)
+    if (v >= FAT32_MAX_VOLS) {
+        f32_errno = F32_ENODEV;
         return -1;
+    }
     cur_vol = &f32_vols[v];
-    return f32.mounted ? v : -1;
+    if (!f32.mounted) {
+        f32_errno = F32_ENODEV;
+        return -1;
+    }
+    return v;
 }
 
 static const char *strip_hd_prefix(const char *p) {
@@ -1405,11 +1427,14 @@ static u32 file_clus_at(struct fat32_file *f, u32 target_idx, int alloc_missing)
 }
 
 int fat32_stat(const char *path, unsigned int *out_size, unsigned int *out_kind) {
+    f32_errno = 0;
     if (select_vol_for_path(path) < 0)
         return -1;
     struct dir_loc loc;
-    if (!resolve_path(path, &loc))
+    if (!resolve_path(path, &loc)) {
+        f32_errno = F32_ENOENT;
         return -1;
+    }
     if (out_size)
         *out_size = loc.is_dir ? 0u : loc.size;
     if (out_kind)
@@ -1418,16 +1443,21 @@ int fat32_stat(const char *path, unsigned int *out_size, unsigned int *out_kind)
 }
 
 int fat32_open(const char *path, unsigned int flags, struct fat32_file *out) {
+    f32_errno = 0;
     int vol = select_vol_for_path(path);
-    if (vol < 0 || !f32.mounted || !path || !out)
+    if (vol < 0 || !f32.mounted || !path || !out) {
+        if (!f32_errno) f32_errno = F32_EINVAL;
         return -1;
+    }
     zero_bytes(out, sizeof(*out));
     out->vol = (u8)vol;
 
     struct dir_loc loc;
     if (resolve_path(path, &loc)) {
-        if (loc.is_dir)
+        if (loc.is_dir) {
+            f32_errno = F32_EISDIR;
             return -1;
+        }
         out->first_clus = loc.first_clus;
         out->cur_clus = loc.first_clus;
         out->cur_clus_idx = 0u;
@@ -1452,8 +1482,10 @@ int fat32_open(const char *path, unsigned int flags, struct fat32_file *out) {
         return 0;
     }
 
-    if (!(flags & FAT32_O_CREAT))
+    if (!(flags & FAT32_O_CREAT)) {
+        f32_errno = F32_ENOENT;
         return -1;
+    }
 
     u32 parent = 0u;
     if (!resolve_parent(path, &parent, s_dst_comp, 0, 0))
@@ -1641,12 +1673,18 @@ int fat32_close(struct fat32_file *f) {
 }
 
 int fat32_unlink(const char *path) {
+    /* Reset first so a failure leaves this call's code here and not one left
+     * behind by a previous filesystem call. */
+    f32_errno = 0;
     if (select_vol_for_path(path) < 0)
         return -1;
     struct dir_loc loc;
     if (!resolve_path(path, &loc) || loc.is_root || loc.is_dir ||
-        loc.dir_lba == 0u)
+        loc.dir_lba == 0u) {
+        if (!f32_errno)
+            f32_errno = F32_ENOENT;
         return -1;
+    }
 
     const u8 *sec = sec_read(loc.dir_lba);
     if (!sec)
@@ -1664,11 +1702,14 @@ int fat32_unlink(const char *path) {
 }
 
 int fat32_mkdir(const char *path) {
+    f32_errno = 0;
     if (select_vol_for_path(path) < 0)
         return -1;
     struct dir_loc loc;
-    if (resolve_path(path, &loc))
+    if (resolve_path(path, &loc)) {
+        f32_errno = F32_EEXIST;
         return -1; /* already exists */
+    }
 
     u32 parent = 0u;
     if (!resolve_parent(path, &parent, s_dst_comp, 0, 0))
@@ -1735,12 +1776,18 @@ int fat32_mkdir(const char *path) {
 }
 
 int fat32_rmdir(const char *path) {
+    /* Reset first: sys_rmdir_call() reads fat32_last_errno() on failure, and
+     * without this a stale code from an earlier call would be reported. */
+    f32_errno = 0;
     if (select_vol_for_path(path) < 0)
         return -1;
     struct dir_loc loc;
     if (!resolve_path(path, &loc) || loc.is_root || !loc.is_dir ||
-        loc.dir_lba == 0u)
+        loc.dir_lba == 0u) {
+        if (!f32_errno)
+            f32_errno = F32_ENOENT;
         return -1;
+    }
     if (!dir_is_empty(loc.first_clus))
         return -1;
 
@@ -1760,11 +1807,16 @@ int fat32_rmdir(const char *path) {
 }
 
 int fat32_rename(const char *old_path, const char *new_path) {
+    f32_errno = 0;
     int vo = vol_from_path(old_path);
     int vn = vol_from_path(new_path);
     if (vo < 0) vo = 0;
     if (vn < 0) vn = 0;
-    if (vo != vn || select_vol_for_path(old_path) < 0)
+    if (vo != vn) {
+        f32_errno = F32_EXDEV;
+        return -1;
+    }
+    if (select_vol_for_path(old_path) < 0)
         return -1;
     struct dir_loc old_loc;
     if (!resolve_path_ex(old_path, &old_loc, s_old_name, sizeof(s_old_name)) ||

@@ -363,6 +363,10 @@ static inline int sys_rtc_get(struct minios_rtc *out) {
     return sys_sys_ctl(10, (uint32_t)out, 0);
 }
 
+static inline int sys_last_errno(void) {
+    return sys_sys_ctl(15, 0, 0);
+}
+
 static inline int sys_spawn_ex(const struct minios_spawn_req *req) {
     return (int)(int32_t)minios_syscall1(SYS_SPAWN_EX, (uint32_t)req);
 }

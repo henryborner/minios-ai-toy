@@ -1080,15 +1080,26 @@ static void rt_norm_path(const char *in, char *out, size_t cap) {
     out[n] = 0;
 }
 
+static void rt_sync_errno(int fallback) {
+    int ke = sys_last_errno();
+    errno = (ke > 0) ? ke : fallback;
+}
+
 int open(const char *path, int flags, ...) {
     char name[256];
     int fd;
 
     rt_norm_path(path, name, sizeof(name));
-    if (!name[0])
+    if (!name[0]) {
+        errno = EINVAL;
         return -1;
+    }
     fd = sys_open_ex(name, (uint32_t)flags);
-    return fd < 0 ? -1 : fd + RT_FD_BASE;
+    if (fd < 0) {
+        rt_sync_errno(ENOENT);
+        return -1;
+    }
+    return fd + RT_FD_BASE;
 }
 
 int close(int fd) {
@@ -1098,8 +1109,10 @@ int close(int fd) {
 }
 
 ssize_t read(int fd, void *buf, size_t count) {
-    if (!buf)
+    if (!buf) {
+        errno = EFAULT;
         return -1;
+    }
     if (fd == 0) {
         int c = sys_getchar();
         if (c < 0)
@@ -1107,11 +1120,16 @@ ssize_t read(int fd, void *buf, size_t count) {
         *(unsigned char *)buf = (unsigned char)c;
         return 1;
     }
-    if (fd < RT_FD_BASE)
+    if (fd < RT_FD_BASE) {
+        errno = EBADF;
         return -1;
+    }
     if (count > 0xFFFFu)
         count = 0xFFFFu;
-    return (ssize_t)sys_read(fd - RT_FD_BASE, buf, (uint32_t)count);
+    int r = sys_read(fd - RT_FD_BASE, buf, (uint32_t)count);
+    if (r < 0)
+        rt_sync_errno(EBADF);
+    return (ssize_t)r;
 }
 
 ssize_t write(int fd, const void *buf, size_t count) {

@@ -315,6 +315,15 @@ static inline int minios_disk_info_vol(uint32_t vol_idx, struct minios_diskinfo 
     return (int)ret;
 }
 
+static inline int minios_last_errno(void) {
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80"
+                         : "=a"(ret)
+                         : "a"(38u), "b"(15u)
+                         : "memory", "cc");
+    return (int)ret;
+}
+
 /* ---- Network (SYS_NET) ---- */
 #define MINIOS_SYS_NET 45u
 #define MINIOS_NET_OP_INFO    (0u)

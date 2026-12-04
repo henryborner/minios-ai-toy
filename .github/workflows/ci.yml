@@ -74,6 +74,9 @@ jobs:
       - name: Run kernel simultaneous multi-disk mount suite
         run: python3 c/tests/kernel_k6_test.py
 
+      - name: Run kernel structured errno propagation suite
+        run: python3 c/tests/kernel_k9_test.py
+
       - name: Run RTC clock, scrollback, and clipboard suite
         run: python3 c/tests/clock_term_test.py
 
