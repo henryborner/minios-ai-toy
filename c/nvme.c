@@ -165,9 +165,14 @@ static int nvme_fault(void) {
     return 0;
 }
 
-/* Submit one 64-byte command and synchronously poll its completion entry. */
-static int nvme_submit(struct nvme_queue *q, u8 opcode, u32 nsid,
-                       u32 prp1, u32 cdw10, u32 cdw11, u32 cdw12) {
+/* Submit one 64-byte command and synchronously poll its completion entry.
+ * fault_on_timeout exists because a FLUSH makes the emulator fsync the host
+ * file, which can take far longer than any ordinary command: timing that out
+ * must not run nvme_fault() and disable the controller for the rest of the
+ * session, or one slow flush costs the whole disk. */
+static int nvme_submit_wait(struct nvme_queue *q, u8 opcode, u32 nsid,
+                            u32 prp1, u32 cdw10, u32 cdw11, u32 cdw12,
+                            u32 timeout_ticks, int fault_on_timeout) {
     if (nvme_faulted)
         return 0;
     u16 cid = ++nvme_next_cid;
@@ -207,12 +212,18 @@ static int nvme_submit(struct nvme_queue *q, u8 opcode, u32 nsid,
             return (status == 0u && done_cid == cid) ? 1 : 0;
         }
         if ((spin & 0x3FFu) == 0u) {
-            if ((u32)(kernel_ticks() - start) >= 500u)
-                return nvme_fault();
+            if ((u32)(kernel_ticks() - start) >= timeout_ticks)
+                return fault_on_timeout ? nvme_fault() : 0;
             __asm__ __volatile__("pause");
         }
     }
-    return nvme_fault();
+    return fault_on_timeout ? nvme_fault() : 0;
+}
+
+static int nvme_submit(struct nvme_queue *q, u8 opcode, u32 nsid,
+                       u32 prp1, u32 cdw10, u32 cdw11, u32 cdw12) {
+    return nvme_submit_wait(q, opcode, nsid, prp1, cdw10, cdw11, cdw12,
+                            500u, 1);
 }
 
 static void nvme_parse_model(const u8 *id_ctrl, char *out) {
@@ -520,8 +531,9 @@ int nvme_flush(void) {
         serial_puts("[nvme] flush: controller not present\r\n");
         return 0;
     }
-    if (!nvme_submit(&nvme_io_q, NVME_IO_FLUSH, nvme_dev.nsid,
-                     0u, 0u, 0u, 0u)) {
+    /* 3000 ticks (30 s) and no fault penalty: see nvme_submit_wait(). */
+    if (!nvme_submit_wait(&nvme_io_q, NVME_IO_FLUSH, nvme_dev.nsid,
+                          0u, 0u, 0u, 0u, 3000u, 0)) {
         serial_puts("[nvme] flush: FLUSH command failed\r\n");
         return 0;
     }

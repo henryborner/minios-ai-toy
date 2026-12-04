@@ -52,28 +52,50 @@ static void ata_io_delay(u16 ctrl) {
     (void)ata_inb(ctrl);
 }
 
+/* ATA_POLL_LIMIT bounds the spin, but it is an iteration count and each pass
+ * is one port read: that is a few milliseconds at most, which a drive stays
+ * well inside for ordinary commands but not for FLUSH CACHE - the emulator
+ * fsyncs the host file there, and a loaded host can sit in that for tens of
+ * milliseconds.  A timed-out FLUSH also leaves the channel BSY, so the next
+ * sector write fails too.  Give both waits a wall-clock budget as well. */
+#define ATA_WAIT_TICKS 500u /* 100 Hz ticks -> 5 s */
+
 static int ata_wait_not_bsy(u16 io) {
+    extern u32 kernel_ticks(void);
+    u32 start = kernel_ticks();
     for (u32 i = 0; i < ATA_POLL_LIMIT; i++) {
         u8 s = ata_inb(io + 7);
         if (s == 0xFFu)
             return 0;
         if (!(s & ATA_SR_BSY))
             return 1;
+        if ((i & 0x3FFu) == 0u &&
+            (u32)(kernel_ticks() - start) >= ATA_WAIT_TICKS)
+            return 0;
     }
     return 0;
 }
 
 static int ata_wait_ready(u16 io, int want_drq) {
+    extern u32 kernel_ticks(void);
+    u32 start = kernel_ticks();
     for (u32 i = 0; i < ATA_POLL_LIMIT; i++) {
         u8 s = ata_inb(io + 7);
         if (s == 0xFFu)
             return 0;
-        if (s & ATA_SR_BSY)
+        if (s & ATA_SR_BSY) {
+            if ((i & 0x3FFu) == 0u &&
+                (u32)(kernel_ticks() - start) >= ATA_WAIT_TICKS)
+                return 0;
             continue;
+        }
         if (s & (ATA_SR_ERR | ATA_SR_DF))
             return 0;
         if (!want_drq || (s & ATA_SR_DRQ))
             return 1;
+        if ((i & 0x3FFu) == 0u &&
+            (u32)(kernel_ticks() - start) >= ATA_WAIT_TICKS)
+            return 0;
     }
     return 0;
 }
