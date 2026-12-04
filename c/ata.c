@@ -311,18 +311,29 @@ int ata_write_sector(unsigned int lba, const unsigned char *src) {
 int ata_flush(void) {
     if (!ata_dev.present)
         return 1;
+    extern void serial_puts(const char *s);
     u16 io = ata_dev.io_base;
     u16 ctrl = ata_dev.ctrl_base;
     ata_outb(io + 6u, ata_dev.slave ? 0xB0u : 0xA0u);
     ata_io_delay(ctrl);
     ata_outb(io + 7u, ATA_CMD_CACHE_FLUSH);
     ata_io_delay(ctrl);
-    if (!ata_wait_not_bsy(io))
+    if (!ata_wait_not_bsy(io)) {
+        serial_puts("[ata] flush: wait_not_bsy timed out\r\n");
         return 0;
+    }
     u8 s = ata_inb(io + 7u);
     if (s & ATA_SR_ERR) {
+        u8 err = ata_inb(io + 1u);
         /* Pre-ATA-4 drives abort FLUSH CACHE (0xE7) with ABRT (bit 2). */
-        return (ata_inb(io + 1u) & 0x04u) ? 1 : 0;
+        if (err & 0x04u)
+            return 1;
+        serial_puts("[ata] flush: device error\r\n");
+        return 0;
     }
-    return (s & ATA_SR_DF) ? 0 : 1;
+    if (s & ATA_SR_DF) {
+        serial_puts("[ata] flush: device fault\r\n");
+        return 0;
+    }
+    return 1;
 }

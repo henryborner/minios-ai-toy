@@ -515,8 +515,15 @@ int nvme_write_sector(u32 lba, const u8 *src) {
 }
 
 int nvme_flush(void) {
-    if (!nvme_dev.present)
+    extern void serial_puts(const char *s);
+    if (!nvme_dev.present) {
+        serial_puts("[nvme] flush: controller not present\r\n");
         return 0;
-    return nvme_submit(&nvme_io_q, NVME_IO_FLUSH, nvme_dev.nsid,
-                       0u, 0u, 0u, 0u);
+    }
+    if (!nvme_submit(&nvme_io_q, NVME_IO_FLUSH, nvme_dev.nsid,
+                     0u, 0u, 0u, 0u)) {
+        serial_puts("[nvme] flush: FLUSH command failed\r\n");
+        return 0;
+    }
+    return 1;
 }
