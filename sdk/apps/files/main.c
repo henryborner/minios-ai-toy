@@ -58,11 +58,12 @@ static int g_split_init = 0;
 static int g_modal = MODAL_NONE;
 static char g_prompt_buf[128] = "";
 static char g_status[256] = "Ready";
-static int g_drive = 0; /* 0 = C:, 1 = D: (FAT32) */
+static int g_drive = 0; /* 0 = C:, 1..4 = D:..G: (FAT32) */
 static char g_cwd[256] = "C:/";
 static int g_hd_mounted = 0;
-static uint32_t g_hd_free_kb = 0;
-static uint32_t g_hd_total_kb = 0;
+static int g_vol_mounted[4];
+static uint32_t g_vol_free_kb[4];
+static uint32_t g_vol_total_kb[4];
 
 /* Clipboard state (copy / cut / paste) */
 #define CLIP_NONE 0
@@ -599,25 +600,28 @@ static void update_win_title(void) {
 
 static void reload_files(const char *select_name) {
     struct minios_diskinfo di;
-    if (minios_disk_info(&di) == 0 && di.mounted) {
-        g_hd_mounted = 1;
-        g_hd_free_kb = di.free_kb;
-        g_hd_total_kb = di.total_kb;
-    } else {
-        g_hd_mounted = 0;
-        g_hd_free_kb = 0;
-        g_hd_total_kb = 0;
-        if (g_drive == 1) {
-            g_drive = 0;
-            strcpy(g_cwd, "C:/");
+    for (uint32_t v = 0; v < 4u; v++) {
+        if (minios_disk_info_vol(v, &di) == 0 && di.mounted) {
+            g_vol_mounted[v] = 1;
+            g_vol_free_kb[v] = di.free_kb;
+            g_vol_total_kb[v] = di.total_kb;
+        } else {
+            g_vol_mounted[v] = 0;
+            g_vol_free_kb[v] = 0;
+            g_vol_total_kb[v] = 0;
         }
+    }
+    g_hd_mounted = g_vol_mounted[0];
+    if (g_drive >= 1 && (g_drive > 4 || !g_vol_mounted[g_drive - 1])) {
+        g_drive = 0;
+        strcpy(g_cwd, "C:/");
     }
     update_win_title();
 
     g_all_n = 0;
     struct minios_dirent de;
     for (uint32_t i = 0; i < MAX_FILES; i++) {
-        int r = (g_drive == 1) ? minios_readdir_path(g_cwd, i, &de)
+        int r = (g_drive >= 1) ? minios_readdir_path(g_cwd, i, &de)
                                : minios_readdir(i, &de);
         if (r <= 0) break;
         memcpy(g_all[g_all_n].name, de.name, 128);
@@ -626,7 +630,7 @@ static void reload_files(const char *select_name) {
         g_all[g_all_n].kind = de.kind;
         g_all_n++;
     }
-    if (g_drive == 1 && g_all_n > 1) {
+    if (g_drive >= 1 && g_all_n > 1) {
         for (int i = 0; i < g_all_n; i++) {
             for (int j = i + 1; j < g_all_n; j++) {
                 int di_dir = (g_all[i].kind == 4u);
@@ -668,23 +672,34 @@ static void spawn_bg(const char *prog, const char *arg1) {
 }
 
 static void go_drive(int drv) {
-    if (drv == 1 && !g_hd_mounted) return;
+    if (drv < 0 || drv > 4) return;
+    if (drv >= 1 && !g_vol_mounted[drv - 1]) return;
     g_drive = drv;
-    strcpy(g_cwd, drv == 1 ? "D:/" : "C:/");
+    if (drv == 0) {
+        strcpy(g_cwd, "C:/");
+    } else {
+        g_cwd[0] = (char)('D' + drv - 1);
+        g_cwd[1] = ':';
+        g_cwd[2] = '/';
+        g_cwd[3] = '\0';
+    }
     g_cat = 0;
     g_sel = 0;
     g_scroll = 0;
     reload_files(NULL);
-    strcpy(g_status, drv == 1 ? "Switched to D:/ (FAT32)" : "Switched to C:/ (MiniFS/RAMFS)");
+    if (drv == 0)
+        strcpy(g_status, "Switched to C:/ (MiniFS/RAMFS)");
+    else
+        snprintf(g_status, sizeof(g_status), "Switched to %c:/ (FAT32)", (char)('D' + drv - 1));
 }
 
 static void go_up(void) {
-    if (g_drive != 1 || strcmp(g_cwd, "D:/") == 0) return;
+    if (g_drive < 1 || g_cwd[3] == '\0') return;
     int len = (int)strlen(g_cwd);
     while (len > 3 && g_cwd[len - 1] == '/') len--;
     while (len > 3 && g_cwd[len - 1] != '/') len--;
     if (len <= 3) {
-        strcpy(g_cwd, "D:/");
+        g_cwd[3] = '\0';
     } else {
         g_cwd[len - 1] = '\0';
     }
@@ -735,7 +750,7 @@ static void open_selected(int mode) {
 
 static void create_new_file(const char *raw) {
     char clean[128];
-    normalize_name_ex(clean, sizeof(clean), raw, g_drive == 1);
+    normalize_name_ex(clean, sizeof(clean), raw, g_drive >= 1);
     if (!clean[0]) {
         strcpy(g_status, "Invalid filename");
         return;
@@ -753,8 +768,8 @@ static void create_new_file(const char *raw) {
 }
 
 static void create_new_dir(const char *raw) {
-    if (g_drive != 1) {
-        strcpy(g_status, "Folders are only supported on D: (FAT32)");
+    if (g_drive < 1) {
+        strcpy(g_status, "Folders are only supported on FAT32 drives (D:-G:)");
         return;
     }
     char clean[128];
@@ -781,7 +796,7 @@ static void rename_selected(const char *raw_new) {
         return;
     }
     char dst[128];
-    normalize_name_ex(dst, sizeof(dst), raw_new, g_drive == 1);
+    normalize_name_ex(dst, sizeof(dst), raw_new, g_drive >= 1);
     if (!dst[0] || strcmp(dst, it->name) == 0) {
         strcpy(g_status, "Rename unchanged");
         return;
@@ -945,12 +960,13 @@ static void paste_clipboard(void) {
     char dst_name[128];
     char dst_full[256];
     if (g_clip_mode == CLIP_NONE) { strcpy(g_status, "Clipboard is empty"); return; }
-    int src_drv = (g_clip_path[0] == 'D' && g_clip_path[1] == ':') ? 1 : 0;
+    int src_drv = (g_clip_path[0] >= 'D' && g_clip_path[0] <= 'G' && g_clip_path[1] == ':')
+                      ? (g_clip_path[0] - 'D' + 1) : 0;
     int dst_drv = g_drive;
 
     if (g_clip_kind == 4u && g_clip_mode == CLIP_CUT) {
         int pl = (int)strlen(g_clip_path);
-        if (!(src_drv == 1 && dst_drv == 1)) {
+        if (!(src_drv >= 1 && src_drv == dst_drv)) {
             strcpy(g_status, "Folder move requires the same drive");
             return;
         }
@@ -2021,13 +2037,17 @@ int main(int argc, char **argv) {
 
     UiCtx ui;
     ui_ctx_init(&ui);
-    if (argc >= 2 && (argv[1][0] == 'D' || argv[1][0] == 'd') && argv[1][1] == ':') {
+    if (argc >= 2 && argv[1][0] && argv[1][1] == ':' &&
+        ((argv[1][0] >= 'D' && argv[1][0] <= 'G') || (argv[1][0] >= 'd' && argv[1][0] <= 'g'))) {
+        char drv = (argv[1][0] >= 'a' && argv[1][0] <= 'z')
+                       ? (char)(argv[1][0] - 'a' + 'A') : argv[1][0];
+        uint32_t v = (uint32_t)(drv - 'D');
         struct minios_diskinfo di;
-        if (minios_disk_info(&di) == 0 && di.mounted) {
-            g_drive = 1;
+        if (minios_disk_info_vol(v, &di) == 0 && di.mounted) {
+            g_drive = (int)(v + 1u);
             int pi = 0;
             const char *sp = argv[1] + 2;
-            g_cwd[pi++] = 'D';
+            g_cwd[pi++] = drv;
             g_cwd[pi++] = ':';
             if (*sp == '\0') {
                 g_cwd[pi++] = '/';
@@ -2090,14 +2110,20 @@ int main(int argc, char **argv) {
             ui.dirty = 1;
         }
         bx += 33;
-        if (g_hd_mounted) {
-            if (ui_tool_btn(&ui, 17, bx, ty, 30, 22, "D:", g_drive == 1)) {
-                go_drive(1);
+        for (int v = 0; v < 4; v++) {
+            if (!g_vol_mounted[v]) continue;
+            char dlbl[3];
+            dlbl[0] = (char)('D' + v);
+            dlbl[1] = ':';
+            dlbl[2] = '\0';
+            int bid = (v == 0) ? 17 : (29 + v);
+            if (ui_tool_btn(&ui, bid, bx, ty, 30, 22, dlbl, g_drive == v + 1)) {
+                go_drive(v + 1);
                 ui.dirty = 1;
             }
             bx += 33;
         }
-        if (g_drive == 1 && strcmp(g_cwd, "D:/") != 0) {
+        if (g_drive >= 1 && g_cwd[3] != '\0') {
             if (ui_tool_btn(&ui, 18, bx, ty, 30, 22, "Up", 0)) {
                 go_up();
                 ui.dirty = 1;
@@ -2113,7 +2139,7 @@ int main(int argc, char **argv) {
             ui.dirty = 1;
         }
         bx += 41;
-        if (g_drive == 1) {
+        if (g_drive >= 1) {
             if (ui_tool_btn(&ui, 19, bx, ty, 50, 22, "Mkdir", 0)) {
                 strcpy(g_prompt_buf, "FOLDER");
                 g_modal = MODAL_MKDIR;
@@ -2231,7 +2257,7 @@ int main(int argc, char **argv) {
                 g_modal = MODAL_NEW;
                 ui.key = 0;
                 ui.dirty = 1;
-            } else if ((k == 'k' || k == 'K') && g_drive == 1) {
+            } else if ((k == 'k' || k == 'K') && g_drive >= 1) {
                 strcpy(g_prompt_buf, "FOLDER");
                 g_modal = MODAL_MKDIR;
                 ui.key = 0;
@@ -2497,12 +2523,17 @@ int main(int argc, char **argv) {
         rinfo[0] = '\0';
         if (g_clip_mode != CLIP_NONE)
             strcat(rinfo, (g_clip_mode == CLIP_CUT) ? "[CUT] " : "[COPY] ");
-        if (g_drive == 1 && g_hd_mounted) {
-            strcat(rinfo, "D: ");
-            fmt_u32(nb, g_hd_free_kb);
+        if (g_drive >= 1 && g_vol_mounted[g_drive - 1]) {
+            char dp[4];
+            dp[0] = (char)('D' + g_drive - 1);
+            dp[1] = ':';
+            dp[2] = ' ';
+            dp[3] = '\0';
+            strcat(rinfo, dp);
+            fmt_u32(nb, g_vol_free_kb[g_drive - 1]);
             strcat(rinfo, nb);
             strcat(rinfo, "/");
-            fmt_u32(nb, g_hd_total_kb);
+            fmt_u32(nb, g_vol_total_kb[g_drive - 1]);
             strcat(rinfo, nb);
             strcat(rinfo, " KB free | ");
             if (g_sort_col == 1) strcat(rinfo, "Size");
@@ -2538,8 +2569,8 @@ int main(int argc, char **argv) {
             else if (mi == 2) open_selected(2);
             else if (mi == 4) { strcpy(g_prompt_buf, "NEW.TXT"); g_modal = MODAL_NEW; ui.dirty = 1; }
             else if (mi == 5) {
-                if (g_drive == 1) { strcpy(g_prompt_buf, "FOLDER"); g_modal = MODAL_MKDIR; }
-                else strcpy(g_status, "Switch to D: to create folders");
+                if (g_drive >= 1) { strcpy(g_prompt_buf, "FOLDER"); g_modal = MODAL_MKDIR; }
+                else strcpy(g_status, "Switch to a FAT32 drive (D:-G:) to create folders");
                 ui.dirty = 1;
             }
             else if (mi == 6) { copy_selected_to_desktop(); ui.dirty = 1; }
@@ -2615,7 +2646,7 @@ int main(int argc, char **argv) {
         ui.modal_active = 0;
         if (g_modal == MODAL_NEW) {
             int mres = ui_modal_prompt(&ui, 210, "New File",
-                                       g_drive == 1
+                                       g_drive >= 1
                                            ? "Enter filename (FAT32 LFN, spaces OK):"
                                            : "Enter filename (<= 15 chars, ASCII):",
                                        g_prompt_buf, sizeof(g_prompt_buf),
@@ -2633,7 +2664,7 @@ int main(int argc, char **argv) {
             }
         } else if (g_modal == MODAL_RENAME) {
             int mres = ui_modal_prompt(&ui, 220, "Rename File",
-                                       g_drive == 1
+                                       g_drive >= 1
                                            ? "Enter new name (FAT32 LFN):"
                                            : "Enter new filename (<= 15 chars):",
                                        g_prompt_buf, sizeof(g_prompt_buf),
@@ -2697,7 +2728,13 @@ int main(int argc, char **argv) {
             char l1[192];
             strcpy(l1, "Delete ");
             strcat(l1, it ? it->name : "item");
-            strcat(l1, g_drive == 1 ? " from D: (FAT32)?" : " from RAMFS?");
+            if (g_drive >= 1) {
+                char dmsg[20];
+                snprintf(dmsg, sizeof(dmsg), " from %c: (FAT32)?", (char)('D' + g_drive - 1));
+                strcat(l1, dmsg);
+            } else {
+                strcat(l1, " from RAMFS?");
+            }
             int mres = ui_modal_confirm(&ui, 230, "Confirm Delete",
                                         l1, "This action cannot be undone.",
                                         "Delete", "Cancel");
