@@ -21,6 +21,7 @@
 #include "e1000.h"
 #include "net.h"
 #include "kmutex.h"
+#include "vfs.h"
 
 typedef unsigned char  u8;
 typedef unsigned short u16;
@@ -2547,6 +2548,7 @@ struct fd_entry {
     u8 writable;
     u8 append;
     u8 ram_index;
+    u8 mount_idx;       /* index into vfs_mounts[] */
     u32 start_lba;
     u32 size;
     u32 offset;
@@ -7034,159 +7036,12 @@ void list_ram_files(void) {
         gui_sys_print("\x1b[90m[ramfs] empty.\x1b[0m\n");
 }
 
-static int fd_alloc_slot(void);
-
-static int fd_open(const char *name) {
-    if (current_task < 0 || current_task >= task_cap || !tasks[current_task].fds)
-        return -1;
-    char kpath[256];
-    copy_cstr(name, kpath, sizeof(kpath));
-    if (is_hd_path(kpath)) {
-        struct fat32_file tmp;
-        __asm__ __volatile__("sti");
-        int locked = kernel_ata_lock();
-        int rc = locked ? fat32_open(kpath, 0u, &tmp) : -1;
-        if (locked)
-            kernel_ata_unlock();
-        __asm__ __volatile__("cli");
-        if (rc != 0) {
-            int fe = fat32_last_errno();
-            task_set_errno(fe ? fe : K_ENOENT);
-            return -1;
-        }
-        int f = fd_alloc_slot();
-        if (f < 0) {
-            task_set_errno(K_EMFILE);
-            return -1;
-        }
-        struct fd_entry *e = &tasks[current_task].fds[f];
-        e->used = 1;
-        e->kind = 2;
-        e->writable = 0;
-        e->append = 0;
-        e->ram_index = 0;
-        e->start_lba = 0;
-        e->size = tmp.size;
-        e->offset = 0;
-        e->fat = tmp;
-        copy_cstr(path_basename(kpath), e->name, sizeof(e->name));
-        return f + 1;
-    }
-    name = strip_c_drive(kpath);
-    __asm__ __volatile__("sti");
-    if (!kernel_fdc_lock()) {
-        __asm__ __volatile__("cli");
-        return -1;
-    }
-    if (!fs_load_dir()) {
-        kernel_fdc_unlock();
-        __asm__ __volatile__("cli");
-        return -1;
-    }
-    struct fs_header *h = (struct fs_header *)fs_dir;
-    struct fs_entry *entries = (struct fs_entry *)(fs_dir + sizeof(*h));
-    for (int i = 0; i < h->count; i++) {
-        if (!fs_name_eq(&entries[i], name))
-            continue;
-        for (int f = 0; f < MAX_FDS; f++) {
-            if (tasks[current_task].fds[f].used)
-                continue;
-            tasks[current_task].fds[f].used = 1;
-            tasks[current_task].fds[f].kind = 0;
-            tasks[current_task].fds[f].writable = 0;
-            tasks[current_task].fds[f].ram_index = 0;
-            tasks[current_task].fds[f].start_lba = entries[i].start_lba;
-            tasks[current_task].fds[f].size = entries[i].size;
-            tasks[current_task].fds[f].offset = 0;
-            for (int j = 0; j < 16; j++)
-                tasks[current_task].fds[f].name[j] = entries[i].name[j];
-            kernel_fdc_unlock();
-            __asm__ __volatile__("cli");
-            return f + 1;
-        }
-        kernel_fdc_unlock();
-        __asm__ __volatile__("cli");
-        return -1;
-    }
-    kernel_fdc_unlock();
-    __asm__ __volatile__("cli");
-    return -1;
-}
-
-static int fd_read(int fd, u8 *buf, u32 len) {
-    if (fd < 1 || fd > MAX_FDS || current_task < 0 || current_task >= task_cap ||
-        !tasks[current_task].fds) {
-        task_set_errno(K_EBADF);
-        return -1;
-    }
-    struct fd_entry *f = &tasks[current_task].fds[fd - 1];
-    if (!f->used) {
-        task_set_errno(K_EBADF);
-        return -1;
-    }
-    if (f->kind == 1) {
-        if (f->ram_index >= ramfile_cap || !ramfiles[f->ram_index].used)
-            return -1;
-        struct ramfile *r = &ramfiles[f->ram_index];
-        if (f->offset >= r->size)
-            return 0;
-        u32 n = r->size - f->offset;
-        if (n > len)
-            n = len;
-        int got = ramfile_rw(r, f->offset, buf, n, 0);
-        if (got < 0)
-            return -1;
-        f->offset += (u32)got;
-        n = (u32)got;
-        f->size = r->size;
-        return (int)n;
-    }
-    if (f->kind == 2) {
-        __asm__ __volatile__("sti");
-        if (!kernel_ata_lock()) {
-            __asm__ __volatile__("cli");
-            return -1;
-        }
-        int r = fat32_read(&f->fat, buf, len);
-        f->offset = f->fat.offset;
-        f->size = f->fat.size;
-        kernel_ata_unlock();
-        __asm__ __volatile__("cli");
-        return r;
-    }
-    u32 done = 0;
-    __asm__ __volatile__("sti");
-    if (!kernel_fdc_lock()) {
-        __asm__ __volatile__("cli");
-        return -1;
-    }
-    while (done < len && f->offset < f->size) {
-        u32 lba = f->start_lba + f->offset / 512;
-        if (!minifs_read_sector(lba, fs_sector)) {
-            kernel_fdc_unlock();
-            __asm__ __volatile__("cli");
-            return -1;
-        }
-        u32 in_sector = f->offset % 512;
-        u32 chunk = 512 - in_sector;
-        if (chunk > f->size - f->offset)
-            chunk = f->size - f->offset;
-        if (chunk > len - done)
-            chunk = len - done;
-        for (u32 i = 0; i < chunk; i++)
-            buf[done + i] = fs_sector[in_sector + i];
-        f->offset += chunk;
-        done += chunk;
-    }
-    kernel_fdc_unlock();
-    __asm__ __volatile__("cli");
-    return (int)done;
-}
-
 #define O_CREAT 1
 #define O_TRUNC 2
 #define O_WRITE 4
 #define O_APPEND 8
+
+static const struct vfs_mount vfs_mounts[VFS_MAX_MOUNTS];
 
 static int fd_alloc_slot(void) {
     if (current_task < 0 || current_task >= task_cap || !tasks[current_task].fds)
@@ -7198,94 +7053,60 @@ static int fd_alloc_slot(void) {
     return -1;
 }
 
+static int fd_open(const char *name) {
+    if (current_task < 0 || current_task >= task_cap || !tasks[current_task].fds)
+        return -1;
+    char kpath[256];
+    copy_cstr(name, kpath, sizeof(kpath));
+    int f = fd_alloc_slot();
+    if (f < 0) {
+        task_set_errno(K_EMFILE);
+        return -1;
+    }
+    int mi = vfs_resolve_mount_index(kpath);
+    const struct vfs_mount *mnt = &vfs_mounts[mi];
+    struct fd_entry *e = &tasks[current_task].fds[f];
+    memset(e, 0, sizeof(*e));
+    if (mnt->ops->open_ro(mnt->vol_idx, kpath, e) != 0)
+        return -1;
+    e->used = 1;
+    e->mount_idx = (u8)mi;
+    return f + 1;
+}
+
 static int fd_open_ex(const char *name, u32 flags) {
     if (current_task < 0 || current_task >= task_cap || !tasks[current_task].fds)
         return -1;
     char kpath[256];
     copy_cstr(name, kpath, sizeof(kpath));
-    if (is_hd_path(kpath)) {
-        struct fat32_file tmp;
-        __asm__ __volatile__("sti");
-        int locked = kernel_ata_lock();
-        int rc = locked ? fat32_open(kpath, flags, &tmp) : -1;
-        if (locked)
-            kernel_ata_unlock();
-        __asm__ __volatile__("cli");
-        if (rc != 0) {
-            int fe = fat32_last_errno();
-            task_set_errno(fe ? fe : K_ENOENT);
-            return -1;
-        }
-        int f = fd_alloc_slot();
-        if (f < 0)
-            return -1;
-        struct fd_entry *e = &tasks[current_task].fds[f];
-        e->used = 1;
-        e->kind = 2;
-        e->writable = tmp.writable;
-        e->append = (flags & O_APPEND) ? 1 : 0;
-        e->ram_index = 0;
-        e->start_lba = 0;
-        e->size = tmp.size;
-        e->offset = 0;
-        e->fat = tmp;
-        copy_cstr(path_basename(kpath), e->name, sizeof(e->name));
-        return f + 1;
-    }
-    name = strip_c_drive(kpath);
-
-    if (fs_snapshot_busy && (flags & (O_CREAT | O_TRUNC)))
+    int f = fd_alloc_slot();
+    if (f < 0) {
+        task_set_errno(K_EMFILE);
         return -1;
-    int ri = ramfile_find(name);
-    if (ri >= 0) {
-        int f = fd_alloc_slot();
-        if (f < 0)
-            return -1;
-        struct fd_entry *e = &tasks[current_task].fds[f];
-        e->used = 1;
-        e->kind = 1;
-        e->writable = (flags & O_WRITE) ? 1 : 0;
-        e->append = (flags & O_APPEND) ? 1 : 0;
-        e->ram_index = (u8)ri;
-        e->start_lba = 0;
-        e->size = ramfiles[ri].size;
-        e->offset = 0;
-        if ((flags & O_TRUNC) && e->writable) {
-            ramfile_free_from(&ramfiles[ri], 0);
-            ramfiles[ri].size = 0;
-            e->size = 0;
-        }
-        for (int j = 0; j < 16; j++)
-            e->name[j] = ramfiles[ri].name[j];
-        return f + 1;
     }
-
-    if (flags & O_CREAT) {
-        ri = ramfile_create(name);
-        if (ri < 0)
-            return -1;
-        int f = fd_alloc_slot();
-        if (f < 0) {
-            ramfile_delete(ri);
-            return -1;
-        }
-        struct fd_entry *e = &tasks[current_task].fds[f];
-        e->used = 1;
-        e->kind = 1;
-        e->writable = 1;
-        e->append = (flags & O_APPEND) ? 1 : 0;
-        e->ram_index = (u8)ri;
-        e->start_lba = 0;
-        e->size = 0;
-        e->offset = 0;
-        for (int j = 0; j < 16; j++)
-            e->name[j] = ramfiles[ri].name[j];
-        return f + 1;
-    }
-
-    if (flags & O_WRITE)
+    int mi = vfs_resolve_mount_index(kpath);
+    const struct vfs_mount *mnt = &vfs_mounts[mi];
+    struct fd_entry *e = &tasks[current_task].fds[f];
+    memset(e, 0, sizeof(*e));
+    if (mnt->ops->open_ex(mnt->vol_idx, kpath, flags, e) != 0)
         return -1;
-    return fd_open(name);
+    e->used = 1;
+    e->mount_idx = (u8)mi;
+    return f + 1;
+}
+
+static int fd_read(int fd, u8 *buf, u32 len) {
+    if (fd < 1 || fd > MAX_FDS || current_task < 0 || current_task >= task_cap ||
+        !tasks[current_task].fds) {
+        task_set_errno(K_EBADF);
+        return -1;
+    }
+    struct fd_entry *f = &tasks[current_task].fds[fd - 1];
+    if (!f->used || f->mount_idx >= VFS_MAX_MOUNTS) {
+        task_set_errno(K_EBADF);
+        return -1;
+    }
+    return vfs_mounts[f->mount_idx].ops->read(f, buf, len);
 }
 
 static int fd_write(int fd, const u8 *buf, u32 len) {
@@ -7295,7 +7116,7 @@ static int fd_write(int fd, const u8 *buf, u32 len) {
         return -1;
     }
     struct fd_entry *f = &tasks[current_task].fds[fd - 1];
-    if (!f->used) {
+    if (!f->used || f->mount_idx >= VFS_MAX_MOUNTS) {
         task_set_errno(K_EBADF);
         return -1;
     }
@@ -7303,39 +7124,7 @@ static int fd_write(int fd, const u8 *buf, u32 len) {
         task_set_errno(K_EACCES);
         return -1;
     }
-    if (f->kind == 2) {
-        __asm__ __volatile__("sti");
-        if (!kernel_ata_lock()) {
-            __asm__ __volatile__("cli");
-            return -1;
-        }
-        int r = fat32_write(&f->fat, buf, len);
-        f->offset = f->fat.offset;
-        f->size = f->fat.size;
-        kernel_ata_unlock();
-        __asm__ __volatile__("cli");
-        return r;
-    }
-    if (f->kind != 1)
-        return -1;
-    if (f->ram_index >= ramfile_cap || !ramfiles[f->ram_index].used)
-        return -1;
-    struct ramfile *r = &ramfiles[f->ram_index];
-    if (fs_snapshot_busy)
-        return -1;
-    if (f->append)
-        f->offset = r->size;
-    if (f->offset + len > RAMFILE_MAX_PAGES * 0x1000u)
-        return -1;
-    int wrote = ramfile_rw(r, f->offset, (u8 *)buf, len, 1);
-    if (wrote <= 0)
-        return -1;
-    f->offset += (u32)wrote;
-    len = (u32)wrote;
-    if (f->offset > r->size)
-        r->size = f->offset;
-    f->size = r->size;
-    return (int)len;
+    return vfs_mounts[f->mount_idx].ops->write(f, buf, len);
 }
 
 struct user_sysinfo {
@@ -7387,53 +7176,6 @@ struct user_diskinfo {
     char label[16];
 };
 
-static int sys_stat(const char *name, struct user_stat *out) {
-    char kpath[256];
-    copy_cstr(name, kpath, sizeof(kpath));
-    if (is_hd_path(kpath)) {
-        __asm__ __volatile__("sti");
-        unsigned int sz = 0, kind = 0;
-        int r = -1;
-        if (kernel_ata_lock()) {
-            r = fat32_stat(kpath, &sz, &kind);
-            kernel_ata_unlock();
-        }
-        __asm__ __volatile__("cli");
-        if (r == 0) {
-            out->size = sz;
-            out->kind = kind;
-        }
-        return r;
-    }
-    name = strip_c_drive(kpath);
-    int ri = ramfile_find(name);
-    if (ri >= 0) {
-        out->size = ramfiles[ri].size;
-        out->kind = 2;
-        return 0;
-    }
-
-    __asm__ __volatile__("sti");
-    int r = -1;
-    if (kernel_fdc_lock()) {
-        if (fs_load_dir()) {
-            struct fs_header *h = (struct fs_header *)fs_dir;
-            struct fs_entry *entries = (struct fs_entry *)(fs_dir + sizeof(*h));
-            for (int i = 0; i < h->count; i++) {
-                if (fs_name_eq(&entries[i], name)) {
-                    out->size = entries[i].size;
-                    out->kind = 1;
-                    r = 0;
-                    break;
-                }
-            }
-        }
-        kernel_fdc_unlock();
-    }
-    __asm__ __volatile__("cli");
-    return r;
-}
-
 static int sys_readdir(u32 index, struct user_dirent *out) {
     u32 pos = 0;
     for (int i = 0; i < ramfile_cap; i++) {
@@ -7477,6 +7219,504 @@ static int sys_readdir(u32 index, struct user_dirent *out) {
     }
     __asm__ __volatile__("cli");
     return found;
+}
+
+/* ---- VFS backend 0: C: (RAMFS overlay + MiniFS floppy) ---- */
+static int vfs_c_open_ro(int vol_idx, const char *kpath, struct fd_entry *e) {
+    (void)vol_idx;
+    const char *name = strip_c_drive(kpath);
+    __asm__ __volatile__("sti");
+    if (!kernel_fdc_lock()) {
+        __asm__ __volatile__("cli");
+        return -1;
+    }
+    if (!fs_load_dir()) {
+        kernel_fdc_unlock();
+        __asm__ __volatile__("cli");
+        return -1;
+    }
+    struct fs_header *h = (struct fs_header *)fs_dir;
+    struct fs_entry *entries = (struct fs_entry *)(fs_dir + sizeof(*h));
+    for (int i = 0; i < h->count; i++) {
+        if (!fs_name_eq(&entries[i], name))
+            continue;
+        e->kind = 0;
+        e->writable = 0;
+        e->append = 0;
+        e->ram_index = 0;
+        e->start_lba = entries[i].start_lba;
+        e->size = entries[i].size;
+        e->offset = 0;
+        for (int j = 0; j < 16; j++)
+            e->name[j] = entries[i].name[j];
+        kernel_fdc_unlock();
+        __asm__ __volatile__("cli");
+        return 0;
+    }
+    kernel_fdc_unlock();
+    __asm__ __volatile__("cli");
+    task_set_errno(K_ENOENT);
+    return -1;
+}
+
+static int vfs_c_open_ex(int vol_idx, const char *kpath, unsigned int flags, struct fd_entry *e) {
+    const char *name = strip_c_drive(kpath);
+    if (fs_snapshot_busy && (flags & (O_CREAT | O_TRUNC)))
+        return -1;
+    int ri = ramfile_find(name);
+    if (ri >= 0) {
+        e->kind = 1;
+        e->writable = (flags & O_WRITE) ? 1 : 0;
+        e->append = (flags & O_APPEND) ? 1 : 0;
+        e->ram_index = (u8)ri;
+        e->start_lba = 0;
+        e->size = ramfiles[ri].size;
+        e->offset = 0;
+        if ((flags & O_TRUNC) && e->writable) {
+            ramfile_free_from(&ramfiles[ri], 0);
+            ramfiles[ri].size = 0;
+            e->size = 0;
+        }
+        for (int j = 0; j < 16; j++)
+            e->name[j] = ramfiles[ri].name[j];
+        return 0;
+    }
+    if (flags & O_CREAT) {
+        ri = ramfile_create(name);
+        if (ri < 0)
+            return -1;
+        e->kind = 1;
+        e->writable = 1;
+        e->append = (flags & O_APPEND) ? 1 : 0;
+        e->ram_index = (u8)ri;
+        e->start_lba = 0;
+        e->size = 0;
+        e->offset = 0;
+        for (int j = 0; j < 16; j++)
+            e->name[j] = ramfiles[ri].name[j];
+        return 0;
+    }
+    if (flags & O_WRITE) {
+        task_set_errno(K_ENOENT);
+        return -1;
+    }
+    return vfs_c_open_ro(vol_idx, kpath, e);
+}
+
+static int vfs_c_read(struct fd_entry *f, unsigned char *buf, unsigned int len) {
+    if (f->kind == 1) {
+        if (f->ram_index >= ramfile_cap || !ramfiles[f->ram_index].used)
+            return -1;
+        struct ramfile *r = &ramfiles[f->ram_index];
+        if (f->offset >= r->size)
+            return 0;
+        u32 n = r->size - f->offset;
+        if (n > len)
+            n = len;
+        int got = ramfile_rw(r, f->offset, buf, n, 0);
+        if (got < 0)
+            return -1;
+        f->offset += (u32)got;
+        f->size = r->size;
+        return got;
+    }
+    u32 done = 0;
+    __asm__ __volatile__("sti");
+    if (!kernel_fdc_lock()) {
+        __asm__ __volatile__("cli");
+        return -1;
+    }
+    while (done < len && f->offset < f->size) {
+        u32 lba = f->start_lba + f->offset / 512;
+        if (!minifs_read_sector(lba, fs_sector)) {
+            kernel_fdc_unlock();
+            __asm__ __volatile__("cli");
+            return -1;
+        }
+        u32 in_sector = f->offset % 512;
+        u32 chunk = 512 - in_sector;
+        if (chunk > f->size - f->offset)
+            chunk = f->size - f->offset;
+        if (chunk > len - done)
+            chunk = len - done;
+        for (u32 i = 0; i < chunk; i++)
+            buf[done + i] = fs_sector[in_sector + i];
+        f->offset += chunk;
+        done += chunk;
+    }
+    kernel_fdc_unlock();
+    __asm__ __volatile__("cli");
+    return (int)done;
+}
+
+static int vfs_c_write(struct fd_entry *f, const unsigned char *buf, unsigned int len) {
+    if (f->kind != 1)
+        return -1;
+    if (f->ram_index >= ramfile_cap || !ramfiles[f->ram_index].used)
+        return -1;
+    struct ramfile *r = &ramfiles[f->ram_index];
+    if (fs_snapshot_busy)
+        return -1;
+    if (f->append)
+        f->offset = r->size;
+    if (f->offset + len > RAMFILE_MAX_PAGES * 0x1000u)
+        return -1;
+    int wrote = ramfile_rw(r, f->offset, (u8 *)buf, len, 1);
+    if (wrote <= 0)
+        return -1;
+    f->offset += (u32)wrote;
+    if (f->offset > r->size)
+        r->size = f->offset;
+    f->size = r->size;
+    return wrote;
+}
+
+static int vfs_c_seek(struct fd_entry *f, int offset, int whence) {
+    int base = 0;
+    if (whence == 0) base = 0;
+    else if (whence == 1) base = (int)f->offset;
+    else if (whence == 2) {
+        if (f->kind == 1 && f->ram_index < ramfile_cap &&
+            ramfiles[f->ram_index].used) {
+            f->size = ramfiles[f->ram_index].size;
+            base = (int)f->size;
+        } else {
+            base = (int)f->size;
+        }
+    } else return -1;
+    int next = base + offset;
+    if (next < 0 || (u32)next > f->size)
+        return -1;
+    f->offset = (u32)next;
+    return next;
+}
+
+static int vfs_c_close(struct fd_entry *f) {
+    (void)f;
+    return 0;
+}
+
+static int vfs_c_stat(int vol_idx, const char *kpath, struct user_stat *out) {
+    (void)vol_idx;
+    const char *name = strip_c_drive(kpath);
+    int ri = ramfile_find(name);
+    if (ri >= 0) {
+        out->size = ramfiles[ri].size;
+        out->kind = 2;
+        return 0;
+    }
+    __asm__ __volatile__("sti");
+    int r = -1;
+    if (kernel_fdc_lock()) {
+        if (fs_load_dir()) {
+            struct fs_header *h = (struct fs_header *)fs_dir;
+            struct fs_entry *entries = (struct fs_entry *)(fs_dir + sizeof(*h));
+            for (int i = 0; i < h->count; i++) {
+                if (fs_name_eq(&entries[i], name)) {
+                    out->size = entries[i].size;
+                    out->kind = 1;
+                    r = 0;
+                    break;
+                }
+            }
+        }
+        kernel_fdc_unlock();
+    }
+    __asm__ __volatile__("cli");
+    if (r < 0)
+        task_set_errno(K_ENOENT);
+    return r;
+}
+
+static int vfs_c_unlink(int vol_idx, const char *kpath) {
+    (void)vol_idx;
+    const char *name = strip_c_drive(kpath);
+    if (fs_snapshot_busy)
+        return -1;
+    int ri = ramfile_find(name);
+    if (ri < 0) {
+        task_set_errno(K_ENOENT);
+        return -1;
+    }
+    ramfile_delete(ri);
+    return 0;
+}
+
+static int vfs_c_rename(int vol_idx, const char *kold, const char *knew) {
+    (void)vol_idx;
+    const char *old_name = strip_c_drive(kold);
+    const char *new_name = strip_c_drive(knew);
+    if (fs_snapshot_busy || !old_name[0] || !new_name[0])
+        return -1;
+    int src = ramfile_find(old_name);
+    if (src < 0) {
+        task_set_errno(K_ENOENT);
+        return -1;
+    }
+    if (name16_eq(ramfiles[src].name, new_name))
+        return 0;
+    int dst = ramfile_find(new_name);
+    if (dst >= 0 && dst != src)
+        ramfile_delete(dst);
+    for (int i = 0; i < 16; i++)
+        ramfiles[src].name[i] = 0;
+    for (int i = 0; i < 15 && new_name[i]; i++)
+        ramfiles[src].name[i] = new_name[i];
+    return 0;
+}
+
+static int vfs_c_mkdir(int vol_idx, const char *kpath) {
+    (void)vol_idx; (void)kpath;
+    task_set_errno(K_EROFS);
+    return -1;
+}
+
+static int vfs_c_rmdir(int vol_idx, const char *kpath) {
+    (void)vol_idx; (void)kpath;
+    task_set_errno(K_EROFS);
+    return -1;
+}
+
+static int vfs_c_readdir(int vol_idx, const char *kpath, unsigned int index, struct user_dirent *out) {
+    (void)vol_idx;
+    const char *cp = strip_c_drive(kpath);
+    if (cp[0] != 0)
+        return 0;
+    return sys_readdir(index, out);
+}
+
+static const struct vfs_ops vfs_c_ops = {
+    "ramfs",
+    vfs_c_open_ro,
+    vfs_c_open_ex,
+    vfs_c_read,
+    vfs_c_write,
+    vfs_c_seek,
+    vfs_c_close,
+    vfs_c_stat,
+    vfs_c_unlink,
+    vfs_c_rename,
+    vfs_c_mkdir,
+    vfs_c_rmdir,
+    vfs_c_readdir,
+};
+
+/* ---- VFS backend 1..4: D:..G: (FAT32 volumes 0..3) ---- */
+static int vfs_fat32_open_common(const char *kpath, unsigned int flags, struct fd_entry *e) {
+    struct fat32_file tmp;
+    __asm__ __volatile__("sti");
+    int locked = kernel_ata_lock();
+    int rc = locked ? fat32_open(kpath, flags, &tmp) : -1;
+    if (locked)
+        kernel_ata_unlock();
+    __asm__ __volatile__("cli");
+    if (rc != 0) {
+        int fe = fat32_last_errno();
+        task_set_errno(fe ? fe : K_ENOENT);
+        return -1;
+    }
+    e->kind = 2;
+    e->writable = tmp.writable;
+    e->append = (flags & O_APPEND) ? 1 : 0;
+    e->ram_index = 0;
+    e->start_lba = 0;
+    e->size = tmp.size;
+    e->offset = 0;
+    e->fat = tmp;
+    copy_cstr(path_basename(kpath), e->name, sizeof(e->name));
+    return 0;
+}
+
+static int vfs_fat32_open_ro(int vol_idx, const char *kpath, struct fd_entry *e) {
+    (void)vol_idx;
+    return vfs_fat32_open_common(kpath, 0u, e);
+}
+
+static int vfs_fat32_open_ex(int vol_idx, const char *kpath, unsigned int flags, struct fd_entry *e) {
+    (void)vol_idx;
+    return vfs_fat32_open_common(kpath, flags, e);
+}
+
+static int vfs_fat32_read(struct fd_entry *f, unsigned char *buf, unsigned int len) {
+    __asm__ __volatile__("sti");
+    if (!kernel_ata_lock()) {
+        __asm__ __volatile__("cli");
+        return -1;
+    }
+    int r = fat32_read(&f->fat, buf, len);
+    f->offset = f->fat.offset;
+    f->size = f->fat.size;
+    kernel_ata_unlock();
+    __asm__ __volatile__("cli");
+    return r;
+}
+
+static int vfs_fat32_write(struct fd_entry *f, const unsigned char *buf, unsigned int len) {
+    __asm__ __volatile__("sti");
+    if (!kernel_ata_lock()) {
+        __asm__ __volatile__("cli");
+        return -1;
+    }
+    int r = fat32_write(&f->fat, buf, len);
+    f->offset = f->fat.offset;
+    f->size = f->fat.size;
+    kernel_ata_unlock();
+    __asm__ __volatile__("cli");
+    return r;
+}
+
+static int vfs_fat32_seek(struct fd_entry *f, int offset, int whence) {
+    int next = fat32_seek(&f->fat, offset, whence);
+    if (next >= 0) {
+        f->offset = f->fat.offset;
+        f->size = f->fat.size;
+    }
+    return next;
+}
+
+static int vfs_fat32_close(struct fd_entry *f) {
+    if (f->fat.dirty) {
+        __asm__ __volatile__("sti");
+        if (kernel_ata_lock()) {
+            (void)fat32_close(&f->fat);
+            kernel_ata_unlock();
+        }
+        __asm__ __volatile__("cli");
+    }
+    return 0;
+}
+
+static int vfs_fat32_stat(int vol_idx, const char *kpath, struct user_stat *out) {
+    (void)vol_idx;
+    __asm__ __volatile__("sti");
+    unsigned int sz = 0, kind = 0;
+    int r = -1;
+    if (kernel_ata_lock()) {
+        r = fat32_stat(kpath, &sz, &kind);
+        kernel_ata_unlock();
+    }
+    __asm__ __volatile__("cli");
+    if (r == 0) {
+        out->size = sz;
+        out->kind = kind;
+    } else {
+        int fe = fat32_last_errno();
+        task_set_errno(fe ? fe : K_ENOENT);
+    }
+    return r;
+}
+
+static int vfs_fat32_unlink(int vol_idx, const char *kpath) {
+    (void)vol_idx;
+    __asm__ __volatile__("sti");
+    int r = -1;
+    if (kernel_ata_lock()) {
+        r = fat32_unlink(kpath);
+        kernel_ata_unlock();
+    }
+    __asm__ __volatile__("cli");
+    if (r < 0) {
+        int fe = fat32_last_errno();
+        task_set_errno(fe ? fe : K_ENOENT);
+    }
+    return r;
+}
+
+static int vfs_fat32_rename(int vol_idx, const char *kold, const char *knew) {
+    (void)vol_idx;
+    __asm__ __volatile__("sti");
+    int r = -1;
+    if (kernel_ata_lock()) {
+        r = fat32_rename(kold, knew);
+        kernel_ata_unlock();
+    }
+    __asm__ __volatile__("cli");
+    if (r < 0) {
+        int fe = fat32_last_errno();
+        task_set_errno(fe ? fe : K_EIO);
+    }
+    return r;
+}
+
+static int vfs_fat32_mkdir(int vol_idx, const char *kpath) {
+    (void)vol_idx;
+    __asm__ __volatile__("sti");
+    int r = -1;
+    if (kernel_ata_lock()) {
+        r = fat32_mkdir(kpath);
+        kernel_ata_unlock();
+    }
+    __asm__ __volatile__("cli");
+    if (r < 0) {
+        int fe = fat32_last_errno();
+        task_set_errno(fe ? fe : K_EIO);
+    }
+    return r;
+}
+
+static int vfs_fat32_rmdir(int vol_idx, const char *kpath) {
+    (void)vol_idx;
+    __asm__ __volatile__("sti");
+    int r = -1;
+    if (kernel_ata_lock()) {
+        r = fat32_rmdir(kpath);
+        kernel_ata_unlock();
+    }
+    __asm__ __volatile__("cli");
+    if (r < 0) {
+        int fe = fat32_last_errno();
+        task_set_errno(fe ? fe : K_EIO);
+    }
+    return r;
+}
+
+static int vfs_fat32_readdir(int vol_idx, const char *kpath, unsigned int index, struct user_dirent *out) {
+    (void)vol_idx;
+    int r = 0;
+    __asm__ __volatile__("sti");
+    if (kernel_ata_lock()) {
+        unsigned int sz = 0, kind = 0;
+        if (fat32_readdir(kpath, index, out->name, sizeof(out->name), &sz, &kind)) {
+            out->size = sz;
+            out->kind = kind;
+            r = 1;
+        }
+        kernel_ata_unlock();
+    }
+    __asm__ __volatile__("cli");
+    return r;
+}
+
+static const struct vfs_ops vfs_fat32_ops = {
+    "fat32",
+    vfs_fat32_open_ro,
+    vfs_fat32_open_ex,
+    vfs_fat32_read,
+    vfs_fat32_write,
+    vfs_fat32_seek,
+    vfs_fat32_close,
+    vfs_fat32_stat,
+    vfs_fat32_unlink,
+    vfs_fat32_rename,
+    vfs_fat32_mkdir,
+    vfs_fat32_rmdir,
+    vfs_fat32_readdir,
+};
+
+static const struct vfs_mount vfs_mounts[VFS_MAX_MOUNTS] = {
+    { 'C', -1, &vfs_c_ops },
+    { 'D',  0, &vfs_fat32_ops },
+    { 'E',  1, &vfs_fat32_ops },
+    { 'F',  2, &vfs_fat32_ops },
+    { 'G',  3, &vfs_fat32_ops },
+};
+
+static int sys_stat(const char *name, struct user_stat *out) {
+    char kpath[256];
+    copy_cstr(name, kpath, sizeof(kpath));
+    int mi = vfs_resolve_mount_index(kpath);
+    const struct vfs_mount *mnt = &vfs_mounts[mi];
+    return mnt->ops->stat(mnt->vol_idx, kpath, out);
 }
 
 static int fd_unlink(const char *name);
@@ -7570,24 +7810,9 @@ static u32 task_brk(u32 addr) {
 static int fd_unlink(const char *name) {
     char kpath[256];
     copy_cstr(name, kpath, sizeof(kpath));
-    if (is_hd_path(kpath)) {
-        __asm__ __volatile__("sti");
-        int r = -1;
-        if (kernel_ata_lock()) {
-            r = fat32_unlink(kpath);
-            kernel_ata_unlock();
-        }
-        __asm__ __volatile__("cli");
-        return r;
-    }
-    name = strip_c_drive(kpath);
-    if (fs_snapshot_busy)
-        return -1;
-    int ri = ramfile_find(name);
-    if (ri < 0)
-        return -1;
-    ramfile_delete(ri);
-    return 0;
+    int mi = vfs_resolve_mount_index(kpath);
+    const struct vfs_mount *mnt = &vfs_mounts[mi];
+    return mnt->ops->unlink(mnt->vol_idx, kpath);
 }
 
 static int fd_rename(const char *old_name, const char *new_name) {
@@ -7596,43 +7821,14 @@ static int fd_rename(const char *old_name, const char *new_name) {
     char kold[256], knew[256];
     copy_cstr(old_name, kold, sizeof(kold));
     copy_cstr(new_name, knew, sizeof(knew));
-    int ov = hd_vol_index(kold);
-    int nv = hd_vol_index(knew);
-    if (ov >= 0 || nv >= 0) {
-        if (ov < 0 || nv < 0 || ov != nv) {
-            task_set_errno(K_EXDEV);
-            return -1;
-        }
-        __asm__ __volatile__("sti");
-        int r = -1;
-        if (kernel_ata_lock()) {
-            r = fat32_rename(kold, knew);
-            kernel_ata_unlock();
-        }
-        __asm__ __volatile__("cli");
-        if (r < 0) {
-            int fe = fat32_last_errno();
-            task_set_errno(fe ? fe : K_EIO);
-        }
-        return r;
+    int omi = vfs_resolve_mount_index(kold);
+    int nmi = vfs_resolve_mount_index(knew);
+    if (omi != nmi) {
+        task_set_errno(K_EXDEV);
+        return -1;
     }
-    old_name = strip_c_drive(kold);
-    new_name = strip_c_drive(knew);
-    if (fs_snapshot_busy || !old_name[0] || !new_name[0])
-        return -1;
-    int src = ramfile_find(old_name);
-    if (src < 0)
-        return -1;
-    if (name16_eq(ramfiles[src].name, new_name))
-        return 0;
-    int dst = ramfile_find(new_name);
-    if (dst >= 0 && dst != src)
-        ramfile_delete(dst);
-    for (int i = 0; i < 16; i++)
-        ramfiles[src].name[i] = 0;
-    for (int i = 0; i < 15 && new_name[i]; i++)
-        ramfiles[src].name[i] = new_name[i];
-    return 0;
+    const struct vfs_mount *mnt = &vfs_mounts[omi];
+    return mnt->ops->rename(mnt->vol_idx, kold, knew);
 }
 
 static int fd_seek(int fd, int offset, int whence) {
@@ -7640,33 +7836,9 @@ static int fd_seek(int fd, int offset, int whence) {
         !tasks[current_task].fds)
         return -1;
     struct fd_entry *f = &tasks[current_task].fds[fd - 1];
-    if (!f->used)
+    if (!f->used || f->mount_idx >= VFS_MAX_MOUNTS)
         return -1;
-    if (f->kind == 2) {
-        int next = fat32_seek(&f->fat, offset, whence);
-        if (next >= 0) {
-            f->offset = f->fat.offset;
-            f->size = f->fat.size;
-        }
-        return next;
-    }
-    int base = 0;
-    if (whence == 0) base = 0;
-    else if (whence == 1) base = (int)f->offset;
-    else if (whence == 2) {
-        if (f->kind == 1 && f->ram_index < ramfile_cap &&
-            ramfiles[f->ram_index].used) {
-            f->size = ramfiles[f->ram_index].size;
-            base = (int)f->size;
-        } else {
-            base = (int)f->size;
-        }
-    } else return -1;
-    int next = base + offset;
-    if (next < 0 || (u32)next > f->size)
-        return -1;
-    f->offset = (u32)next;
-    return next;
+    return vfs_mounts[f->mount_idx].ops->seek(f, offset, whence);
 }
 
 static int fd_close(int fd) {
@@ -7674,14 +7846,8 @@ static int fd_close(int fd) {
         !tasks[current_task].fds)
         return -1;
     struct fd_entry *f = &tasks[current_task].fds[fd - 1];
-    if (f->used && f->kind == 2 && f->fat.dirty) {
-        __asm__ __volatile__("sti");
-        if (kernel_ata_lock()) {
-            (void)fat32_close(&f->fat);
-            kernel_ata_unlock();
-        }
-        __asm__ __volatile__("cli");
-    }
+    if (f->used && f->mount_idx < VFS_MAX_MOUNTS && vfs_mounts[f->mount_idx].ops->close)
+        (void)vfs_mounts[f->mount_idx].ops->close(f);
     f->used = 0;
     return 0;
 }
@@ -8572,19 +8738,10 @@ static void sys_mkdir_call(u32 arg, u32 frame) {
     int r = -1;
     if (!copy_str_from_user(kpath, sizeof(kpath), SYS_ARG1(frame))) {
         task_set_errno(K_EFAULT);
-    } else if (!is_hd_path(kpath)) {
-        task_set_errno(K_EROFS);
     } else {
-        __asm__ __volatile__("sti");
-        if (kernel_ata_lock()) {
-            r = fat32_mkdir(kpath);
-            kernel_ata_unlock();
-        }
-        __asm__ __volatile__("cli");
-        if (r < 0) {
-            int fe = fat32_last_errno();
-            task_set_errno(fe ? fe : K_EIO);
-        }
+        int mi = vfs_resolve_mount_index(kpath);
+        const struct vfs_mount *mnt = &vfs_mounts[mi];
+        r = mnt->ops->mkdir(mnt->vol_idx, kpath);
     }
     SYS_RET(frame) = (u32)r;
 }
@@ -8595,19 +8752,10 @@ static void sys_rmdir_call(u32 arg, u32 frame) {
     int r = -1;
     if (!copy_str_from_user(kpath, sizeof(kpath), SYS_ARG1(frame))) {
         task_set_errno(K_EFAULT);
-    } else if (!is_hd_path(kpath)) {
-        task_set_errno(K_EROFS);
     } else {
-        __asm__ __volatile__("sti");
-        if (kernel_ata_lock()) {
-            r = fat32_rmdir(kpath);
-            kernel_ata_unlock();
-        }
-        __asm__ __volatile__("cli");
-        if (r < 0) {
-            int fe = fat32_last_errno();
-            task_set_errno(fe ? fe : K_EIO);
-        }
+        int mi = vfs_resolve_mount_index(kpath);
+        const struct vfs_mount *mnt = &vfs_mounts[mi];
+        r = mnt->ops->rmdir(mnt->vol_idx, kpath);
     }
     SYS_RET(frame) = (u32)r;
 }
@@ -8627,23 +8775,9 @@ static void sys_readdir_path(u32 arg, u32 frame) {
             copy_cstr((const char *)p, kpath, sizeof(kpath));
         struct user_dirent de;
         memset(&de, 0, sizeof(de));
-        if (is_hd_path(kpath)) {
-            __asm__ __volatile__("sti");
-            if (kernel_ata_lock()) {
-                unsigned int sz = 0, kind = 0;
-                if (fat32_readdir(kpath, index, de.name, sizeof(de.name), &sz, &kind)) {
-                    de.size = sz;
-                    de.kind = kind;
-                    r = 1;
-                }
-                kernel_ata_unlock();
-            }
-            __asm__ __volatile__("cli");
-        } else {
-            const char *cp = strip_c_drive(kpath);
-            if (cp[0] == 0)
-                r = sys_readdir(index, &de);
-        }
+        int mi = vfs_resolve_mount_index(kpath);
+        const struct vfs_mount *mnt = &vfs_mounts[mi];
+        r = mnt->ops->readdir(mnt->vol_idx, kpath, index, &de);
         if (r > 0 && !copy_to_user(out, &de, sizeof(de)))
             r = 0;
     }

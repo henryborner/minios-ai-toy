@@ -136,9 +136,22 @@ def cmd_df():
     free = si[2] * 4096
     total = si[3] * 4096
     used = total - free
-    print("RAMFS/frame pool: %d/%d bytes used" % (used, total))
+    print("C: RAMFS/frame pool: %d/%d bytes used" % (used, total))
     print("SaveFS: 260 sectors (133120 bytes) reserved")
     print("free frames:", si[2], "/", si[3])
+    for vol in range(4):
+        di = minios.diskinfo(vol)
+        if not di or not di[1]:
+            continue
+        drv = chr(ord("D") + vol)
+        tot_kb = di[3]
+        free_kb = di[4]
+        used_kb = tot_kb - free_kb if tot_kb >= free_kb else 0
+        cl_b = di[5]
+        lbl = di[7] if di[7] else "NO_LABEL"
+        mdl = di[6] if di[6] else ""
+        print("%s: FAT32 %d/%d KB used (%d KB free, %dB cluster) [%s] %s" % (
+            drv, used_kb, tot_kb, free_kb, cl_b, lbl, mdl))
 
 
 def cmd_touch(args):

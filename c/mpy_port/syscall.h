@@ -78,6 +78,17 @@ struct minios_sysinfo {
     uint32_t heap_used, tasks, last_module_ticks;
 };
 
+struct minios_diskinfo {
+    uint32_t present;
+    uint32_t mounted;
+    uint32_t total_sectors;
+    uint32_t total_kb;
+    uint32_t free_kb;
+    uint32_t cluster_bytes;
+    char model[44];
+    char label[16];
+};
+
 struct minios_canvas_cmd {
     uint32_t op;
     uint32_t x, y, w, h;
@@ -279,6 +290,10 @@ static inline int sys_rmdir(const char *path) {
 static inline int sys_readdir_path(const char *path, uint32_t index, struct minios_dirent *de) {
     return (int)(int32_t)minios_syscall3(SYS_READDIR_PATH, (uint32_t)path,
                                          index, (uint32_t)de);
+}
+
+static inline int sys_disk_info_vol(uint32_t vol_idx, struct minios_diskinfo *di) {
+    return (int)(int32_t)minios_syscall3(SYS_SYS_CTL, 14u, vol_idx, (uint32_t)di);
 }
 
 #endif

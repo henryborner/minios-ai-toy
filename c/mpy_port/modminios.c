@@ -229,6 +229,28 @@ static mp_obj_t minios_sysinfo(void) {
 }
 static MP_DEFINE_CONST_FUN_OBJ_0(minios_sysinfo_obj, minios_sysinfo);
 
+static mp_obj_t minios_diskinfo(size_t n_args, const mp_obj_t *args) {
+    int vol = n_args >= 1 ? mp_obj_get_int(args[0]) : 0;
+    if (vol < 0)
+        return mp_const_none;
+    struct minios_diskinfo di;
+    memset(&di, 0, sizeof(di));
+    if (sys_disk_info_vol((uint32_t)vol, &di) != 0)
+        return mp_const_none;
+    mp_obj_t items[8] = {
+        mp_obj_new_int_from_uint(di.present),
+        mp_obj_new_int_from_uint(di.mounted),
+        mp_obj_new_int_from_uint(di.total_sectors),
+        mp_obj_new_int_from_uint(di.total_kb),
+        mp_obj_new_int_from_uint(di.free_kb),
+        mp_obj_new_int_from_uint(di.cluster_bytes),
+        mp_obj_new_str(di.model, strnlen(di.model, sizeof(di.model))),
+        mp_obj_new_str(di.label, strnlen(di.label, sizeof(di.label))),
+    };
+    return mp_obj_new_tuple(8, items);
+}
+static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(minios_diskinfo_obj, 0, 1, minios_diskinfo);
+
 static mp_obj_t minios_getchar_nb(void) {
     return mp_obj_new_int(sys_getchar_nb());
 }
@@ -521,6 +543,7 @@ static const mp_rom_map_elem_t minios_module_globals_table[] = {
     { MP_ROM_QSTR(MP_QSTR_text), MP_ROM_PTR(&minios_text_obj) },
     { MP_ROM_QSTR(MP_QSTR_event), MP_ROM_PTR(&minios_event_obj) },
     { MP_ROM_QSTR(MP_QSTR_sysinfo), MP_ROM_PTR(&minios_sysinfo_obj) },
+    { MP_ROM_QSTR(MP_QSTR_diskinfo), MP_ROM_PTR(&minios_diskinfo_obj) },
     { MP_ROM_QSTR(MP_QSTR_video), MP_ROM_PTR(&minios_video_obj) },
     { MP_ROM_QSTR(MP_QSTR_read_file), MP_ROM_PTR(&minios_read_file_obj) },
     { MP_ROM_QSTR(MP_QSTR_fdc_test), MP_ROM_PTR(&minios_fdc_test_obj) },
