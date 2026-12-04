@@ -383,4 +383,52 @@ struct minios_tcp_req {
 };
 #endif
 
+
+/* ---- Audio (SYS_HW_IO ops 3..6, Sound Blaster 16 PCM) ---- */
+#ifndef MINIOS_AUDIO_DEFINED
+#define MINIOS_AUDIO_DEFINED
+struct minios_audio_info {
+    uint32_t present;
+    uint32_t dsp_major;
+    uint32_t dsp_minor;
+    uint32_t playing;
+    uint32_t rate;
+    uint32_t bits;
+    uint32_t channels;
+    uint32_t volume;
+    uint32_t queued_bytes;
+    uint32_t buf_cap;
+    uint32_t irq_count;
+    uint32_t reserved;
+};
+static inline int minios_audio_info(struct minios_audio_info *out) {
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80" : "=a"(ret)
+                         : "a"(28u), "b"(3u), "c"((uint32_t)out), "d"(0u)
+                         : "memory", "cc");
+    return (int)ret;
+}
+static inline int minios_audio_config(uint32_t rate, uint32_t bits, uint32_t channels) {
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80" : "=a"(ret)
+                         : "a"(28u), "b"(4u), "c"(rate), "d"(((channels & 0xFFu) << 8) | (bits & 0xFFu))
+                         : "memory", "cc");
+    return (int)ret;
+}
+static inline int minios_audio_write(const void *pcm, uint32_t len) {
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80" : "=a"(ret)
+                         : "a"(28u), "b"(5u), "c"((uint32_t)pcm), "d"(len)
+                         : "memory", "cc");
+    return (int)ret;
+}
+static inline int minios_audio_ctl(uint32_t cmd, uint32_t val) {
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80" : "=a"(ret)
+                         : "a"(28u), "b"(6u), "c"(cmd), "d"(val)
+                         : "memory", "cc");
+    return (int)ret;
+}
+#endif
+
 #endif /* MINIOS_RT_MINIOS_H */

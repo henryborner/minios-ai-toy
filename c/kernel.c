@@ -20,6 +20,7 @@
 #include "umpz.h"
 #include "e1000.h"
 #include "net.h"
+#include "sb16.h"
 #include "kmutex.h"
 #include "vfs.h"
 
@@ -1129,6 +1130,11 @@ void irq1_handler(void) {
     outb(0x20, 0x20);
 }
 
+void irq5_handler(void) {
+    sb16_irq_handler();
+    outb(0x20, 0x20);
+}
+
 void irq6_handler(void) {
     fdc_on_irq();
     wake_fdc_tasks();
@@ -1196,6 +1202,7 @@ static struct idt_ptr idtp;
 
 extern void irq0_stub(void);
 extern void irq1_stub(void);
+extern void irq5_stub(void);
 extern void irq6_stub(void);
 extern void irq12_stub(void);
 extern void syscall_stub(void);
@@ -1296,7 +1303,7 @@ static void pic_remap(void) {
     outb(0x21, 0x01); io_wait();
     outb(0xA1, 0x01); io_wait();
 
-    outb(0x21, 0xB8);       /* IRQ0, IRQ1, cascade IRQ2, IRQ6 (FDC) */
+    outb(0x21, 0x98);       /* IRQ0, IRQ1, cascade IRQ2, IRQ5 (SB16), IRQ6 (FDC) */
     outb(0xA1, 0xEF);       /* IRQ12 (mouse) */
 }
 
@@ -1429,6 +1436,7 @@ static void interrupts_setup(void) {
     idt_set_task_gate(8, 0x30, 0x85);
     idt_set(0x20, (u32)irq0_stub);
     idt_set(0x21, (u32)irq1_stub);
+    idt_set(0x25, (u32)irq5_stub);
     idt_set(0x26, (u32)irq6_stub);
     idt_set(0x2C, (u32)irq12_stub);
 
@@ -8374,6 +8382,37 @@ static void sys_hw_io(u32 arg, u32 frame) {
         } else {
             SYS_RET(frame) = 0;
         }
+    } else if (op == 3) {
+        struct audio_info ai;
+        sb16_get_info(&ai);
+        if (copy_to_user(a, &ai, sizeof(ai))) {
+            SYS_RET(frame) = 0;
+        } else {
+            task_set_errno(K_EFAULT);
+            SYS_RET(frame) = 0xFFFFFFFFu;
+        }
+    } else if (op == 4) {
+        u32 bits = b & 0xFFu;
+        u32 ch   = (b >> 8) & 0xFFu;
+        int r = sb16_config(a, bits, ch);
+        if (r < 0)
+            task_set_errno(K_EINVAL);
+        SYS_RET(frame) = (u32)r;
+    } else if (op == 5) {
+        if (b <= 32768u && (b == 0u || user_ptr_ok(a, b))) {
+            int r = sb16_write((const u8 *)a, b);
+            if (r < 0)
+                task_set_errno(K_ENODEV);
+            SYS_RET(frame) = (u32)r;
+        } else {
+            task_set_errno(K_EFAULT);
+            SYS_RET(frame) = 0xFFFFFFFFu;
+        }
+    } else if (op == 6) {
+        int r = sb16_ctl(a, b);
+        if (r < 0)
+            task_set_errno(K_EINVAL);
+        SYS_RET(frame) = (u32)r;
     } else {
         SYS_RET(frame) = 0;
     }
@@ -9226,6 +9265,15 @@ void kmain(void) {
     (void)xhci_init();
     if (e1000_init())
         net_init();
+    if (sb16_init()) {
+        struct audio_info ai;
+        sb16_get_info(&ai);
+        serial_puts("[sb16] DSP v");
+        serial_u32(ai.dsp_major);
+        serial_putc('.');
+        serial_u32(ai.dsp_minor);
+        serial_puts(" irq=5 dma=5/1\r\n");
+    }
     if (blk_init()) {
         int nblk = blk_device_count();
         int vol = 0;

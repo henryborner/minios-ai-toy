@@ -122,6 +122,9 @@ jobs:
       - name: Run headless GUI HTTP/HTML browser (WEB.MEX) suite
         run: python3 c/tests/web_browser_test.py
 
+      - name: Run Sound Blaster 16 ISA PCM audio (Phase A1) suite
+        run: python3 c/tests/audio_sb16_test.py
+
       - name: Convert QEMU screenshots to PNG
         if: always()
         run: |

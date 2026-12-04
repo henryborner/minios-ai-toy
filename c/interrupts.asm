@@ -2,6 +2,7 @@
         BITS 32
         global irq0_stub
         global irq1_stub
+        global irq5_stub
         global irq6_stub
         global irq12_stub
         global syscall_stub
@@ -13,6 +14,7 @@
         global exc14_stub
         extern irq0_handler
         extern irq1_handler
+        extern irq5_handler
         extern irq6_handler
         extern irq12_handler
         extern syscall_handler
@@ -45,6 +47,20 @@ irq1_stub:
         mov     ds, ax
         mov     es, ax
         call    irq1_handler
+        pop     es
+        pop     ds
+        popa
+        iretd
+
+irq5_stub:
+        pusha
+        cld
+        push    ds
+        push    es
+        mov     ax, 0x10
+        mov     ds, ax
+        mov     es, ax
+        call    irq5_handler
         pop     es
         pop     ds
         popa

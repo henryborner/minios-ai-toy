@@ -234,6 +234,7 @@ def main() -> int:
     fat32_o = BUILD / "fat32.o"
     e1000_o = BUILD / "e1000.o"
     net_o = BUILD / "net.o"
+    sb16_o = BUILD / "sb16.o"
     kernel_o = BUILD / "kernel.o"
     umpz_o = BUILD / "umpz.o"
     kernel_elf = BUILD / "kernel.elf"
@@ -311,6 +312,7 @@ def main() -> int:
         ("fat32.c", fat32_o),
         ("e1000.c", e1000_o),
         ("net.c", net_o),
+        ("sb16.c", sb16_o),
     ]:
         run([
             clang, "--target=i386-unknown-none-elf", "-m32", "-march=i586",
@@ -327,7 +329,7 @@ def main() -> int:
         str(usermode_o), str(sched_o), str(user_blob_o),
         str(kernel_o), str(umpz_o), str(gui_o), str(fdc_o),
         str(pci_o), str(xhci_o), str(ata_o), str(ahci_o), str(nvme_o), str(blk_o), str(fat32_o),
-        str(e1000_o), str(net_o),
+        str(e1000_o), str(net_o), str(sb16_o),
     ])
     run([objcopy, "-O", "binary", str(kernel_elf), str(kernel_bin)])
     kernel_data = kernel_bin.read_bytes()
