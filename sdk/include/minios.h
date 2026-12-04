@@ -326,10 +326,15 @@ static inline int minios_last_errno(void) {
 
 /* ---- Network (SYS_NET) ---- */
 #define MINIOS_SYS_NET 45u
-#define MINIOS_NET_OP_INFO    (0u)
-#define MINIOS_NET_OP_PING    (1u)
-#define MINIOS_NET_OP_SET_CFG (2u)
-#define MINIOS_NET_OP_UDP     (3u)
+#define MINIOS_NET_OP_INFO        (0u)
+#define MINIOS_NET_OP_PING        (1u)
+#define MINIOS_NET_OP_SET_CFG     (2u)
+#define MINIOS_NET_OP_UDP         (3u)
+#define MINIOS_NET_OP_DNS         (4u)
+#define MINIOS_NET_OP_TCP_CONNECT (5u)
+#define MINIOS_NET_OP_TCP_SEND    (6u)
+#define MINIOS_NET_OP_TCP_RECV    (7u)
+#define MINIOS_NET_OP_TCP_CLOSE   (8u)
 
 #ifndef MINIOS_NET_DEFINED
 #define MINIOS_NET_DEFINED
@@ -356,6 +361,25 @@ struct minios_udp_req {
     uint32_t rx_cap;
     uint32_t timeout_ms;
     uint32_t pad;       /* keep sizeof == 32 */
+};
+
+struct minios_dns_req {
+    char     host[128];
+    uint32_t dns_ip;
+    uint32_t timeout_ms;
+    uint32_t out_ip;
+    uint16_t dns_port;  /* 0 = default 53 */
+    uint16_t pad;       /* keep sizeof == 144 */
+};
+
+struct minios_tcp_req {
+    uint32_t dst_ip;
+    uint16_t dst_port;
+    uint16_t handle;
+    uint32_t buf_ptr;
+    uint32_t len;
+    uint32_t timeout_ms;
+    uint32_t pad;       /* keep sizeof == 24 */
 };
 #endif
 

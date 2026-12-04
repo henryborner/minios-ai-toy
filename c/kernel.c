@@ -7975,6 +7975,25 @@ struct user_udp_req {
     u32 pad;
 };
 
+struct user_dns_req {
+    char host[128];
+    u32 dns_ip;
+    u32 timeout_ms;
+    u32 out_ip;
+    u16 dns_port;
+    u16 pad;
+};
+
+struct user_tcp_req {
+    u32 dst_ip;
+    u16 dst_port;
+    u16 handle;
+    u32 buf_ptr;
+    u32 len;
+    u32 timeout_ms;
+    u32 pad;
+};
+
 static u8 k_net_tx[1408];
 static u8 k_net_rx[1408];
 
@@ -8905,6 +8924,111 @@ static void sys_net(u32 arg, u32 frame) {
             }
         } else {
             SYS_RET(frame) = 0xFFFFFFFFu;
+        }
+    } else if (op == 4) {
+        struct user_dns_req req;
+        u32 uptr = SYS_ARG2(frame);
+        if (copy_from_user(&req, uptr, sizeof(req)) &&
+            user_ptr_writable(uptr, sizeof(req))) {
+            req.host[sizeof(req.host) - 1] = 0;
+            u32 tmo = req.timeout_ms ? req.timeout_ms : 3000u;
+            if (tmo > 10000u) tmo = 10000u;
+            if (!kernel_net_lock()) {
+                SYS_RET(frame) = 0xFFFFFFFFu;
+            } else {
+                unsigned int resolved = 0u;
+                __asm__ __volatile__("sti");
+                int r = net_dns_resolve(req.host, req.dns_ip, req.dns_port, tmo, &resolved);
+                __asm__ __volatile__("cli");
+                kernel_net_unlock();
+                if (r == 0) {
+                    req.out_ip = resolved;
+                    SYS_RET(frame) = copy_to_user(uptr, &req, sizeof(req)) ? 0u : 0xFFFFFFFFu;
+                } else {
+                    SYS_RET(frame) = 0xFFFFFFFFu;
+                }
+            }
+        } else {
+            task_set_errno(K_EFAULT);
+            SYS_RET(frame) = 0xFFFFFFFFu;
+        }
+    } else if (op == 5) {
+        struct user_tcp_req req;
+        if (copy_from_user(&req, SYS_ARG2(frame), sizeof(req))) {
+            u32 tmo = req.timeout_ms ? req.timeout_ms : 4000u;
+            if (tmo > 15000u) tmo = 15000u;
+            if (!kernel_net_lock()) {
+                SYS_RET(frame) = 0xFFFFFFFFu;
+            } else {
+                __asm__ __volatile__("sti");
+                int h = net_tcp_connect(req.dst_ip, req.dst_port, tmo);
+                __asm__ __volatile__("cli");
+                kernel_net_unlock();
+                SYS_RET(frame) = (h >= 0) ? (u32)h : 0xFFFFFFFFu;
+            }
+        } else {
+            task_set_errno(K_EFAULT);
+            SYS_RET(frame) = 0xFFFFFFFFu;
+        }
+    } else if (op == 6) {
+        struct user_tcp_req req;
+        if (copy_from_user(&req, SYS_ARG2(frame), sizeof(req)) &&
+            req.len <= 1400u &&
+            (!req.len || user_ptr_ok(req.buf_ptr, req.len))) {
+            u32 tmo = req.timeout_ms ? req.timeout_ms : 4000u;
+            if (tmo > 15000u) tmo = 15000u;
+            if (!kernel_net_lock()) {
+                SYS_RET(frame) = 0xFFFFFFFFu;
+            } else {
+                if (req.len)
+                    (void)copy_from_user(k_net_tx, req.buf_ptr, req.len);
+                __asm__ __volatile__("sti");
+                int n = net_tcp_send((int)req.handle, k_net_tx, req.len, tmo);
+                __asm__ __volatile__("cli");
+                kernel_net_unlock();
+                SYS_RET(frame) = (n >= 0) ? (u32)n : 0xFFFFFFFFu;
+            }
+        } else {
+            task_set_errno(K_EFAULT);
+            SYS_RET(frame) = 0xFFFFFFFFu;
+        }
+    } else if (op == 7) {
+        struct user_tcp_req req;
+        if (copy_from_user(&req, SYS_ARG2(frame), sizeof(req)) &&
+            req.len > 0u && req.len <= 1400u &&
+            user_ptr_writable(req.buf_ptr, req.len)) {
+            u32 tmo = req.timeout_ms ? req.timeout_ms : 4000u;
+            if (tmo > 15000u) tmo = 15000u;
+            if (!kernel_net_lock()) {
+                SYS_RET(frame) = 0xFFFFFFFFu;
+            } else {
+                __asm__ __volatile__("sti");
+                int n = net_tcp_recv((int)req.handle, k_net_rx, req.len, tmo);
+                __asm__ __volatile__("cli");
+                if (n < 0) {
+                    SYS_RET(frame) = 0xFFFFFFFFu;
+                } else if (n == 0) {
+                    SYS_RET(frame) = 0u;
+                } else {
+                    SYS_RET(frame) = copy_to_user(req.buf_ptr, k_net_rx, (u32)n)
+                                         ? (u32)n : 0xFFFFFFFFu;
+                }
+                kernel_net_unlock();
+            }
+        } else {
+            task_set_errno(K_EFAULT);
+            SYS_RET(frame) = 0xFFFFFFFFu;
+        }
+    } else if (op == 8) {
+        u32 handle = SYS_ARG2(frame);
+        if (!kernel_net_lock()) {
+            SYS_RET(frame) = 0xFFFFFFFFu;
+        } else {
+            __asm__ __volatile__("sti");
+            int r = net_tcp_close((int)handle);
+            __asm__ __volatile__("cli");
+            kernel_net_unlock();
+            SYS_RET(frame) = (r == 0) ? 0u : 0xFFFFFFFFu;
         }
     } else {
         SYS_RET(frame) = 0xFFFFFFFFu;

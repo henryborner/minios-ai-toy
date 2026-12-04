@@ -9,7 +9,21 @@ extern void kernel_net_idle(void);
 #define NET_ETH_ARP 0x0806u
 #define NET_ETH_IP  0x0800u
 #define NET_IP_ICMP 1u
+#define NET_IP_TCP  6u
 #define NET_IP_UDP  17u
+#define NET_DNS_DEFAULT 0x0A000203u /* 10.0.2.3 (QEMU SLIRP DNS) */
+#define NET_TCP_MAX     2u
+#define NET_TCP_RX_CAP  8192u
+#define TCP_FL_FIN      0x01u
+#define TCP_FL_SYN      0x02u
+#define TCP_FL_RST      0x04u
+#define TCP_FL_PSH      0x08u
+#define TCP_FL_ACK      0x10u
+#define TCP_ST_CLOSED      0u
+#define TCP_ST_SYN_SENT    1u
+#define TCP_ST_ESTABLISHED 2u
+#define TCP_ST_CLOSE_WAIT  3u
+#define TCP_ST_FIN_WAIT    4u
 
 #define NET_FRAME_MAX 1600u
 #define NET_ARP_SLOTS 8u
@@ -26,6 +40,30 @@ static unsigned char net_tx_buf[NET_FRAME_MAX];
 static unsigned char net_rx_buf[NET_FRAME_MAX];
 static unsigned char net_scratch[64];
 static unsigned char net_udp_buf[1408];
+static unsigned char net_tcp_tx[1460];
+static unsigned char net_dns_q[280];
+static unsigned char net_dns_r[512];
+
+struct net_tcp_conn {
+    unsigned char in_use;
+    unsigned char state;
+    unsigned char peer_fin;
+    unsigned char peer_rst;
+    unsigned char dst_mac[6];
+    unsigned short src_port;
+    unsigned short dst_port;
+    unsigned int dst_ip;
+    unsigned int snd_una;
+    unsigned int snd_nxt;
+    unsigned int rcv_nxt;
+    unsigned int rx_head;
+    unsigned int rx_tail;
+    unsigned int rx_cnt;
+    unsigned char rx_buf[NET_TCP_RX_CAP];
+};
+static struct net_tcp_conn net_tcps[NET_TCP_MAX];
+static unsigned short net_ephemeral_port = 49152u;
+static void net_tcp_handle(unsigned int src_ip, const unsigned char *tcp, unsigned int tcp_len);
 
 static unsigned int net_ip = 0x0A00020Fu;      /* 10.0.2.15 */
 static unsigned int net_gw = 0x0A000202u;      /* 10.0.2.2  */
@@ -275,6 +313,8 @@ static void net_handle_ip(const unsigned char *f, unsigned int len)
     if (frag != 0u) return;
     if (ip[9] == NET_IP_ICMP && net_rd32(ip + 16) == net_ip) {
         net_icmp_handle(f, net_rd32(ip + 12), ip, ihl, tot - ihl);
+    } else if (ip[9] == NET_IP_TCP && net_rd32(ip + 16) == net_ip) {
+        net_tcp_handle(net_rd32(ip + 12), ip + ihl, tot - ihl);
     }
 }
 
@@ -477,6 +517,441 @@ int net_udp_exchange(unsigned int dst_ip, unsigned short src_port, unsigned shor
     return -1;
 }
 
+
+static unsigned int net_tcp_cksum(unsigned int src_ip, unsigned int dst_ip,
+                                  const unsigned char *seg, unsigned int len)
+{
+    unsigned int sum = 0u;
+    unsigned int i = 0u;
+
+    sum += (src_ip >> 16) & 0xFFFFu;
+    sum += src_ip & 0xFFFFu;
+    sum += (dst_ip >> 16) & 0xFFFFu;
+    sum += dst_ip & 0xFFFFu;
+    sum += NET_IP_TCP;
+    sum += len & 0xFFFFu;
+    while (i + 1u < len) {
+        sum += ((unsigned int)seg[i] << 8) | (unsigned int)seg[i + 1u];
+        i += 2u;
+    }
+    if (i < len) {
+        sum += (unsigned int)seg[i] << 8;
+    }
+    while (sum >> 16) {
+        sum = (sum & 0xFFFFu) + (sum >> 16);
+    }
+    return (~sum) & 0xFFFFu;
+}
+
+static int net_tcp_send_seg(struct net_tcp_conn *c, unsigned int flags,
+                            unsigned int seq, const unsigned char *data,
+                            unsigned int dlen)
+{
+    unsigned int hdr_len = (flags & TCP_FL_SYN) ? 24u : 20u;
+    unsigned int win = (NET_TCP_RX_CAP > c->rx_cnt) ? (NET_TCP_RX_CAP - c->rx_cnt) : 0u;
+    unsigned int i;
+
+    if (dlen > 1400u) dlen = 1400u;
+    net_zero(net_tcp_tx, hdr_len);
+    net_wr16(net_tcp_tx + 0, (unsigned int)c->src_port);
+    net_wr16(net_tcp_tx + 2, (unsigned int)c->dst_port);
+    net_wr32(net_tcp_tx + 4, seq);
+    net_wr32(net_tcp_tx + 8, (flags & TCP_FL_ACK) ? c->rcv_nxt : 0u);
+    net_tcp_tx[12] = (unsigned char)((hdr_len / 4u) << 4);
+    net_tcp_tx[13] = (unsigned char)(flags & 0x3Fu);
+    net_wr16(net_tcp_tx + 14, win > 65535u ? 65535u : win);
+    if (flags & TCP_FL_SYN) {
+        /* MSS option = 1400 */
+        net_tcp_tx[20] = 2u;
+        net_tcp_tx[21] = 4u;
+        net_wr16(net_tcp_tx + 22, 1400u);
+    }
+    for (i = 0u; i < dlen; i++) {
+        net_tcp_tx[hdr_len + i] = data[i];
+    }
+    net_wr16(net_tcp_tx + 16,
+             net_tcp_cksum(net_ip, c->dst_ip, net_tcp_tx, hdr_len + dlen));
+    return net_emit_ip(c->dst_mac, net_ip, c->dst_ip, NET_IP_TCP,
+                       net_tcp_tx, hdr_len + dlen);
+}
+
+static void net_tcp_handle(unsigned int src_ip, const unsigned char *tcp, unsigned int tcp_len)
+{
+    unsigned int sport, dport, seq, ack, doff, flags, dlen, i;
+    const unsigned char *payload;
+    struct net_tcp_conn *c = (struct net_tcp_conn *)0;
+
+    if (tcp_len < 20u) return;
+    doff = ((unsigned int)(tcp[12] >> 4)) * 4u;
+    if (doff < 20u || doff > tcp_len) return;
+    sport = net_rd16(tcp + 0);
+    dport = net_rd16(tcp + 2);
+    seq = net_rd32(tcp + 4);
+    ack = net_rd32(tcp + 8);
+    flags = (unsigned int)tcp[13];
+    payload = tcp + doff;
+    dlen = tcp_len - doff;
+
+    for (i = 0u; i < NET_TCP_MAX; i++) {
+        if (net_tcps[i].in_use &&
+            net_tcps[i].dst_ip == src_ip &&
+            (unsigned int)net_tcps[i].dst_port == sport &&
+            (unsigned int)net_tcps[i].src_port == dport) {
+            c = &net_tcps[i];
+            break;
+        }
+    }
+    if (c == (struct net_tcp_conn *)0) return;
+
+    if (flags & TCP_FL_RST) {
+        c->peer_rst = 1u;
+        c->state = TCP_ST_CLOSED;
+        return;
+    }
+
+    if (c->state == TCP_ST_SYN_SENT) {
+        if ((flags & (TCP_FL_SYN | TCP_FL_ACK)) == (TCP_FL_SYN | TCP_FL_ACK) &&
+            ack == c->snd_nxt) {
+            c->snd_una = ack;
+            c->rcv_nxt = seq + 1u;
+            c->state = TCP_ST_ESTABLISHED;
+            (void)net_tcp_send_seg(c, TCP_FL_ACK, c->snd_nxt, (const unsigned char *)0, 0u);
+        }
+        return;
+    }
+
+    if (flags & TCP_FL_ACK) {
+        if ((int)(ack - c->snd_una) > 0 && (int)(c->snd_nxt - ack) >= 0) {
+            c->snd_una = ack;
+        }
+    }
+
+    if (c->state == TCP_ST_ESTABLISHED || c->state == TCP_ST_FIN_WAIT) {
+        int need_ack = 0;
+        if (dlen > 0u) {
+            if (seq == c->rcv_nxt) {
+                unsigned int space = NET_TCP_RX_CAP - c->rx_cnt;
+                unsigned int take = dlen < space ? dlen : space;
+                for (i = 0u; i < take; i++) {
+                    c->rx_buf[c->rx_head] = payload[i];
+                    c->rx_head = (c->rx_head + 1u) % NET_TCP_RX_CAP;
+                    c->rx_cnt++;
+                }
+                c->rcv_nxt += take;
+                need_ack = 1;
+            } else if ((int)(c->rcv_nxt - seq) > 0) {
+                unsigned int overlap = c->rcv_nxt - seq;
+                if (overlap < dlen) {
+                    unsigned int rem = dlen - overlap;
+                    unsigned int space = NET_TCP_RX_CAP - c->rx_cnt;
+                    unsigned int take = rem < space ? rem : space;
+                    for (i = 0u; i < take; i++) {
+                        c->rx_buf[c->rx_head] = payload[overlap + i];
+                        c->rx_head = (c->rx_head + 1u) % NET_TCP_RX_CAP;
+                        c->rx_cnt++;
+                    }
+                    c->rcv_nxt += take;
+                }
+                need_ack = 1;
+            } else {
+                need_ack = 1;
+            }
+        }
+        if ((flags & TCP_FL_FIN) && (seq + dlen) == c->rcv_nxt) {
+            c->rcv_nxt += 1u;
+            c->peer_fin = 1u;
+            if (c->state == TCP_ST_ESTABLISHED)
+                c->state = TCP_ST_CLOSE_WAIT;
+            else
+                c->state = TCP_ST_CLOSED;
+            need_ack = 1;
+        }
+        if (need_ack) {
+            (void)net_tcp_send_seg(c, TCP_FL_ACK, c->snd_nxt, (const unsigned char *)0, 0u);
+        }
+    }
+}
+
+int net_tcp_connect(unsigned int dst_ip, unsigned short dst_port, unsigned int timeout_ms)
+{
+    unsigned char mac[6];
+    unsigned int nh, arp_ms, t0, last_tx, wait_ticks, idle_spins, i;
+    int slot = -1;
+    struct net_tcp_conn *c;
+
+    if (net_present == 0u || dst_ip == 0u || dst_port == 0u) return -1;
+    for (i = 0u; i < NET_TCP_MAX; i++) {
+        if (!net_tcps[i].in_use) {
+            slot = (int)i;
+            break;
+        }
+    }
+    if (slot < 0) return -1;
+
+    nh = net_next_hop(dst_ip);
+    arp_ms = (timeout_ms > 0u && timeout_ms < 1000u) ? timeout_ms : 1000u;
+    if (!net_arp_resolve(nh, arp_ms, mac)) return -1;
+
+    c = &net_tcps[slot];
+    net_zero((unsigned char *)c, (unsigned int)sizeof(*c));
+    c->in_use = 1u;
+    c->state = TCP_ST_SYN_SENT;
+    c->dst_ip = dst_ip;
+    c->dst_port = dst_port;
+    net_mac_copy(c->dst_mac, mac);
+    net_ephemeral_port++;
+    if (net_ephemeral_port < 49152u) net_ephemeral_port = 49152u;
+    c->src_port = net_ephemeral_port;
+    c->snd_una = (kernel_ticks() << 16) ^ ((unsigned int)c->src_port * 2654435761u);
+    c->snd_nxt = c->snd_una + 1u;
+
+    (void)net_tcp_send_seg(c, TCP_FL_SYN, c->snd_una, (const unsigned char *)0, 0u);
+    t0 = kernel_ticks();
+    last_tx = t0;
+    wait_ticks = net_ms_to_ticks(timeout_ms ? timeout_ms : 4000u);
+    idle_spins = 0u;
+
+    while ((kernel_ticks() - t0) < wait_ticks) {
+        unsigned int len = (unsigned int)e1000_recv(net_rx_buf, NET_FRAME_MAX);
+        if (len > 0u) {
+            idle_spins = 0u;
+            net_dispatch(net_rx_buf, len);
+            if (c->state == TCP_ST_ESTABLISHED)
+                return slot;
+            if (c->peer_rst) {
+                c->in_use = 0u;
+                return -1;
+            }
+            continue;
+        }
+        if ((kernel_ticks() - last_tx) >= 50u) {
+            last_tx = kernel_ticks();
+            (void)net_tcp_send_seg(c, TCP_FL_SYN, c->snd_una, (const unsigned char *)0, 0u);
+        }
+        idle_spins++;
+        if (idle_spins >= 64u) {
+            idle_spins = 0u;
+            kernel_net_idle();
+        }
+    }
+    c->in_use = 0u;
+    return -1;
+}
+
+int net_tcp_send(int handle, const unsigned char *data, unsigned int len, unsigned int timeout_ms)
+{
+    struct net_tcp_conn *c;
+    unsigned int sent = 0u;
+    unsigned int wait_ticks = net_ms_to_ticks(timeout_ms ? timeout_ms : 4000u);
+
+    if (handle < 0 || (unsigned int)handle >= NET_TCP_MAX) return -1;
+    c = &net_tcps[handle];
+    if (!c->in_use || c->peer_rst || c->state != TCP_ST_ESTABLISHED) return -1;
+
+    while (sent < len) {
+        unsigned int chunk = len - sent;
+        unsigned int seg_seq, target_seq, t0, last_tx, idle_spins;
+        if (chunk > 1360u) chunk = 1360u;
+        seg_seq = c->snd_nxt;
+        target_seq = seg_seq + chunk;
+        c->snd_nxt = target_seq;
+        (void)net_tcp_send_seg(c, TCP_FL_PSH | TCP_FL_ACK, seg_seq, data + sent, chunk);
+        t0 = kernel_ticks();
+        last_tx = t0;
+        idle_spins = 0u;
+        while ((int)(target_seq - c->snd_una) > 0) {
+            unsigned int rlen;
+            if (c->peer_rst || (kernel_ticks() - t0) >= wait_ticks)
+                return -1;
+            rlen = (unsigned int)e1000_recv(net_rx_buf, NET_FRAME_MAX);
+            if (rlen > 0u) {
+                idle_spins = 0u;
+                net_dispatch(net_rx_buf, rlen);
+                continue;
+            }
+            if ((kernel_ticks() - last_tx) >= 40u) {
+                last_tx = kernel_ticks();
+                (void)net_tcp_send_seg(c, TCP_FL_PSH | TCP_FL_ACK, seg_seq, data + sent, chunk);
+            }
+            idle_spins++;
+            if (idle_spins >= 64u) {
+                idle_spins = 0u;
+                kernel_net_idle();
+            }
+        }
+        sent += chunk;
+    }
+    return (int)sent;
+}
+
+int net_tcp_recv(int handle, unsigned char *out, unsigned int max_len, unsigned int timeout_ms)
+{
+    struct net_tcp_conn *c;
+    unsigned int t0, wait_ticks, idle_spins, n, i;
+
+    if (handle < 0 || (unsigned int)handle >= NET_TCP_MAX || max_len == 0u) return -1;
+    c = &net_tcps[handle];
+    if (!c->in_use) return -1;
+
+    t0 = kernel_ticks();
+    wait_ticks = net_ms_to_ticks(timeout_ms ? timeout_ms : 4000u);
+    idle_spins = 0u;
+
+    while (c->rx_cnt == 0u) {
+        unsigned int rlen;
+        if (c->peer_fin) return 0;
+        if (c->peer_rst) return -1;
+        if ((kernel_ticks() - t0) >= wait_ticks) return -1;
+        rlen = (unsigned int)e1000_recv(net_rx_buf, NET_FRAME_MAX);
+        if (rlen > 0u) {
+            idle_spins = 0u;
+            net_dispatch(net_rx_buf, rlen);
+            continue;
+        }
+        idle_spins++;
+        if (idle_spins >= 64u) {
+            idle_spins = 0u;
+            kernel_net_idle();
+        }
+    }
+
+    n = c->rx_cnt < max_len ? c->rx_cnt : max_len;
+    for (i = 0u; i < n; i++) {
+        out[i] = c->rx_buf[c->rx_tail];
+        c->rx_tail = (c->rx_tail + 1u) % NET_TCP_RX_CAP;
+        c->rx_cnt--;
+    }
+    return (int)n;
+}
+
+int net_tcp_close(int handle)
+{
+    struct net_tcp_conn *c;
+    unsigned int t0, idle_spins;
+
+    if (handle < 0 || (unsigned int)handle >= NET_TCP_MAX) return -1;
+    c = &net_tcps[handle];
+    if (!c->in_use) return 0;
+
+    if (!c->peer_rst && (c->state == TCP_ST_ESTABLISHED || c->state == TCP_ST_CLOSE_WAIT)) {
+        unsigned int fin_seq = c->snd_nxt;
+        c->snd_nxt += 1u;
+        c->state = TCP_ST_FIN_WAIT;
+        (void)net_tcp_send_seg(c, TCP_FL_FIN | TCP_FL_ACK, fin_seq, (const unsigned char *)0, 0u);
+        t0 = kernel_ticks();
+        idle_spins = 0u;
+        while ((kernel_ticks() - t0) < 15u && c->state != TCP_ST_CLOSED && !c->peer_rst) {
+            unsigned int rlen = (unsigned int)e1000_recv(net_rx_buf, NET_FRAME_MAX);
+            if (rlen > 0u) {
+                idle_spins = 0u;
+                net_dispatch(net_rx_buf, rlen);
+                continue;
+            }
+            idle_spins++;
+            if (idle_spins >= 64u) {
+                idle_spins = 0u;
+                kernel_net_idle();
+            }
+        }
+    }
+    c->in_use = 0u;
+    c->state = TCP_ST_CLOSED;
+    return 0;
+}
+
+static int net_dns_skip_name(const unsigned char *buf, unsigned int len, unsigned int off)
+{
+    unsigned int steps = 0u;
+    while (off < len && steps < 128u) {
+        unsigned char b = buf[off];
+        if (b == 0u) return (int)(off + 1u);
+        if ((b & 0xC0u) == 0xC0u) {
+            if (off + 1u >= len) return -1;
+            return (int)(off + 2u);
+        }
+        off += 1u + (unsigned int)b;
+        steps++;
+    }
+    return -1;
+}
+
+int net_dns_resolve(const char *host, unsigned int dns_ip, unsigned short dns_port,
+                    unsigned int timeout_ms, unsigned int *out_ip)
+{
+    unsigned int id, pos, label_start, label_len, qdcount, ancount, i;
+    unsigned short sport;
+    int rlen, off;
+    const char *p;
+
+    if (!host || !host[0] || !out_ip || net_present == 0u) return -1;
+    if (dns_ip == 0u) dns_ip = NET_DNS_DEFAULT;
+    if (dns_port == 0u) dns_port = 53u;
+
+    id = (kernel_ticks() ^ 0x5A3Cu) & 0xFFFFu;
+    if (id == 0u) id = 1u;
+    net_zero(net_dns_q, 12u);
+    net_wr16(net_dns_q + 0, id);
+    net_wr16(net_dns_q + 2, 0x0100u);
+    net_wr16(net_dns_q + 4, 1u);
+
+    pos = 12u;
+    p = host;
+    while (*p) {
+        if (*p == '.') { p++; continue; }
+        label_start = pos++;
+        label_len = 0u;
+        while (*p && *p != '.') {
+            if (pos >= 256u || label_len >= 63u) return -1;
+            net_dns_q[pos++] = (unsigned char)*p++;
+            label_len++;
+        }
+        net_dns_q[label_start] = (unsigned char)label_len;
+    }
+    if (pos + 5u > sizeof(net_dns_q)) return -1;
+    net_dns_q[pos++] = 0u;
+    net_wr16(net_dns_q + pos, 1u);
+    pos += 2u;
+    net_wr16(net_dns_q + pos, 1u);
+    pos += 2u;
+
+    net_ephemeral_port++;
+    if (net_ephemeral_port < 49152u) net_ephemeral_port = 49152u;
+    sport = net_ephemeral_port;
+
+    rlen = net_udp_exchange(dns_ip, sport, dns_port, net_dns_q, pos,
+                            net_dns_r, (unsigned int)sizeof(net_dns_r),
+                            timeout_ms ? timeout_ms : 3000u);
+    if (rlen < 12) return -1;
+    if (net_rd16(net_dns_r + 0) != id) return -1;
+    if ((net_dns_r[2] & 0x80u) == 0u) return -1;
+    if ((net_dns_r[3] & 0x0Fu) != 0u) return -1;
+
+    qdcount = net_rd16(net_dns_r + 4);
+    ancount = net_rd16(net_dns_r + 6);
+    off = 12;
+    for (i = 0u; i < qdcount; i++) {
+        off = net_dns_skip_name(net_dns_r, (unsigned int)rlen, (unsigned int)off);
+        if (off < 0 || (unsigned int)off + 4u > (unsigned int)rlen) return -1;
+        off += 4;
+    }
+    for (i = 0u; i < ancount; i++) {
+        unsigned int rtype, rclass, rdlen;
+        off = net_dns_skip_name(net_dns_r, (unsigned int)rlen, (unsigned int)off);
+        if (off < 0 || (unsigned int)off + 10u > (unsigned int)rlen) return -1;
+        rtype = net_rd16(net_dns_r + off);
+        rclass = net_rd16(net_dns_r + off + 2);
+        rdlen = net_rd16(net_dns_r + off + 8);
+        off += 10;
+        if ((unsigned int)off + rdlen > (unsigned int)rlen) return -1;
+        if (rtype == 1u && rclass == 1u && rdlen == 4u) {
+            *out_ip = net_rd32(net_dns_r + off);
+            return 0;
+        }
+        off += (int)rdlen;
+    }
+    return -1;
+}
+
 void net_init(void)
 {
     net_ip = 0x0A00020Fu;
@@ -486,6 +961,7 @@ void net_init(void)
     net_ping_seq = 0u;
     net_arp_rr = 0u;
     net_zero((unsigned char *)net_arp_tab, (unsigned int)sizeof(net_arp_tab));
+    net_zero((unsigned char *)net_tcps, (unsigned int)sizeof(net_tcps));
     net_present = e1000_present() ? 1u : 0u;
     net_link = e1000_link_up() ? 1u : 0u;
     e1000_get_mac(net_mac);
