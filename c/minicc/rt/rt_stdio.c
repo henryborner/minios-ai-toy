@@ -740,7 +740,10 @@ ssize_t read(int fd, void *buf, size_t count) {
         return -1;
     if (count > 0xFFFFu)
         count = 0xFFFFu;
-    return (ssize_t)sys_read(fd - RT_FD_BASE, buf, (uint32_t)count);
+    int rr = sys_read(fd - RT_FD_BASE, buf, (uint32_t)count);
+    if (rr < 0)
+        rt_sync_errno(EBADF);
+    return (ssize_t)rr;
 }
 
 ssize_t write(int fd, const void *buf, size_t count) {
@@ -755,7 +758,10 @@ ssize_t write(int fd, const void *buf, size_t count) {
         return -1;
     if (count > 0xFFFFu)
         count = 0xFFFFu;
-    return (ssize_t)sys_write(fd - RT_FD_BASE, buf, (uint32_t)count);
+    int wr = sys_write(fd - RT_FD_BASE, buf, (uint32_t)count);
+    if (wr < 0)
+        rt_sync_errno(EIO);
+    return (ssize_t)wr;
 }
 
 off_t lseek(int fd, off_t offset, int whence) {
@@ -770,7 +776,11 @@ int unlink(const char *path) {
     rt_norm_path(path, name, sizeof(name));
     if (!name[0])
         return -1;
-    return sys_unlink(name) < 0 ? -1 : 0;
+    if (sys_unlink(name) < 0) {
+        rt_sync_errno(ENOENT);
+        return -1;
+    }
+    return 0;
 }
 
 /* ------------------------------------------------------------------------- */

@@ -46,7 +46,13 @@ static inline int vfs_resolve_mount_index(const char *path) {
             return 1 + (int)(c - 'D');
         if (c == 'C')
             return 0;
+        /* A real drive letter that is not mounted.  Returning 0 here used to
+         * route A:, B: and H:..Z: into the RAMFS mount, so mkdir("H:/X")
+         * reported EROFS instead of ENODEV and rename("H:/A","C:/B") looked
+         * like a same-mount rename. */
+        return -1;
     }
+    /* No drive letter at all: RAMFS, as before. */
     return 0;
 }
 

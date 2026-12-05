@@ -57,6 +57,7 @@ struct net_tcp_conn {
     unsigned int snd_una;
     unsigned int snd_nxt;
     unsigned int rcv_nxt;
+    unsigned int last_win;
     unsigned int rx_head;
     unsigned int rx_tail;
     unsigned int rx_cnt;
@@ -561,6 +562,9 @@ static int net_tcp_send_seg(struct net_tcp_conn *c, unsigned int flags,
     net_tcp_tx[12] = (unsigned char)((hdr_len / 4u) << 4);
     net_tcp_tx[13] = (unsigned char)(flags & 0x3Fu);
     net_wr16(net_tcp_tx + 14, win > 65535u ? 65535u : win);
+    /* Remember what the peer was last told, so net_tcp_recv() can notice when
+     * the window has opened far enough to be worth a Window Update. */
+    c->last_win = (win > 65535u) ? 65535u : win;
     if (flags & TCP_FL_SYN) {
         /* MSS option = 1400 */
         net_tcp_tx[20] = 2u;
@@ -625,6 +629,10 @@ static void net_tcp_handle(unsigned int src_ip, const unsigned char *tcp, unsign
         if ((int)(ack - c->snd_una) > 0 && (int)(c->snd_nxt - ack) >= 0) {
             c->snd_una = ack;
         }
+        /* Our FIN carries a sequence number like any other byte, so an ACK
+         * that reaches snd_nxt finishes the close. */
+        if (c->state == TCP_ST_FIN_WAIT && (int)(c->snd_una - c->snd_nxt) >= 0)
+            c->state = TCP_ST_CLOSED;
     }
 
     if (c->state == TCP_ST_ESTABLISHED || c->state == TCP_ST_FIN_WAIT) {
@@ -762,8 +770,17 @@ int net_tcp_send(int handle, const unsigned char *data, unsigned int len, unsign
         idle_spins = 0u;
         while ((int)(target_seq - c->snd_una) > 0) {
             unsigned int rlen;
-            if (c->peer_rst || (kernel_ticks() - t0) >= wait_ticks)
+            if (c->peer_rst || (kernel_ticks() - t0) >= wait_ticks) {
+                /* Give the sequence space back.  snd_nxt was advanced so the
+                 * peer could acknowledge this segment, but if the wait failed
+                 * nothing is known to have been delivered; leaving snd_nxt
+                 * ahead of snd_una would put a permanent hole in the stream
+                 * and every later segment would be rejected as out of order.
+                 * If the data did arrive and only the ACK was lost, resending
+                 * it is exactly what TCP expects. */
+                c->snd_nxt = c->snd_una;
                 return -1;
+            }
             rlen = (unsigned int)e1000_recv(net_rx_buf, NET_FRAME_MAX);
             if (rlen > 0u) {
                 idle_spins = 0u;
@@ -822,6 +839,20 @@ int net_tcp_recv(int handle, unsigned char *out, unsigned int max_len, unsigned 
         c->rx_tail = (c->rx_tail + 1u) % NET_TCP_RX_CAP;
         c->rx_cnt--;
     }
+
+    /* Window update.  Every segment we send carries the free space, but the
+     * only thing that makes us send one is data arriving - so a peer that
+     * filled this 8 KiB ring keeps being told win=0 and waits for its
+     * zero-window persist timer before sending again.  Now that the
+     * application has drained some of it, tell the peer once the window has
+     * opened by more than an MSS (the usual threshold, to avoid an ACK per
+     * read()). */
+    if (!c->peer_rst && c->state != TCP_ST_CLOSED && c->state != TCP_ST_SYN_SENT) {
+        unsigned int free_now = NET_TCP_RX_CAP - c->rx_cnt;
+        if (free_now > c->last_win && (free_now - c->last_win) >= 1360u)
+            (void)net_tcp_send_seg(c, TCP_FL_ACK, c->snd_nxt,
+                                   (const unsigned char *)0, 0u);
+    }
     return (int)n;
 }
 
@@ -835,13 +866,19 @@ int net_tcp_close(int handle)
     if (!c->in_use) return 0;
 
     if (!c->peer_rst && (c->state == TCP_ST_ESTABLISHED || c->state == TCP_ST_CLOSE_WAIT)) {
+        /* Coming from CLOSE_WAIT means the peer's FIN already arrived: this is
+         * LAST_ACK, and the close completes when *our* FIN is acknowledged.
+         * Waiting for a second FIN (as the old code did, by waiting for
+         * TCP_ST_CLOSED) could never happen there - the peer only sends a
+         * plain ACK - so every such close sat out the full 15-tick timeout. */
         unsigned int fin_seq = c->snd_nxt;
         c->snd_nxt += 1u;
         c->state = TCP_ST_FIN_WAIT;
         (void)net_tcp_send_seg(c, TCP_FL_FIN | TCP_FL_ACK, fin_seq, (const unsigned char *)0, 0u);
         t0 = kernel_ticks();
         idle_spins = 0u;
-        while ((kernel_ticks() - t0) < 15u && c->state != TCP_ST_CLOSED && !c->peer_rst) {
+        while ((kernel_ticks() - t0) < 15u && !c->peer_rst &&
+               (int)(c->snd_una - (fin_seq + 1u)) < 0) {
             unsigned int rlen = (unsigned int)e1000_recv(net_rx_buf, NET_FRAME_MAX);
             if (rlen > 0u) {
                 idle_spins = 0u;
@@ -881,6 +918,15 @@ void net_tcp_release_owner(unsigned int pid)
     if (pid == 0u) return;
     for (i = 0u; i < NET_TCP_MAX; i++) {
         if (net_tcps[i].in_use && net_tcps[i].owner_pid == pid) {
+            /* Tell the peer before dropping the state, otherwise it keeps a
+             * half-open connection until its own keepalive gives up. */
+            if (!net_tcps[i].peer_rst &&
+                (net_tcps[i].state == TCP_ST_ESTABLISHED ||
+                 net_tcps[i].state == TCP_ST_CLOSE_WAIT ||
+                 net_tcps[i].state == TCP_ST_FIN_WAIT))
+                (void)net_tcp_send_seg(&net_tcps[i], TCP_FL_RST | TCP_FL_ACK,
+                                       net_tcps[i].snd_nxt,
+                                       (const unsigned char *)0, 0u);
             net_tcps[i].in_use = 0u;
             net_tcps[i].owner_pid = 0u;
             net_tcps[i].state = TCP_ST_CLOSED;

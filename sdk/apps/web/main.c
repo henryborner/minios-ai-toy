@@ -567,8 +567,12 @@ static int decode_chunked_inplace(char *buf, int len)
     while (r < len) {
         while (r < len && (buf[r] == '\r' || buf[r] == '\n' || buf[r] == ' '))
             r++;
-        int csz = 0;
+        /* Unsigned, and bounded by digit count: a signed accumulator shifts
+         * into the sign bit after seven hex digits, which a long chunk-size
+         * line would turn negative and then "clamp" to a nonsense length. */
+        unsigned int csz = 0u;
         int any = 0;
+        int digits = 0;
         while (r < len) {
             char c = buf[r];
             int d = -1;
@@ -576,15 +580,17 @@ static int decode_chunked_inplace(char *buf, int len)
             else if (c >= 'a' && c <= 'f') d = 10 + (c - 'a');
             else if (c >= 'A' && c <= 'F') d = 10 + (c - 'A');
             else break;
-            csz = (csz << 4) | d;
+            if (++digits > 8)
+                return w; /* not a chunk size we will ever accept */
+            csz = (csz << 4) | (unsigned int)d;
             any = 1;
             r++;
         }
         if (!any) break;
         while (r < len && buf[r] != '\n') r++;
         if (r < len && buf[r] == '\n') r++;
-        if (csz <= 0) break;
-        if (csz > len - r) csz = len - r;
+        if (csz == 0u) break;
+        if (csz > (unsigned int)(len - r)) csz = (unsigned int)(len - r);
         if (w != r) memmove(buf + w, buf + r, (size_t)csz);
         w += csz;
         r += csz;
@@ -657,9 +663,23 @@ static int fetch_http_once(const char *url, char *redir_out, size_t redir_cap)
         return -1;
     }
 
-    req_len = snprintf(g_http_req, sizeof(g_http_req),
-                       "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nUser-Agent: MiniOS-Web/2.0\r\n\r\n",
-                       path, host);
+    /* Host must carry the port when it is not the default, or a virtual host
+     * reached on :8080 is told to look up the wrong name. */
+    if (port == 80u)
+        req_len = snprintf(g_http_req, sizeof(g_http_req),
+                           "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n"
+                           "User-Agent: MiniOS-Web/2.0\r\n\r\n",
+                           path, host);
+    else
+        req_len = snprintf(g_http_req, sizeof(g_http_req),
+                           "GET %s HTTP/1.1\r\nHost: %s:%u\r\nConnection: close\r\n"
+                           "User-Agent: MiniOS-Web/2.0\r\n\r\n",
+                           path, host, (unsigned)port);
+    if (req_len < 0 || (size_t)req_len >= sizeof(g_http_req)) {
+        (void)sys_net3(MINIOS_NET_OP_TCP_CLOSE, h, 0u);
+        strcpy(g_status, "Request too long");
+        return -1;
+    }
     memset(&req, 0, sizeof(req));
     req.handle = (uint16_t)h;
     req.buf_ptr = (uint32_t)g_http_req;
@@ -704,7 +724,8 @@ static int fetch_http_once(const char *url, char *redir_out, size_t redir_cap)
     }
     sline[sl] = '\0';
 
-    if (strstr(sline, " 301") || strstr(sline, " 302")) {
+    if (strstr(sline, " 301") || strstr(sline, " 302") || strstr(sline, " 303") ||
+        strstr(sline, " 307") || strstr(sline, " 308")) {
         const char *lp = g_raw;
         while (lp < g_raw + hend) {
             if (ci_starts(lp, "Location:")) {
@@ -788,6 +809,15 @@ static void load_url(const char *url, int view_w, int push_hist)
             }
             if (rc == 1 && redir[0]) {
                 resolve_href(redir, cur, sizeof(cur));
+                if (ci_starts(cur, "https://")) {
+                    /* This build speaks plain HTTP only.  Say so, instead of
+                     * handing the https:// URL to the parser as if the scheme
+                     * were a host name and reporting "Bad URL". */
+                    snprintf(g_status, sizeof(g_status),
+                             "https not supported: %.180s", cur);
+                    ok = -1;
+                    break;
+                }
                 snprintf(g_cur_url, sizeof(g_cur_url), "%s", cur);
                 snprintf(g_url_bar, sizeof(g_url_bar), "%s", cur);
                 continue;
@@ -971,7 +1001,11 @@ int main(int argc, char **argv)
             if (ln->link_idx >= 0 && ln->link_idx < g_nlinks) {
                 int lw = (int)strlen(ln->text) * UI_CHAR_W;
                 if (lw < 24) lw = 24;
-                int hit = ui_hit(ui.mx, ui.my, rx, ry, lw, LINE_H);
+                /* Hyperlink hit-testing is done by hand here, so it needs the
+                 * same gate ui_kit's widgets apply: with a dropdown or modal
+                 * open, a click belongs to that, not to the page underneath. */
+                int can_click = ui_ctx_can_interact(&ui, 0);
+                int hit = can_click && ui_hit(ui.mx, ui.my, rx, ry, lw, LINE_H);
                 if (hit) {
                     new_hov = ln->link_idx;
                     fg = 0x012563EBu;
@@ -1057,7 +1091,6 @@ int main(int argc, char **argv)
         }
 
         ui_ctx_end_frame(&ui);
-        minios_canvas_present();
     }
 
     minios_canvas_close();

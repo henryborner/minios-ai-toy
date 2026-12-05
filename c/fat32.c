@@ -1514,11 +1514,16 @@ int fat32_open(const char *path, unsigned int flags, struct fat32_file *out) {
 }
 
 int fat32_read(struct fat32_file *f, unsigned char *buf, unsigned int len) {
-    if (!f || f->vol >= FAT32_MAX_VOLS)
+    f32_errno = 0;
+    if (!f || f->vol >= FAT32_MAX_VOLS) {
+        f32_errno = F32_EINVAL;
         return -1;
+    }
     cur_vol = &f32_vols[f->vol];
-    if (!f32.mounted || !buf)
+    if (!f32.mounted || !buf) {
+        if (!f32_errno) f32_errno = f32.mounted ? F32_EINVAL : F32_ENODEV;
         return -1;
+    }
     if (f->offset >= f->size || len == 0u)
         return 0;
     u32 rem = f->size - f->offset;
@@ -1543,7 +1548,7 @@ int fat32_read(struct fat32_file *f, unsigned char *buf, unsigned int len) {
             u32 lba = clus_to_lba(clus) + sec_in_clus;
             if (!sec_sync_range(lba, nsec, 0) ||
                 !blk_dev_read_sectors(f32.blk_idx, lba, nsec, buf + done))
-                return done ? (int)done : -1;
+                return done ? (int)done : (f32_errno = F32_EIO, -1);
             u32 bytes = nsec << 9;
             f->offset += bytes;
             done += bytes;
@@ -1551,7 +1556,7 @@ int fat32_read(struct fat32_file *f, unsigned char *buf, unsigned int len) {
         }
         const u8 *sec = sec_read(clus_to_lba(clus) + sec_in_clus);
         if (!sec)
-            return done ? (int)done : -1;
+            return done ? (int)done : (f32_errno = F32_EIO, -1);
 
         u32 chunk = 512u - in_sec;
         if (chunk > rem - done)
@@ -1564,11 +1569,16 @@ int fat32_read(struct fat32_file *f, unsigned char *buf, unsigned int len) {
 }
 
 int fat32_write(struct fat32_file *f, const unsigned char *buf, unsigned int len) {
-    if (!f || f->vol >= FAT32_MAX_VOLS || !f->writable)
+    f32_errno = 0;
+    if (!f || f->vol >= FAT32_MAX_VOLS || !f->writable) {
+        f32_errno = F32_EINVAL;
         return -1;
+    }
     cur_vol = &f32_vols[f->vol];
-    if (!f32.mounted || !buf)
+    if (!f32.mounted || !buf) {
+        if (!f32_errno) f32_errno = f32.mounted ? F32_EINVAL : F32_ENODEV;
         return -1;
+    }
     if (f->append)
         f->offset = f->size;
     if (len == 0u)

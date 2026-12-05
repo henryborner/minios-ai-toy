@@ -245,6 +245,8 @@ static int cmd_ip(const char *ip_s, const char *gw_s, const char *mask_s, int ha
     return 0;
 }
 
+static int hdr_says_chunked(const char *hdr, int hend);
+
 static int resolve_host(const char *host, uint32_t dns_ip, uint16_t dns_port, uint32_t *out_ip)
 {
     struct minios_dns_req req;
@@ -424,6 +426,8 @@ static int cmd_get(const char *url, const char *out_path)
         }
     }
 
+    int werr = 0;      /* a short fwrite means the body on disk is incomplete */
+    int fatal = 0;     /* stream we cannot represent (header too large, chunked) */
     for (;;) {
         uint32_t n;
         memset(&req, 0, sizeof(req));
@@ -446,8 +450,14 @@ static int cmd_get(const char *url, const char *out_path)
         if (!hdr_done) {
             int copy_n = (int)n;
             int hend;
-            if (hdr_len + copy_n > (int)sizeof(g_http_hdr))
-                copy_n = (int)sizeof(g_http_hdr) - hdr_len;
+            if (hdr_len + copy_n >= (int)sizeof(g_http_hdr)) {
+                /* The response header does not fit: we cannot know where the
+                 * body starts, so saying "saved N bytes" would be a lie. */
+                printf("net get: response header larger than %u bytes\n",
+                       (unsigned)sizeof(g_http_hdr));
+                fatal = 1;
+                break;
+            }
             memcpy(g_http_hdr + hdr_len, g_http_rx, (size_t)copy_n);
             hdr_len += copy_n;
             hend = find_header_end(g_http_hdr, hdr_len);
@@ -457,11 +467,17 @@ static int cmd_get(const char *url, const char *out_path)
                 while (slen < hend && g_http_hdr[slen] != '\r' && g_http_hdr[slen] != '\n')
                     slen++;
                 printf("HTTP: %.*s\n", slen, g_http_hdr);
+                if (hdr_says_chunked(g_http_hdr, hend)) {
+                    printf("net get: Transfer-Encoding: chunked is not supported\n");
+                    fatal = 1;
+                    break;
+                }
                 hdr_done = 1;
                 extra = hdr_len - hend;
                 if (extra > 0) {
                     if (fp) {
-                        fwrite(g_http_hdr + hend, 1, (size_t)extra, fp);
+                        if (fwrite(g_http_hdr + hend, 1, (size_t)extra, fp) != (size_t)extra)
+                            werr = 1;
                     } else {
                         int k;
                         for (k = 0; k < extra && printed < 2048u; k++, printed++)
@@ -472,7 +488,8 @@ static int cmd_get(const char *url, const char *out_path)
                 if ((int)n > copy_n) {
                     int rem = (int)n - copy_n;
                     if (fp) {
-                        fwrite(g_http_rx + copy_n, 1, (size_t)rem, fp);
+                        if (fwrite(g_http_rx + copy_n, 1, (size_t)rem, fp) != (size_t)rem)
+                            werr = 1;
                     } else {
                         int k;
                         for (k = 0; k < rem && printed < 2048u; k++, printed++)
@@ -483,7 +500,8 @@ static int cmd_get(const char *url, const char *out_path)
             }
         } else {
             if (fp) {
-                fwrite(g_http_rx, 1, (size_t)n, fp);
+                if (fwrite(g_http_rx, 1, (size_t)n, fp) != (size_t)n)
+                    werr = 1;
             } else {
                 uint32_t k;
                 for (k = 0u; k < n && printed < 2048u; k++, printed++)
@@ -496,11 +514,39 @@ static int cmd_get(const char *url, const char *out_path)
     (void)sys_net3(MINIOS_NET_OP_TCP_CLOSE, h, 0u);
     if (fp) {
         fclose(fp);
-        printf("Saved %u bytes -> %s\n", (unsigned)body_bytes, out_path);
+        if (fatal) {
+            printf("net get: aborted, %u bytes written to %s are incomplete\n",
+                   (unsigned)body_bytes, out_path);
+        } else if (werr) {
+            printf("net get: write failed after %u bytes (disk full?)\n",
+                   (unsigned)body_bytes);
+        } else {
+            printf("Saved %u bytes -> %s\n", (unsigned)body_bytes, out_path);
+        }
     } else {
         printf("\n[%u bytes received]\n", (unsigned)body_bytes);
     }
+    if (fatal || werr)
+        return 1;
     return hdr_done ? 0 : 1;
+}
+
+static int hdr_says_chunked(const char *hdr, int hend)
+{
+    int i;
+    for (i = 0; i + 17 < hend; i++) {
+        if ((hdr[i] == 'T' || hdr[i] == 't') &&
+            strncmp(hdr + i, "Transfer-Encoding:", 18) == 0) {
+            int j = i + 18;
+            while (j < hend && hdr[j] != '\r' && hdr[j] != '\n') {
+                if ((hdr[j] == 'c' || hdr[j] == 'C') &&
+                    strncmp(hdr + j, "chunked", 7) == 0)
+                    return 1;
+                j++;
+            }
+        }
+    }
+    return 0;
 }
 
 static void usage(void)

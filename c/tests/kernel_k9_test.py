@@ -112,6 +112,12 @@ int main(void) {
         fail("erofs", minios_last_errno(), EROFS);
         errs++;
     }
+    /* A drive letter that is not mounted must be ENODEV, not a silent trip
+     * through the C: RAMFS mount (which used to report EROFS here). */
+    if (minios_mkdir("H:/NOPE") == 0 || minios_last_errno() != ENODEV) {
+        fail("enodev_mount", minios_last_errno(), ENODEV);
+        errs++;
+    }
 
     /* 6. Cross-volume SYS_RENAME -> EXDEV */
     uint32_t rret;

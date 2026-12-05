@@ -7074,6 +7074,10 @@ static int fd_open(const char *name) {
         return -1;
     }
     int mi = vfs_resolve_mount_index(kpath);
+    if (mi < 0) {
+        task_set_errno(K_ENODEV);
+        return -1;
+    }
     const struct vfs_mount *mnt = &vfs_mounts[mi];
     struct fd_entry *e = &tasks[current_task].fds[f];
     memset(e, 0, sizeof(*e));
@@ -7095,6 +7099,10 @@ static int fd_open_ex(const char *name, u32 flags) {
         return -1;
     }
     int mi = vfs_resolve_mount_index(kpath);
+    if (mi < 0) {
+        task_set_errno(K_ENODEV);
+        return -1;
+    }
     const struct vfs_mount *mnt = &vfs_mounts[mi];
     struct fd_entry *e = &tasks[current_task].fds[f];
     memset(e, 0, sizeof(*e));
@@ -7517,12 +7525,14 @@ static int vfs_fat32_open_common(const char *kpath, unsigned int flags, struct f
     __asm__ __volatile__("sti");
     int locked = kernel_ata_lock();
     int rc = locked ? fat32_open(kpath, flags, &tmp) : -1;
+    int fe = 0;
+    if (locked && rc != 0)
+        fe = fat32_last_errno(); /* still inside the lock */
     if (locked)
         kernel_ata_unlock();
     __asm__ __volatile__("cli");
     if (rc != 0) {
-        int fe = fat32_last_errno();
-        task_set_errno(fe ? fe : K_ENOENT);
+        task_set_errno(locked ? (fe ? fe : K_ENOENT) : K_EBUSY);
         return -1;
     }
     e->kind = 2;
@@ -7551,13 +7561,17 @@ static int vfs_fat32_read(struct fd_entry *f, unsigned char *buf, unsigned int l
     __asm__ __volatile__("sti");
     if (!kernel_ata_lock()) {
         __asm__ __volatile__("cli");
+        task_set_errno(K_EBUSY);
         return -1;
     }
     int r = fat32_read(&f->fat, buf, len);
+    int fe = (r < 0) ? fat32_last_errno() : 0; /* still inside the lock */
     f->offset = f->fat.offset;
     f->size = f->fat.size;
     kernel_ata_unlock();
     __asm__ __volatile__("cli");
+    if (r < 0)
+        task_set_errno(fe ? fe : K_EIO);
     return r;
 }
 
@@ -7565,13 +7579,17 @@ static int vfs_fat32_write(struct fd_entry *f, const unsigned char *buf, unsigne
     __asm__ __volatile__("sti");
     if (!kernel_ata_lock()) {
         __asm__ __volatile__("cli");
+        task_set_errno(K_EBUSY);
         return -1;
     }
     int r = fat32_write(&f->fat, buf, len);
+    int fe = (r < 0) ? fat32_last_errno() : 0; /* still inside the lock */
     f->offset = f->fat.offset;
     f->size = f->fat.size;
     kernel_ata_unlock();
     __asm__ __volatile__("cli");
+    if (r < 0)
+        task_set_errno(fe ? fe : K_EIO);
     return r;
 }
 
@@ -7601,16 +7619,21 @@ static int vfs_fat32_stat(int vol_idx, const char *kpath, struct user_stat *out)
     __asm__ __volatile__("sti");
     unsigned int sz = 0, kind = 0;
     int r = -1;
-    if (kernel_ata_lock()) {
+    int fe = 0;
+    int got_lock = kernel_ata_lock();
+    if (got_lock) {
         r = fat32_stat(kpath, &sz, &kind);
+        if (r != 0)
+            fe = fat32_last_errno(); /* still inside the lock */
         kernel_ata_unlock();
     }
     __asm__ __volatile__("cli");
     if (r == 0) {
         out->size = sz;
         out->kind = kind;
+    } else if (!got_lock) {
+        task_set_errno(K_EBUSY);
     } else {
-        int fe = fat32_last_errno();
         task_set_errno(fe ? fe : K_ENOENT);
     }
     return r;
@@ -7620,15 +7643,20 @@ static int vfs_fat32_unlink(int vol_idx, const char *kpath) {
     (void)vol_idx;
     __asm__ __volatile__("sti");
     int r = -1;
+    int fe = 0;
     if (kernel_ata_lock()) {
         r = fat32_unlink(kpath);
+        /* Read the filesystem code while the lock still serialises
+         * fat32's single global errno, not after unlocking it. */
+        if (r < 0)
+            fe = fat32_last_errno();
         kernel_ata_unlock();
+        if (r < 0)
+            task_set_errno(fe ? fe : K_ENOENT);
+    } else {
+        task_set_errno(K_EBUSY);
     }
     __asm__ __volatile__("cli");
-    if (r < 0) {
-        int fe = fat32_last_errno();
-        task_set_errno(fe ? fe : K_ENOENT);
-    }
     return r;
 }
 
@@ -7636,15 +7664,20 @@ static int vfs_fat32_rename(int vol_idx, const char *kold, const char *knew) {
     (void)vol_idx;
     __asm__ __volatile__("sti");
     int r = -1;
+    int fe = 0;
     if (kernel_ata_lock()) {
         r = fat32_rename(kold, knew);
+        /* Read the filesystem code while the lock still serialises
+         * fat32's single global errno, not after unlocking it. */
+        if (r < 0)
+            fe = fat32_last_errno();
         kernel_ata_unlock();
+        if (r < 0)
+            task_set_errno(fe ? fe : K_EIO);
+    } else {
+        task_set_errno(K_EBUSY);
     }
     __asm__ __volatile__("cli");
-    if (r < 0) {
-        int fe = fat32_last_errno();
-        task_set_errno(fe ? fe : K_EIO);
-    }
     return r;
 }
 
@@ -7652,15 +7685,20 @@ static int vfs_fat32_mkdir(int vol_idx, const char *kpath) {
     (void)vol_idx;
     __asm__ __volatile__("sti");
     int r = -1;
+    int fe = 0;
     if (kernel_ata_lock()) {
         r = fat32_mkdir(kpath);
+        /* Read the filesystem code while the lock still serialises
+         * fat32's single global errno, not after unlocking it. */
+        if (r < 0)
+            fe = fat32_last_errno();
         kernel_ata_unlock();
+        if (r < 0)
+            task_set_errno(fe ? fe : K_EIO);
+    } else {
+        task_set_errno(K_EBUSY);
     }
     __asm__ __volatile__("cli");
-    if (r < 0) {
-        int fe = fat32_last_errno();
-        task_set_errno(fe ? fe : K_EIO);
-    }
     return r;
 }
 
@@ -7668,15 +7706,20 @@ static int vfs_fat32_rmdir(int vol_idx, const char *kpath) {
     (void)vol_idx;
     __asm__ __volatile__("sti");
     int r = -1;
+    int fe = 0;
     if (kernel_ata_lock()) {
         r = fat32_rmdir(kpath);
+        /* Read the filesystem code while the lock still serialises
+         * fat32's single global errno, not after unlocking it. */
+        if (r < 0)
+            fe = fat32_last_errno();
         kernel_ata_unlock();
+        if (r < 0)
+            task_set_errno(fe ? fe : K_EIO);
+    } else {
+        task_set_errno(K_EBUSY);
     }
     __asm__ __volatile__("cli");
-    if (r < 0) {
-        int fe = fat32_last_errno();
-        task_set_errno(fe ? fe : K_EIO);
-    }
     return r;
 }
 
@@ -7725,6 +7768,10 @@ static int sys_stat(const char *name, struct user_stat *out) {
     char kpath[256];
     copy_cstr(name, kpath, sizeof(kpath));
     int mi = vfs_resolve_mount_index(kpath);
+    if (mi < 0) {
+        task_set_errno(K_ENODEV);
+        return -1;
+    }
     const struct vfs_mount *mnt = &vfs_mounts[mi];
     return mnt->ops->stat(mnt->vol_idx, kpath, out);
 }
@@ -7821,6 +7868,10 @@ static int fd_unlink(const char *name) {
     char kpath[256];
     copy_cstr(name, kpath, sizeof(kpath));
     int mi = vfs_resolve_mount_index(kpath);
+    if (mi < 0) {
+        task_set_errno(K_ENODEV);
+        return -1;
+    }
     const struct vfs_mount *mnt = &vfs_mounts[mi];
     return mnt->ops->unlink(mnt->vol_idx, kpath);
 }
@@ -7833,6 +7884,12 @@ static int fd_rename(const char *old_name, const char *new_name) {
     copy_cstr(new_name, knew, sizeof(knew));
     int omi = vfs_resolve_mount_index(kold);
     int nmi = vfs_resolve_mount_index(knew);
+    /* An unmounted letter is not a mount at all; comparing two of them (or one
+     * against a real mount) would otherwise look like a legitimate rename. */
+    if (omi < 0 || nmi < 0) {
+        task_set_errno(K_ENODEV);
+        return -1;
+    }
     if (omi != nmi) {
         task_set_errno(K_EXDEV);
         return -1;
@@ -8811,8 +8868,13 @@ static void sys_mkdir_call(u32 arg, u32 frame) {
         task_set_errno(K_EFAULT);
     } else {
         int mi = vfs_resolve_mount_index(kpath);
-        const struct vfs_mount *mnt = &vfs_mounts[mi];
-        r = mnt->ops->mkdir(mnt->vol_idx, kpath);
+        if (mi < 0) {
+            task_set_errno(K_ENODEV);
+            r = -1;
+        } else {
+            const struct vfs_mount *mnt = &vfs_mounts[mi];
+            r = mnt->ops->mkdir(mnt->vol_idx, kpath);
+        }
     }
     SYS_RET(frame) = (u32)r;
 }
@@ -8825,8 +8887,13 @@ static void sys_rmdir_call(u32 arg, u32 frame) {
         task_set_errno(K_EFAULT);
     } else {
         int mi = vfs_resolve_mount_index(kpath);
-        const struct vfs_mount *mnt = &vfs_mounts[mi];
-        r = mnt->ops->rmdir(mnt->vol_idx, kpath);
+        if (mi < 0) {
+            task_set_errno(K_ENODEV);
+            r = -1;
+        } else {
+            const struct vfs_mount *mnt = &vfs_mounts[mi];
+            r = mnt->ops->rmdir(mnt->vol_idx, kpath);
+        }
     }
     SYS_RET(frame) = (u32)r;
 }
@@ -8847,10 +8914,15 @@ static void sys_readdir_path(u32 arg, u32 frame) {
         struct user_dirent de;
         memset(&de, 0, sizeof(de));
         int mi = vfs_resolve_mount_index(kpath);
-        const struct vfs_mount *mnt = &vfs_mounts[mi];
-        r = mnt->ops->readdir(mnt->vol_idx, kpath, index, &de);
-        if (r > 0 && !copy_to_user(out, &de, sizeof(de)))
-            r = 0;
+        if (mi < 0) {
+            task_set_errno(K_ENODEV);
+            r = -1;
+        } else {
+            const struct vfs_mount *mnt = &vfs_mounts[mi];
+            r = mnt->ops->readdir(mnt->vol_idx, kpath, index, &de);
+            if (r > 0 && !copy_to_user(out, &de, sizeof(de)))
+                r = 0;
+        }
     }
     SYS_RET(frame) = (u32)r;
 }
@@ -8954,6 +9026,7 @@ static void sys_net(u32 arg, u32 frame) {
             if (tmo > 10000u)
                 tmo = 10000u;
             if (!kernel_net_lock()) {
+                task_set_errno(K_EBUSY);
                 SYS_RET(frame) = 0xFFFFFFFFu;
             } else {
                 (void)copy_from_user(k_net_tx, req.tx_ptr, req.tx_len);
@@ -8986,6 +9059,7 @@ static void sys_net(u32 arg, u32 frame) {
             u32 tmo = req.timeout_ms ? req.timeout_ms : 3000u;
             if (tmo > 10000u) tmo = 10000u;
             if (!kernel_net_lock()) {
+                task_set_errno(K_EBUSY);
                 SYS_RET(frame) = 0xFFFFFFFFu;
             } else {
                 unsigned int resolved = 0u;
@@ -9010,6 +9084,7 @@ static void sys_net(u32 arg, u32 frame) {
             u32 tmo = req.timeout_ms ? req.timeout_ms : 4000u;
             if (tmo > 15000u) tmo = 15000u;
             if (!kernel_net_lock()) {
+                task_set_errno(K_EBUSY);
                 SYS_RET(frame) = 0xFFFFFFFFu;
             } else {
                 __asm__ __volatile__("sti");
@@ -9026,12 +9101,16 @@ static void sys_net(u32 arg, u32 frame) {
         }
     } else if (op == 6) {
         struct user_tcp_req req;
-        if (copy_from_user(&req, SYS_ARG2(frame), sizeof(req)) &&
+        int copied = copy_from_user(&req, SYS_ARG2(frame), sizeof(req));
+        int acode = !copied ? K_EFAULT
+                            : (req.len > 1400u ? K_EINVAL : K_EFAULT);
+        if (copied &&
             req.len <= 1400u &&
             (!req.len || user_ptr_ok(req.buf_ptr, req.len))) {
             u32 tmo = req.timeout_ms ? req.timeout_ms : 4000u;
             if (tmo > 15000u) tmo = 15000u;
             if (!kernel_net_lock()) {
+                task_set_errno(K_EBUSY);
                 SYS_RET(frame) = 0xFFFFFFFFu;
             } else {
                 u32 pid = (current_task >= 0 && current_task < task_cap) ? tasks[current_task].pid : 0u;
@@ -9050,17 +9129,21 @@ static void sys_net(u32 arg, u32 frame) {
                 }
             }
         } else {
-            task_set_errno(K_EFAULT);
+            task_set_errno(acode);
             SYS_RET(frame) = 0xFFFFFFFFu;
         }
     } else if (op == 7) {
         struct user_tcp_req req;
-        if (copy_from_user(&req, SYS_ARG2(frame), sizeof(req)) &&
+        int copied = copy_from_user(&req, SYS_ARG2(frame), sizeof(req));
+        int acode = !copied ? K_EFAULT
+                            : ((req.len == 0u || req.len > 1400u) ? K_EINVAL : K_EFAULT);
+        if (copied &&
             req.len > 0u && req.len <= 1400u &&
             user_ptr_writable(req.buf_ptr, req.len)) {
             u32 tmo = req.timeout_ms ? req.timeout_ms : 4000u;
             if (tmo > 15000u) tmo = 15000u;
             if (!kernel_net_lock()) {
+                task_set_errno(K_EBUSY);
                 SYS_RET(frame) = 0xFFFFFFFFu;
             } else {
                 u32 pid = (current_task >= 0 && current_task < task_cap) ? tasks[current_task].pid : 0u;
@@ -9084,7 +9167,7 @@ static void sys_net(u32 arg, u32 frame) {
                 }
             }
         } else {
-            task_set_errno(K_EFAULT);
+            task_set_errno(acode);
             SYS_RET(frame) = 0xFFFFFFFFu;
         }
     } else if (op == 8) {
