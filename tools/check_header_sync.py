@@ -50,9 +50,17 @@ def check_pairs() -> list[str]:
             continue
         la, lb = ta.splitlines(), tb.splitlines()
         first = next((i for i, (x, y) in enumerate(zip(la, lb)) if x != y), min(len(la), len(lb)))
+        if first < len(la) and first < len(lb):
+            detail = f"{la[first].strip()!r} vs {lb[first].strip()!r}"
+        else:
+            # One copy simply ends earlier: naming a line that only one side
+            # has would otherwise index past the shorter list.
+            only_a = len(la) - first
+            only_b = len(lb) - first
+            detail = f"one copy has {only_a} extra trailing line(s), the other {only_b}"
         problems.append(
             f"{name}: sdk/include has {len(la)} lines, rt/include has {len(lb)}; "
-            f"first difference at line {first + 1}: {la[first].strip()!r} vs {lb[first].strip()!r}"
+            f"first difference at line {first + 1}: {detail}"
         )
     return problems
 

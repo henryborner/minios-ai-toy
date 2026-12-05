@@ -90,17 +90,18 @@ static u32 e1000_rd(u32 off)
 /* Poll until (reg & mask) == 0, bounded by wall-clock ticks and a spin cap. */
 static int e1000_wait_clear(u32 off, u32 mask, u32 ticks)
 {
-    u32 t0 = kernel_ticks();
-    u32 spin = 0u;
-
-    while ((e1000_rd(off) & mask) != 0u) {
-        if ((kernel_ticks() - t0) >= ticks)
-            return 0;
-        spin++;
-        if (spin > 1000000u)
+    /* Same rule as the rest of the driver: the tick budget decides, and the
+     * iteration count is only a guard against a clock that stands still.  The
+     * old `spin > 1000000` won on a fast host and turned the budget into a
+     * few milliseconds. */
+    unsigned long long dl = kernel_uptime_us() + (unsigned long long)ticks * 10000ull;
+    for (u32 spin = 0; spin < 400000000u; spin++) {
+        if ((e1000_rd(off) & mask) == 0u)
+            return 1;
+        if ((spin & 0x3FFu) == 0u && kernel_uptime_us() >= dl)
             return 0;
     }
-    return 1;
+    return 0;
 }
 
 /* Read one 16-bit EEPROM word through EERD (poll DONE, tolerate bit 1). */

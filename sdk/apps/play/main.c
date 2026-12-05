@@ -266,7 +266,7 @@ static int run_gui(const char *path, FILE *f, const struct wav_info *wi) {
                             (void)minios_audio_config(wi->rate, wi->bits, wi->channels);
                             (void)fseek(f, (long)wi->data_off, SEEK_SET);
                             sent = 0u; pending_off = 0u; pending_len = 0u;
-                            paused = 0; stopped = 0; finished = 0;
+                            paused = 0; stopped = 0; finished = 0; truncated = 0; audio_err = 0;
                         } else if (paused) {
                             (void)minios_audio_ctl(2u, 0u);
                             paused = 0;
@@ -308,7 +308,7 @@ static int run_gui(const char *path, FILE *f, const struct wav_info *wi) {
                         (void)minios_audio_config(wi->rate, wi->bits, wi->channels);
                         (void)fseek(f, (long)wi->data_off, SEEK_SET);
                         sent = 0u; pending_off = 0u; pending_len = 0u;
-                        paused = 0; stopped = 0; finished = 0;
+                        paused = 0; stopped = 0; finished = 0; truncated = 0; audio_err = 0;
                     } else if (paused) {
                         (void)minios_audio_ctl(2u, 0u);
                         paused = 0;
