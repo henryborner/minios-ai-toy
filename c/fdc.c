@@ -99,11 +99,17 @@ static int wait_irq(int ms) {
 }
 
 static int wait_msr(u8 mask, u8 value) {
-    for (u32 i = 0; i < 1000000; i++) {
+    /* A count of port reads is not a timeout: a million of them is a few
+     * hundred milliseconds on a fast host, while a single floppy command may
+     * legitimately take half a second. */
+    extern unsigned long long kernel_uptime_us(void);
+    unsigned long long dl = kernel_uptime_us() + 2000000ull;
+    for (u32 i = 0;; i++) {
         if ((inb(FDC_MSR) & mask) == value)
             return 1;
+        if ((i & 0x3FFu) == 0u && kernel_uptime_us() >= dl)
+            return 0;
     }
-    return 0;
 }
 
 static int fdc_write(u8 v) {

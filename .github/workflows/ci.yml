@@ -53,6 +53,9 @@ jobs:
           print(f"[ci] invariants OK: MiniOS-C.img={img:,} B, kernel.bin={kern:,} B")
           EOF
 
+      - name: Check the duplicated SDK headers are in sync
+        run: python3 tools/check_header_sync.py
+
       - name: Run QEMU smoke tests (VBE + VGA fallback + 0-frame-leak)
         run: python3 tools/smoke_test.py
 

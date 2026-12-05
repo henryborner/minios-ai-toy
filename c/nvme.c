@@ -124,8 +124,12 @@ static void nvme_ring_cq_db(u16 qid, u16 head) {
 }
 
 static int nvme_wait_rdy(int want_rdy, u32 timeout_ticks) {
-    u32 start = kernel_ticks();
-    for (u32 spin = 0; spin < 20000000u; spin++) {
+    /* Uniform with the other drivers: the budget decides, a spin cap only
+     * guards against a clock that stands still. */
+    extern unsigned long long kernel_uptime_us(void);
+    unsigned long long start_us = kernel_uptime_us();
+    unsigned long long budget_us = (unsigned long long)timeout_ticks * 10000ull;
+    for (u32 spin = 0; spin < 400000000u; spin++) {
         u32 csts = nvme_rd32(NVME_REG_CSTS);
         if (csts & NVME_CSTS_CFS)
             return 0;
@@ -133,7 +137,7 @@ static int nvme_wait_rdy(int want_rdy, u32 timeout_ticks) {
         if (rdy == want_rdy)
             return 1;
         if ((spin & 0x3FFu) == 0u) {
-            if ((u32)(kernel_ticks() - start) >= timeout_ticks)
+            if ((kernel_uptime_us() - start_us) >= budget_us)
                 return 0;
             __asm__ __volatile__("pause");
         }

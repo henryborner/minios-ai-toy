@@ -8574,7 +8574,8 @@ static void sys_task_list(u32 arg, u32 frame) {
             ti.console = (u32)con;
             for (int j = 0; j < 16; j++)
                 ti.name[j] = name[j];
-            (void)copy_to_user(out + i * sizeof(ti), &ti, sizeof(ti));
+            if (!copy_to_user(out + i * sizeof(ti), &ti, sizeof(ti)))
+                break; /* do not report a count the caller cannot read back */
             n++;
         }
         SYS_RET(frame) = (u32)n;
@@ -9036,8 +9037,13 @@ static void sys_net(u32 arg, u32 frame) {
             if (!kernel_net_lock()) {
                 task_set_errno(K_EBUSY);
                 SYS_RET(frame) = 0xFFFFFFFFu;
+            } else if (req.tx_len && !copy_from_user(k_net_tx, req.tx_ptr, req.tx_len)) {
+                /* A failed copy must not fall through: net_udp_exchange would
+                 * transmit whatever the previous caller left in k_net_tx. */
+                kernel_net_unlock();
+                task_set_errno(K_EFAULT);
+                SYS_RET(frame) = 0xFFFFFFFFu;
             } else {
-                (void)copy_from_user(k_net_tx, req.tx_ptr, req.tx_len);
                 __asm__ __volatile__("sti");
                 int n = net_udp_exchange(req.dst_ip, req.src_port, req.dst_port,
                                          k_net_tx, req.tx_len,
