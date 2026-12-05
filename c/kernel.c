@@ -2440,6 +2440,14 @@ void kernel_fdc_release_owner(int slot) { kmutex_release_owner(&k_fdc_mtx, slot)
 int kernel_ata_lock(void) { return kmutex_lock(&k_ata_mtx); }
 void kernel_ata_unlock(void) { kmutex_unlock(&k_ata_mtx); }
 
+/* Serialises the BIG_CODE_PHYS staging window.  Staging runs with interrupts
+ * enabled (the disk drivers need them), so two tasks spawning at once would
+ * otherwise load their images into the same buffer and launch from whichever
+ * wrote last. */
+static kmutex_t k_mod_mtx;
+static int kernel_mod_lock(void) { return kmutex_lock(&k_mod_mtx); }
+static void kernel_mod_unlock(void) { kmutex_unlock(&k_mod_mtx); }
+
 static int kernel_net_lock(void) { return kmutex_lock(&k_net_mtx); }
 static int kernel_net_trylock(void) { return kmutex_trylock(&k_net_mtx); }
 static void kernel_net_unlock(void) { kmutex_unlock(&k_net_mtx); }
@@ -4947,14 +4955,17 @@ static int task_spawn_user(const char *name) {
     u32 size = 0;
     int child = -1;
     u8 *base = (u8 *)BIG_CODE_PHYS;
+    if (!kernel_mod_lock())
+        return 0;
     __asm__ __volatile__("sti");
     int ok = vfs_load_file_to(kpath, base, BIG_CODE_MAX, &size, 0);
     __asm__ __volatile__("cli");
-    if (!ok || size == 0)
-        return 0;
+    if (ok && size == 0)
+        ok = 0;
     int big;
     u32 sb, st;
-    child = task_create_staged(kpath, size, &big, &sb, &st);
+    child = ok ? task_create_staged(kpath, size, &big, &sb, &st) : -1;
+    kernel_mod_unlock();
     if (child < 0)
         return 0;
     tasks[child].parent_pid = tasks[current_task].pid;
@@ -5009,21 +5020,19 @@ static int build_user_args_on_stack(int slot, u32 argc, u32 uargv,
 }
 
 static int stage_module_for_spawn(const char *name, u32 *out_size);
+/* stage + create as one critical section: the create reads the staging window
+ * that stage() wrote, so the lock has to span both. */
+static int stage_and_create(const char *name, int *out_big, u32 *out_sb, u32 *out_st);
 
 static int task_spawn_args(const char *name, u32 argv, u32 argc) {
     if (!scheduler_active || current_task < 0 || current_task >= task_cap)
         return 0;
     if (argc > 32 || (argc > 0 && (argv < 0x400000 || argv >= USER_END)))
         return 0;
-    u32 size = 0;
-    if (!stage_module_for_spawn(name, &size) || size == 0)
-        return 0;
-
-    int child = -1;
     u32 stack_base = BIG_USER_STACK;
     u32 stack_top = BIG_USER_STACK + BIG_STACK_SIZE;
     int big;
-    child = task_create_staged(name, size, &big, &stack_base, &stack_top);
+    int child = stage_and_create(name, &big, &stack_base, &stack_top);
     if (child < 0)
         return 0;
     tasks[child].parent_pid = tasks[current_task].pid;
@@ -5352,19 +5361,25 @@ static int stage_module_for_spawn(const char *name, u32 *out_size) {
     return 1;
 }
 
+static int stage_and_create(const char *name, int *out_big, u32 *out_sb, u32 *out_st) {
+    u32 size = 0;
+    int slot = -1;
+    if (!kernel_mod_lock())
+        return -1;
+    if (stage_module_for_spawn(name, &size) && size != 0)
+        slot = task_create_staged(name, size, out_big, out_sb, out_st);
+    kernel_mod_unlock();
+    return slot;
+}
+
 int kernel_spawn_shell(int cid, int is_login) {
     if (!scheduler_active || cid < 0 || cid >= kbd_console_count)
         return 0;
     u32 flags = irq_save_flags();
     __asm__ __volatile__("cli");
-    u32 size = 0;
-    if (!stage_module_for_spawn("SHELL.MEX", &size) || size == 0) {
-        irq_restore_flags(flags);
-        return 0;
-    }
     int big;
     u32 sb, st;
-    int slot = task_create_staged("SHELL.MEX", size, &big, &sb, &st);
+    int slot = stage_and_create("SHELL.MEX", &big, &sb, &st);
     if (slot < 0) {
         irq_restore_flags(flags);
         return 0;
@@ -5394,14 +5409,9 @@ int kernel_spawn_desktop(void) {
         return 0;
     u32 flags = irq_save_flags();
     __asm__ __volatile__("cli");
-    u32 size = 0;
-    if (!stage_module_for_spawn("FILES.MEX", &size) || size == 0) {
-        irq_restore_flags(flags);
-        return 0;
-    }
     int big;
     u32 sb, st;
-    int slot = task_create_staged("FILES.MEX", size, &big, &sb, &st);
+    int slot = stage_and_create("FILES.MEX", &big, &sb, &st);
     if (slot < 0) {
         irq_restore_flags(flags);
         return 0;
@@ -6653,7 +6663,11 @@ static u32 crc32_finish(u32 crc) {
 }
 
 #if 0
-static int savefs_sync(void) {
+/* The individual sector writes each take the FDC lock, but that is per
+ * sector: two concurrent syncs interleave their snapshots and leave the
+ * SaveFS image holding a mix of both.  kmutex_lock is re-entrant for the
+ * owning task, so holding it here for the whole snapshot is enough. */
+static int savefs_sync_locked(void) {
     struct savefs_header h;
     u8 *hp = (u8 *)&h;
     for (u32 i = 0; i < sizeof(h); i++)
@@ -6709,6 +6723,14 @@ static int savefs_sync(void) {
     if (!fdc_write_sector(SAVE_HEADER_LBA, fs_sector))
         return 0;
     return 1;
+}
+
+static int savefs_sync(void) {
+    if (!kernel_fdc_lock())
+        return 0;
+    int r = savefs_sync_locked();
+    kernel_fdc_unlock();
+    return r;
 }
 
 static int savefs_restore(void) {
