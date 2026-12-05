@@ -1183,23 +1183,35 @@ int rename(const char *oldpath, const char *newpath) {
     int in, out;
     long left;
 
-    if (!oldpath || !newpath)
+    if (!oldpath || !newpath) {
+        errno = EINVAL;
         return -1;
+    }
     rt_norm_path(oldpath, on, sizeof(on));
     rt_norm_path(newpath, nn, sizeof(nn));
-    if (!on[0] || !nn[0])
+    if (!on[0] || !nn[0]) {
+        errno = EINVAL;
         return -1;
+    }
     if (sys_rename(on, nn) == 0)
         return 0;
     char od = (on[1] == ':' && on[0] >= 'D' && on[0] <= 'G') ? on[0] : 'C';
     char nd = (nn[1] == ':' && nn[0] >= 'D' && nn[0] <= 'G') ? nn[0] : 'C';
-    if (od == nd)
+    if (od == nd) {
+        /* Same mount: the syscall failed for its own reason (ENOENT,
+         * ENOTDIR, EBUSY...), so take the kernel's code. */
+        rt_sync_errno(EIO);
         return -1;
-    if (sys_stat_file(on, &st) < 0 || st.kind == 4u)
+    }
+    if (sys_stat_file(on, &st) < 0 || st.kind == 4u) {
+        rt_sync_errno(ENOENT);
         return -1;
+    }
     in = sys_open_ex(on, 0);
-    if (in < 0)
+    if (in < 0) {
+        rt_sync_errno(ENOENT);
         return -1;
+    }
     out = sys_open_ex(nn, MINIOS_O_CREAT | MINIOS_O_TRUNC | MINIOS_O_WRITE);
     if (out < 0) {
         (void)sys_close(in);

@@ -49,6 +49,10 @@ PAGE_BODY = (
     + b"<p>END_OF_MINIOS_MULTI_SEGMENT_HTML_OK</p></body></html>\n"
 )
 
+# Body for the spanning-header case: long enough that the header cannot
+# arrive in one read, short enough to stay well inside the client buffer.
+BIGHEADER_BODY = b"BIGHEADER-" + bytes(range(48)) * 40 + b"-END"
+
 
 class _Handler(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -63,6 +67,19 @@ class _Handler(http.server.BaseHTTPRequestHandler):
         elif self.path == "/page.html":
             body = PAGE_BODY
             ctype = "text/html"
+        elif self.path == "/bigheader.bin":
+            # Header ~1.6 KiB: it cannot arrive in a single 1400-byte read, so
+            # the client must keep the remainder across reads instead of
+            # deciding the header is "too large" the moment the two add up.
+            self.send_response(200)
+            self.send_header("Content-Type", "application/octet-stream")
+            for i in range(28):
+                self.send_header(f"X-Pad-{i:02d}", "0123456789abcdef0123456789abcdef0123456789ab")
+            self.send_header("Content-Length", str(len(BIGHEADER_BODY)))
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.wfile.write(BIGHEADER_BODY)
+            return
         else:
             self.send_response(404)
             self.send_header("Content-Length", "9")
@@ -178,6 +195,10 @@ def main() -> int:
                 f2, tot2 = get_metrics(h, log)
                 assert f1 == f2, f"frame leak across net get: before={f1} after={f2}"
 
+                # 3b. Header that spans reads: must not be mistaken for oversized
+                h.type(f"net get http://10.0.2.2:{http_port}/bigheader.bin D:/BIG.BIN\n")
+                time.sleep(3.0)
+
                 # 4. RFC 1035 DNS A-record query -> D:/DNS.TXT
                 h.type(f"net dns minios.test 10.0.2.2:{dns_port} > D:/DNS.TXT\n")
                 time.sleep(2.5)
@@ -187,6 +208,9 @@ def main() -> int:
                 d_bytes = disk_d.read_bytes()
                 assert HELLO_BODY in d_bytes, "D:/HELLO.TXT payload missing on disk"
                 assert PAGE_BODY in d_bytes, "D:/PAGE.HTM full multi-segment payload missing on disk"
+                assert BIGHEADER_BODY in d_bytes, (
+                    "D:/BIG.BIN payload missing: a header spanning reads was "
+                    "probably rejected as oversized")
                 print(f"[PASS] 2. HTTP/1.1 GET small ({len(HELLO_BODY)} B) & multi-segment ({len(PAGE_BODY)} B) persisted to D:", flush=True)
 
                 assert b"minios.test -> 10.0.2.2" in d_bytes, "DNS resolution minios.test -> 10.0.2.2 missing on D:/DNS.TXT"

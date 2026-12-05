@@ -23,6 +23,6 @@ int  net_tcp_recv(int handle, unsigned char *out, unsigned int max_len, unsigned
 int  net_tcp_close(int handle);
 void net_tcp_set_owner(int handle, unsigned int pid);
 int  net_tcp_is_owner(int handle, unsigned int pid);
-void net_tcp_release_owner(unsigned int pid);
+void net_tcp_release_owner(unsigned int pid, int may_transmit);
 
 #endif /* MINIOS_NET_H */

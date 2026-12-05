@@ -243,7 +243,11 @@ static void resolve_href(const char *href, char *out, size_t cap)
         out[0] = '\0';
         return;
     }
-    if (ci_starts(href, "http://") || ci_starts(href, "about:")) {
+    if (ci_starts(href, "http://") || ci_starts(href, "https://") ||
+        ci_starts(href, "about:")) {
+        /* https is passed through untouched rather than joined to the current
+         * host: fetch_http_once() then rejects it with a clear message instead
+         * of us building http://host/https://... */
         snprintf(out, cap, "%s", href);
         return;
     }
@@ -640,6 +644,13 @@ static int fetch_http_once(const char *url, char *redir_out, size_t redir_cap)
     int total = 0;
 
     redir_out[0] = '\0';
+    /* Plain HTTP only: catch https here so a typed URL or an <a href> reports
+     * the real reason instead of falling through to the parser and printing
+     * "Bad URL". */
+    if (ci_starts(url, "https://")) {
+        snprintf(g_status, sizeof(g_status), "https not supported: %.180s", url);
+        return -1;
+    }
     if (parse_http_url(url, host, sizeof(host), &port, path, sizeof(path)) != 0) {
         snprintf(g_status, sizeof(g_status), "Bad URL: %s", url);
         return -1;

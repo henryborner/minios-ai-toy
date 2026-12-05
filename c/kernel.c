@@ -4144,7 +4144,15 @@ static void task_exit(u32 status) {
     int cid = tasks[me].console_id;
     adopt_children(me);
     pipe_release_task(me);
-    net_tcp_release_owner(tasks[me].pid);
+    {
+        /* Sending the RST writes the shared transmit buffer, so only do it
+         * when this task can take the net lock; the slots are released
+         * either way. */
+        int net_locked = kernel_net_trylock();
+        net_tcp_release_owner(tasks[me].pid, net_locked);
+        if (net_locked)
+            kernel_net_unlock();
+    }
     sb16_release_owner(tasks[me].pid);
     tasks[me].exit_code = status;
     tasks[me].state = TASK_DONE;

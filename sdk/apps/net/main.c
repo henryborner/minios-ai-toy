@@ -450,17 +450,24 @@ static int cmd_get(const char *url, const char *out_path)
         if (!hdr_done) {
             int copy_n = (int)n;
             int hend;
-            if (hdr_len + copy_n >= (int)sizeof(g_http_hdr)) {
-                /* The response header does not fit: we cannot know where the
-                 * body starts, so saying "saved N bytes" would be a lie. */
+            /* Copy what fits first and only then look for the terminator: the
+             * header may span packets, so "hdr_len + n exceeds the buffer"
+             * says nothing about the header's real length.  Truncating here is
+             * what lets a 1200-byte header split across 1000+1400-byte reads
+             * still be found. */
+            if (hdr_len + copy_n > (int)sizeof(g_http_hdr))
+                copy_n = (int)sizeof(g_http_hdr) - hdr_len;
+            memcpy(g_http_hdr + hdr_len, g_http_rx, (size_t)copy_n);
+            hdr_len += copy_n;
+            hend = find_header_end(g_http_hdr, hdr_len);
+            if (hend < 0 && hdr_len >= (int)sizeof(g_http_hdr)) {
+                /* Buffer full and still no CRLFCRLF: now it really is too
+                 * large, and we cannot know where the body starts. */
                 printf("net get: response header larger than %u bytes\n",
                        (unsigned)sizeof(g_http_hdr));
                 fatal = 1;
                 break;
             }
-            memcpy(g_http_hdr + hdr_len, g_http_rx, (size_t)copy_n);
-            hdr_len += copy_n;
-            hend = find_header_end(g_http_hdr, hdr_len);
             if (hend >= 0) {
                 int slen = 0;
                 int extra;
@@ -531,19 +538,37 @@ static int cmd_get(const char *url, const char *out_path)
     return hdr_done ? 0 : 1;
 }
 
+/* Case-insensitive match of a NUL-terminated literal within avail bytes.
+ * Returns 1 when all of lit matched, so callers never read past their window. */
+static int ci_prefix(const char *s, int avail, const char *lit)
+{
+    int k = 0;
+    while (lit[k]) {
+        char a, b;
+        if (k >= avail)
+            return 0;
+        a = s[k];
+        b = lit[k];
+        if (a >= 'A' && a <= 'Z') a = (char)(a - 'A' + 'a');
+        if (b >= 'A' && b <= 'Z') b = (char)(b - 'A' + 'a');
+        if (a != b)
+            return 0;
+        k++;
+    }
+    return 1;
+}
+
 static int hdr_says_chunked(const char *hdr, int hend)
 {
-    int i;
-    for (i = 0; i + 17 < hend; i++) {
-        if ((hdr[i] == 'T' || hdr[i] == 't') &&
-            strncmp(hdr + i, "Transfer-Encoding:", 18) == 0) {
-            int j = i + 18;
-            while (j < hend && hdr[j] != '\r' && hdr[j] != '\n') {
-                if ((hdr[j] == 'c' || hdr[j] == 'C') &&
-                    strncmp(hdr + j, "chunked", 7) == 0)
-                    return 1;
-                j++;
-            }
+    int i, j;
+    for (i = 0; i + 18 <= hend; i++) {
+        if (!ci_prefix(hdr + i, hend - i, "transfer-encoding:"))
+            continue;
+        j = i + 18;
+        while (j < hend && hdr[j] != '\r' && hdr[j] != '\n') {
+            if (ci_prefix(hdr + j, hend - j, "chunked"))
+                return 1;
+            j++;
         }
     }
     return 0;

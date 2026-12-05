@@ -553,8 +553,10 @@ int rename(const char *oldpath, const char *newpath) {
 
     rt_norm_path(oldpath, on, sizeof(on));
     rt_norm_path(newpath, nn, sizeof(nn));
-    if (!on[0] || !nn[0])
+    if (!on[0] || !nn[0]) {
+        errno = EINVAL;
         return -1;
+    }
     if (strcmp(on, nn) == 0) {
         if (sys_stat_file(on, &st) < 0) {
             errno = ENOENT;

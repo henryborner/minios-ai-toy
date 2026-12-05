@@ -912,7 +912,7 @@ int net_tcp_is_owner(int handle, unsigned int pid)
            (net_tcps[handle].owner_pid == 0u || net_tcps[handle].owner_pid == pid);
 }
 
-void net_tcp_release_owner(unsigned int pid)
+void net_tcp_release_owner(unsigned int pid, int may_transmit)
 {
     unsigned int i;
     if (pid == 0u) return;
@@ -920,7 +920,7 @@ void net_tcp_release_owner(unsigned int pid)
         if (net_tcps[i].in_use && net_tcps[i].owner_pid == pid) {
             /* Tell the peer before dropping the state, otherwise it keeps a
              * half-open connection until its own keepalive gives up. */
-            if (!net_tcps[i].peer_rst &&
+            if (may_transmit && !net_tcps[i].peer_rst &&
                 (net_tcps[i].state == TCP_ST_ESTABLISHED ||
                  net_tcps[i].state == TCP_ST_CLOSE_WAIT ||
                  net_tcps[i].state == TCP_ST_FIN_WAIT))
