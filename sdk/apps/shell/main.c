@@ -503,7 +503,7 @@ static const char *const k_builtin_names[] = {
     "dmesg", "time", "theme", "reboot", "halt", "shutdown", "poweroff", "sh", "exec", "exit", "cc", "py", "python",
     "calc", "clock", "top", "snake", "life", "games", "paint", "bench", "demos",
     "plot", "futil", "df", "xxd", "edit", "selftest", "metrics", "regress",
-    "upload", "uploadb", "download", "keymap", "cpu", "date", "net", "web", NULL
+    "upload", "uploadb", "download", "keymap", "cpu", "date", "net", "web", "play", "vol", NULL
 };
 
 static void hist_push(const char *line) {
@@ -882,7 +882,7 @@ static int is_builtin_cmd(const char *cmd) {
         "mkdir", "rmdir", "mv", "hdinfo", "cat", "grep",
         "head", "wc", "cp", "rm", "touch", "ps", "jobs", "kill", "stop", "bg",
         "fg", "mem", "uptime", "sync", "files", "sysinfo", "about", "newcon",
-        "dmesg", "time", "theme", "reboot", "halt", "shutdown", "poweroff", "sh", "exit", NULL
+        "dmesg", "time", "theme", "vol", "reboot", "halt", "shutdown", "poweroff", "sh", "exit", NULL
     };
     for (int i = 0; list[i]; i++)
         if (ci_eq(cmd, list[i]))
@@ -984,9 +984,9 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         sink_puts(out, "MiniOS 2.0 Ring-3 Shell (SHELL.MEX)\n");
         sink_puts(out, "Files:  ls cd pwd mkdir rmdir cp mv rm touch cat grep head wc sh edit xxd df hdinfo\n");
         sink_puts(out, "Drives: C: (MiniFS/RAMFS)  D:-G: (FAT32)\n");
-        sink_puts(out, "Apps:   py [= EXPR] calc clock cc exec NAME.MEX demo top paint snake life net web\n");
+        sink_puts(out, "Apps:   py [= EXPR] calc clock cc exec NAME.MEX demo top paint snake life net web play\n");
         sink_puts(out, "Proc:   ps jobs kill stop bg fg newcon mem uptime time sync\n");
-        sink_puts(out, "System: files sysinfo about theme [dark|light|classic|midnight|amber] clear ver\n");
+        sink_puts(out, "System: files sysinfo about vol [0..100|mute|unmute] theme [dark|light|...] clear ver\n");
         sink_puts(out, "Serial: upload NAME | uploadb NAME SIZE | download NAME\n");
         sink_puts(out, "Syntax: cmd1 | cmd2 | cmd > FILE | cmd >> FILE | cmd < FILE | cmd & | a ; b | $?\n");
         sink_puts(out, "Keys:   Tab=complete  Up/Down=history  Ctrl-C=break  Ctrl-\\=force kill  Ctrl-L=clear\n");
@@ -1704,6 +1704,51 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         }
         sink_puts(out, "usage: theme dark|light|classic|midnight|amber\n");
         return 1;
+    }
+    if (ci_eq(cmd, "vol")) {
+        struct minios_audio_info ai;
+        memset(&ai, 0, sizeof(ai));
+        if (minios_audio_info(&ai) != 0 || !ai.present) {
+            sink_puts(out, "vol: no Sound Blaster 16 audio device detected\n");
+            return 1;
+        }
+        if (argc < 2) {
+            uint32_t pct = (ai.volume * 100u + 127u) / 255u;
+            char vbuf[80];
+            snprintf(vbuf, sizeof(vbuf), "Volume: %u%% (%s)  [SB16 DSP v%u.%u, IRQs=%u]\n",
+                     pct, ai.muted ? "muted" : "active",
+                     ai.dsp_major, ai.dsp_minor, ai.irq_count);
+            sink_puts(out, vbuf);
+            return 0;
+        }
+        if (ci_eq(argv[1], "mute")) {
+            (void)minios_audio_ctl(4u, 1u);
+            sink_puts(out, "Volume: muted\n");
+            return 0;
+        }
+        if (ci_eq(argv[1], "unmute")) {
+            (void)minios_audio_ctl(4u, 0u);
+            sink_puts(out, "Volume: unmuted\n");
+            return 0;
+        }
+        if (ci_eq(argv[1], "toggle")) {
+            (void)minios_audio_ctl(4u, 2u);
+            (void)minios_audio_info(&ai);
+            sink_puts(out, ai.muted ? "Volume: muted\n" : "Volume: unmuted\n");
+            return 0;
+        }
+        int pct = atoi(argv[1]);
+        if (argv[1][0] < '0' || argv[1][0] > '9' || pct < 0 || pct > 100) {
+            sink_puts(out, "usage: vol [0..100|mute|unmute|toggle]\n");
+            return 1;
+        }
+        uint32_t raw = ((uint32_t)pct * 255u + 50u) / 100u;
+        (void)minios_audio_ctl(4u, 0u);
+        (void)minios_audio_ctl(3u, raw);
+        char vbuf[40];
+        snprintf(vbuf, sizeof(vbuf), "Volume: %d%%\n", pct);
+        sink_puts(out, vbuf);
+        return 0;
     }
     if (ci_eq(cmd, "reboot")) {
         sink_puts(out, "Rebooting...\n");

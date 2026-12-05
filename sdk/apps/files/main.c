@@ -655,20 +655,25 @@ static void reload_files(const char *select_name) {
     load_preview(1);
 }
 
-static void spawn_bg(const char *prog, const char *arg1) {
-    const char *argv[2];
+static void spawn_bg2(const char *prog, const char *arg1, const char *arg2) {
+    const char *argv[3];
     struct minios_spawn_req req;
     memset(&req, 0, sizeof(req));
     argv[0] = prog;
     argv[1] = arg1;
+    argv[2] = arg2;
     req.name = prog;
     req.argv = argv;
-    req.argc = arg1 ? 2u : 1u;
+    req.argc = arg2 ? 3u : (arg1 ? 2u : 1u);
     req.console_id = -1;
     req.pipe_in = -1;
     req.pipe_out = -1;
     req.flags = MINIOS_SPAWN_BG;
     minios_spawn_ex(&req);
+}
+
+static void spawn_bg(const char *prog, const char *arg1) {
+    spawn_bg2(prog, arg1, NULL);
 }
 
 static void go_drive(int drv) {
@@ -736,6 +741,9 @@ static void open_selected(int mode) {
     if (ends_ci(it->name, ".PPM")) {
         spawn_bg("PAINT.MEX", full);
         snprintf(g_status, sizeof(g_status), "Opened in Paint: %s", full);
+    } else if (ends_ci(it->name, ".WAV")) {
+        spawn_bg2("PLAY.MEX", "-g", full);
+        snprintf(g_status, sizeof(g_status), "Playing audio: %s", full);
     } else if (ends_ci(it->name, ".MEX")) {
         spawn_bg(full, NULL);
         snprintf(g_status, sizeof(g_status), "Launched: %s", full);

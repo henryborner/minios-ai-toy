@@ -20,6 +20,7 @@ Run:
 from __future__ import annotations
 
 import os
+import struct
 import subprocess
 import sys
 import tempfile
@@ -230,8 +231,23 @@ def main() -> int:
             str(probe_c), "-o", str(probe_mex), "--slim", "-O1", "--name", "AUDIOTST",
         ], cwd=str(ROOT), check=True, stdout=subprocess.DEVNULL)
 
+        # Synthesize a real 22050 Hz 16-bit mono PCM WAV (~0.30s) for PLAY.MEX testing
+        wav_path = td_path / "TEST.WAV"
+        nsamp = 6615
+        pcm = bytearray()
+        for i in range(nsamp):
+            v = 6000 if ((i // 25) & 1) else -6000
+            pcm += struct.pack("<h", v)
+        wav_hdr = struct.pack(
+            "<4sI4s4sIHHIIHH4sI",
+            b"RIFF", 36 + len(pcm), b"WAVE",
+            b"fmt ", 16, 1, 1, 22050, 44100, 2, 16,
+            b"data", len(pcm),
+        )
+        wav_path.write_bytes(wav_hdr + bytes(pcm))
+
         priv_img = td_path / "MiniOS-SB16.img"
-        inject_floppy(IMAGE, {"AUDIOTST.MEX": probe_mex}, priv_img)
+        inject_floppy(IMAGE, {"AUDIOTST.MEX": probe_mex, "TEST.WAV": wav_path}, priv_img)
 
         log = td_path / "sb16.log"
         port = free_port()
@@ -287,13 +303,31 @@ def main() -> int:
             assert roi_diff_count(img_after, img_set) > 20000, "settings sound window did not render"
             h.cmd("sendkey esc")
             time.sleep(1.2)
+
+            # 5. Shell vol + PLAY.MEX CLI & GUI WAV playback
+            h.type("vol 70\n")
+            time.sleep(0.4)
+            h.type("vol mute\n")
+            time.sleep(0.4)
+            h.type("vol unmute\n")
+            time.sleep(0.4)
+            h.type("play TEST.WAV\n")
+            time.sleep(2.0)
+            img_pre_play = screendump(h, td_path / "pre_play_gui.ppm")
+            h.type("play -g TEST.WAV\n")
+            time.sleep(1.5)
+            img_play_gui = screendump(h, td_path / "play_gui.ppm")
+            assert roi_diff_count(img_pre_play, img_play_gui) > 10000, "PLAY.MEX -g window did not render"
+            h.cmd("sendkey esc")
+            time.sleep(1.2)
+
             off = log.stat().st_size
             h.type("audiotst\n")
             data = wait_probe(log, off, 30.0)
             assert b"AUDIOTST_FAIL" not in data, f"audiotst run 2 failed: {data[-600:]!r}"
             f2, tot = get_metrics(h, log)
-            assert f1 == f2, f"frame leak across settings+audiotst: before={f1} after={f2}"
-            print(f"[PASS] 4. SETTINGS.MEX Sound tab + 0-frame-leak verified ({f2}/{tot})", flush=True)
+            assert f1 == f2, f"frame leak across settings+play+audiotst: before={f1} after={f2}"
+            print(f"[PASS] 4. SETTINGS.MEX Sound + Shell vol + PLAY.MEX CLI/GUI + 0-frame-leak verified ({f2}/{tot})", flush=True)
 
             h.cmd("quit")
         finally:
