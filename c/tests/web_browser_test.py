@@ -232,7 +232,7 @@ def main() -> int:
                 # 3. Click the blue hyperlink (<a href="/page2.html">) on line 3/4 of Page 1
                 # Line layout: 0=H1, 1=blank, 2=p, 3=link (NAV_H=32, PAD_Y=8, LINE_H=16)
                 link_x = cx + 60
-                link_y = cy + 32 + 8 + 4 * 16 + 8
+                link_y = cy + 22 + 32 + 8 + 4 * 16 + 8
                 mouse_click(h, link_x, link_y, settle=1.0)
                 wait_hit("/page2.html", 1, 10.0)
                 time.sleep(1.0)
@@ -249,9 +249,9 @@ def main() -> int:
                 print(f"[PASS] 3. Hyperlink click navigated to /page2.html (viewport diff={diff_nav})", flush=True)
 
                 # 4. Click Back (x=6..50) -> /index.html, then Fwd (x=53..89) -> /page2.html
-                mouse_click(h, cx + 26, cy + 16, settle=1.0)
+                mouse_click(h, cx + 26, cy + 22 + 16, settle=1.0)
                 wait_hit("/index.html", 2, 10.0)
-                mouse_click(h, cx + 70, cy + 16, settle=1.0)
+                mouse_click(h, cx + 70, cy + 22 + 16, settle=1.0)
                 wait_hit("/page2.html", 2, 10.0)
                 print("[PASS] 4. Back -> /index.html & Fwd -> /page2.html (chunked) OK", flush=True)
 

@@ -16,6 +16,7 @@
 #include <minios.h>
 #include <ui_kit.h>
 
+#define MENU_H     22
 #define NAV_H      32
 #define STATUS_H   22
 #define SB_W       16
@@ -551,7 +552,7 @@ static void layout_html(const char *html, int view_w)
 static void paint_loading_status(const char *url)
 {
     int sy = g_win_h - STATUS_H;
-    if (sy < NAV_H) return;
+    if (sy < MENU_H + NAV_H) return;
     minios_canvas_rect(0, sy, g_win_w, 1, ui_bdr());
     minios_canvas_rect(0, sy + 1, g_win_w, STATUS_H - 1, ui_surf());
     char lbuf[160];
@@ -844,9 +845,14 @@ int main(int argc, char **argv)
             layout_html(g_raw, w - SB_W);
         }
 
+        /* 0. Top Menu Bar */
+        static const char *const k_wmenus[3] = { "File", "History", "Bookmarks" };
+        int menu_xs[3] = { 0, 0, 0 };
+        int open_menu = ui_menubar(&ui, 500, 0, 0, w, MENU_H, k_wmenus, 3, menu_xs);
+
         /* 1. Top Navigation Bar */
-        ui_toolbar(0, 0, w, NAV_H);
-        int nav_y = 5;
+        ui_toolbar(0, MENU_H, w, NAV_H);
+        int nav_y = MENU_H + 5;
         if (ui_tool_btn(&ui, 10, 6, nav_y, 44, 22, "Back", 0)) {
             if (g_hist_n > 0) {
                 if (g_fwd_n < MAX_HIST)
@@ -890,8 +896,8 @@ int main(int argc, char **argv)
         }
 
         /* 2. Document Viewport */
-        int vy = NAV_H;
-        int vh = h - NAV_H - STATUS_H;
+        int vy = MENU_H + NAV_H;
+        int vh = h - MENU_H - NAV_H - STATUS_H;
         if (vh < 32) vh = 32;
         int vw = w - SB_W;
         if (vw < 80) vw = 80;
@@ -1004,6 +1010,51 @@ int main(int argc, char **argv)
         char pinfo[32];
         snprintf(pinfo, sizeof(pinfo), "L%d/%d", g_scroll + 1, g_nlines);
         ui_label_sec(w - 76, sy + 6, pinfo, 70);
+
+        if (open_menu == 0) {
+            static const char *const fitems[4] = { "Reload\tF5", "Home", "---", "Exit\tCtrl+Q" };
+            int mi = ui_menu_popup(&ui, 500, menu_xs[0], MENU_H, 160, fitems, 4);
+            if (mi == 0) {
+                char cur[256];
+                snprintf(cur, sizeof(cur), "%s", g_cur_url);
+                load_url(cur, w - SB_W, 0);
+                ui.dirty = 1;
+            } else if (mi == 1) {
+                load_url("about:home", w - SB_W, 1);
+                ui.dirty = 1;
+            } else if (mi == 3) {
+                ui.closed = 1;
+            }
+        } else if (open_menu == 1) {
+            const char *hitems[2] = {
+                g_hist_n > 0 ? "Back" : "! Back",
+                g_fwd_n > 0 ? "Forward" : "! Forward"
+            };
+            int mi = ui_menu_popup(&ui, 501, menu_xs[1], MENU_H, 128, hitems, 2);
+            if (mi == 0 && g_hist_n > 0) {
+                if (g_fwd_n < MAX_HIST)
+                    snprintf(g_fwd[g_fwd_n++], sizeof(g_fwd[0]), "%s", g_cur_url);
+                char prev[256];
+                snprintf(prev, sizeof(prev), "%s", g_hist[--g_hist_n]);
+                load_url(prev, w - SB_W, 0);
+                ui.dirty = 1;
+            } else if (mi == 1 && g_fwd_n > 0) {
+                if (g_hist_n < MAX_HIST)
+                    snprintf(g_hist[g_hist_n++], sizeof(g_hist[0]), "%s", g_cur_url);
+                char nxt[256];
+                snprintf(nxt, sizeof(nxt), "%s", g_fwd[--g_fwd_n]);
+                load_url(nxt, w - SB_W, 0);
+                ui.dirty = 1;
+            }
+        } else if (open_menu == 2) {
+            static const char *const bitems[3] = {
+                "Home (about:home)", "example.com", "info.cern.ch"
+            };
+            int mi = ui_menu_popup(&ui, 502, menu_xs[2], MENU_H, 176, bitems, 3);
+            if (mi == 0) { load_url("about:home", w - SB_W, 1); ui.dirty = 1; }
+            else if (mi == 1) { load_url("http://example.com/", w - SB_W, 1); ui.dirty = 1; }
+            else if (mi == 2) { load_url("http://info.cern.ch/", w - SB_W, 1); ui.dirty = 1; }
+        }
 
         ui_ctx_end_frame(&ui);
         minios_canvas_present();

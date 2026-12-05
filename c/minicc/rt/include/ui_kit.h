@@ -1446,4 +1446,250 @@ static inline int ui_modal_prompt(UiCtx *u, int id, const char *title,
     return res;
 }
 
+/* ---- Modal File Open / Save Dialog (C:/ and mounted D:-G: FAT32) ----
+ * Usage:
+ *   ui_file_dlg_open(&dlg, 0=Open / 1=SaveAs, initial_path_or_null);
+ *   int r = ui_file_dlg_draw(&ui, &dlg, 700);
+ *   Returns: 1 = confirmed (dlg.out_path set), -1 = cancelled, 0 = still open.
+ */
+#define UI_FDLG_MAX 48
+typedef struct UiFileDlg {
+    int save_mode;
+    int count;
+    int sel;
+    int scroll;
+    char dir[128];
+    char name[128];
+    char out_path[256];
+    uint8_t drv_ok[4];
+    uint8_t kinds[UI_FDLG_MAX];
+    char names[UI_FDLG_MAX][36];
+} UiFileDlg;
+
+static inline void ui_file_dlg_reload(UiFileDlg *d) {
+    struct minios_dirent de;
+    d->count = 0;
+    d->sel = -1;
+    d->scroll = 0;
+    for (uint32_t i = 0; i < 128u && d->count < UI_FDLG_MAX; i++) {
+        memset(&de, 0, sizeof(de));
+        int r = (d->dir[0] == 'C' && d->dir[1] == ':' && d->dir[2] == '/' && d->dir[3] == '\0')
+                ? minios_readdir(i, &de)
+                : minios_readdir_path(d->dir, i, &de);
+        if (r != 0 || de.name[0] == '\0') break;
+        if (strcmp(de.name, ".") == 0 || strcmp(de.name, "..") == 0) continue;
+        int dst = d->count++;
+        size_t ln = strlen(de.name);
+        if (ln > 35u) ln = 35u;
+        memcpy(d->names[dst], de.name, ln);
+        d->names[dst][ln] = '\0';
+        d->kinds[dst] = (uint8_t)de.kind;
+    }
+    /* Sort directories first */
+    for (int i = 0; i < d->count - 1; i++) {
+        for (int j = i + 1; j < d->count; j++) {
+            int di = (d->kinds[i] == MINIOS_FS_FAT32_DIR);
+            int dj = (d->kinds[j] == MINIOS_FS_FAT32_DIR);
+            if (dj > di) {
+                char tmp[36];
+                uint8_t tk = d->kinds[i];
+                memcpy(tmp, d->names[i], 36u);
+                memcpy(d->names[i], d->names[j], 36u);
+                memcpy(d->names[j], tmp, 36u);
+                d->kinds[i] = d->kinds[j];
+                d->kinds[j] = tk;
+            }
+        }
+    }
+}
+
+static inline void ui_file_dlg_open(UiFileDlg *d, int save_mode, const char *init_path) {
+    memset(d, 0, sizeof(*d));
+    d->save_mode = save_mode ? 1 : 0;
+    d->sel = -1;
+    for (int i = 0; i < 4; i++) {
+        struct minios_diskinfo di;
+        memset(&di, 0, sizeof(di));
+        d->drv_ok[i] = (minios_disk_info_vol((uint32_t)i, &di) == 0 && di.mounted) ? 1u : 0u;
+    }
+    strcpy(d->dir, d->drv_ok[0] ? "D:/" : "C:/");
+    if (init_path && init_path[0]) {
+        const char *slash = NULL;
+        for (const char *p = init_path; *p; p++) {
+            if (*p == '/' || *p == '\\') slash = p;
+        }
+        if (slash && init_path[1] == ':') {
+            size_t dl = (size_t)(slash - init_path) + 1u;
+            if (dl < sizeof(d->dir)) {
+                memcpy(d->dir, init_path, dl);
+                d->dir[dl] = '\0';
+                if (d->dir[0] >= 'a' && d->dir[0] <= 'z') d->dir[0] = (char)(d->dir[0] - 32);
+            }
+            size_t nl = strlen(slash + 1);
+            if (nl >= sizeof(d->name)) nl = sizeof(d->name) - 1u;
+            memcpy(d->name, slash + 1, nl);
+            d->name[nl] = '\0';
+        } else {
+            size_t nl = strlen(init_path);
+            if (nl >= sizeof(d->name)) nl = sizeof(d->name) - 1u;
+            memcpy(d->name, init_path, nl);
+            d->name[nl] = '\0';
+        }
+    }
+    ui_file_dlg_reload(d);
+}
+
+static inline void ui_file_dlg_build_path(UiFileDlg *d) {
+    if (d->name[0] && d->name[1] == ':') {
+        size_t n = strlen(d->name);
+        if (n >= sizeof(d->out_path)) n = sizeof(d->out_path) - 1u;
+        memcpy(d->out_path, d->name, n);
+        d->out_path[n] = '\0';
+        return;
+    }
+    size_t dl = strlen(d->dir);
+    size_t nl = strlen(d->name);
+    if (dl + nl >= sizeof(d->out_path)) nl = sizeof(d->out_path) - dl - 1u;
+    memcpy(d->out_path, d->dir, dl);
+    memcpy(d->out_path + dl, d->name, nl);
+    d->out_path[dl + nl] = '\0';
+}
+
+static inline int ui_file_dlg_draw(UiCtx *u, UiFileDlg *d, int id) {
+    u->modal_active = 1;
+    int mw = 396;
+    int mh = 276;
+    if (mw > u->w - 16) mw = u->w - 16;
+    if (mh > u->h - 16) mh = u->h - 16;
+    int mx = (u->w - mw) / 2;
+    int my = (u->h - mh) / 2;
+
+    minios_canvas_rect(mx + 4, my + 4, mw, mh, UI_COL_CL_DARK);
+    if (g_ui_theme == 3) {
+        ui_bevel(mx, my, mw, mh, 0, UI_COL_CL_FACE);
+        minios_canvas_rect(mx + 3, my + 3, mw - 6, 20, UI_COL_CL_NAVY);
+        ui_text_clip(mx + 9, my + 6, d->save_mode ? "Save File As" : "Open File", mw - 18, UI_COL_WHITE);
+    } else {
+        ui_card(mx, my, mw, mh, ui_surf(), ui_accent());
+        minios_canvas_rect(mx + 1, my + 1, mw - 2, 24, ui_bg());
+        ui_text_clip(mx + 12, my + 7, d->save_mode ? "Save File As" : "Open File", mw - 24, ui_pri());
+        ui_divider(mx + 10, my + 25, mw - 20);
+    }
+
+    /* Drive bar + Up button */
+    int dx = mx + 12;
+    int dy = my + 32;
+    int is_c = (d->dir[0] == 'C');
+    if (ui_btn_ex(u, id + 10, dx, dy, 30, 22, "C:", is_c, 1)) {
+        strcpy(d->dir, "C:/");
+        ui_file_dlg_reload(d);
+    }
+    dx += 34;
+    for (int i = 0; i < 4; i++) {
+        if (!d->drv_ok[i]) continue;
+        char lbl[3];
+        lbl[0] = (char)('D' + i); lbl[1] = ':'; lbl[2] = '\0';
+        int active = (d->dir[0] == lbl[0]);
+        if (ui_btn_ex(u, id + 11 + i, dx, dy, 30, 22, lbl, active, 1)) {
+            d->dir[0] = lbl[0]; d->dir[1] = ':'; d->dir[2] = '/'; d->dir[3] = '\0';
+            ui_file_dlg_reload(d);
+        }
+        dx += 34;
+    }
+    if (ui_btn_ex(u, id + 15, mx + mw - 54, dy, 42, 22, "Up", 0, 1)) {
+        size_t len = strlen(d->dir);
+        if (len > 3u) {
+            if (d->dir[len - 1u] == '/') len--;
+            while (len > 3u && d->dir[len - 1u] != '/') len--;
+            d->dir[len] = '\0';
+            ui_file_dlg_reload(d);
+        }
+    }
+    ui_text_clip(dx + 4, dy + 5, d->dir, mx + mw - 60 - dx, ui_sec());
+
+    /* File list area */
+    int lx = mx + 12, ly = my + 60, lw = mw - 24, lh = mh - 134;
+    int row_h = 18;
+    int vis = lh / row_h;
+    if (vis < 1) vis = 1;
+    ui_card(lx, ly, lw, lh, ui_bg(), ui_bdr());
+
+    if (u->wheel_dy != 0 && ui_hit(u->mx, u->my, lx, ly, lw, lh)) {
+        d->scroll -= u->wheel_dy * 2;
+        if (d->scroll < 0) d->scroll = 0;
+        if (d->scroll > d->count - vis) d->scroll = d->count - vis;
+        if (d->scroll < 0) d->scroll = 0;
+    }
+
+    int confirm = 0;
+    for (int r = 0; r < vis; r++) {
+        int idx = d->scroll + r;
+        if (idx >= d->count) break;
+        int ry = ly + 2 + r * row_h;
+        int hov = ui_hit(u->mx, u->my, lx + 2, ry, lw - 4, row_h);
+        int is_dir = (d->kinds[idx] == MINIOS_FS_FAT32_DIR);
+        if (d->sel == idx) {
+            minios_canvas_rect(lx + 2, ry, lw - 4, row_h, ui_sel_bg());
+        } else if (hov) {
+            minios_canvas_rect(lx + 2, ry, lw - 4, row_h, ui_hov());
+        }
+        uint32_t fg = (d->sel == idx) ? ui_sel_fg() : (is_dir ? ui_accent() : ui_pri());
+        char row_txt[48];
+        if (is_dir) {
+            strcpy(row_txt, "[DIR] ");
+            strcat(row_txt, d->names[idx]);
+        } else {
+            strcpy(row_txt, d->names[idx]);
+        }
+        ui_text_clip(lx + 8, ry + 3, row_txt, lw - 16, fg);
+        if (hov && u->mouse_pressed) {
+            if (is_dir) {
+                size_t dl = strlen(d->dir);
+                size_t nl = strlen(d->names[idx]);
+                if (dl + nl + 2u < sizeof(d->dir)) {
+                    memcpy(d->dir + dl, d->names[idx], nl);
+                    d->dir[dl + nl] = '/';
+                    d->dir[dl + nl + 1u] = '\0';
+                    ui_file_dlg_reload(d);
+                }
+                break;
+            } else {
+                int same = (d->sel == idx);
+                d->sel = idx;
+                strcpy(d->name, d->names[idx]);
+                if (same && !d->save_mode) confirm = 1;
+            }
+        }
+    }
+    if (d->count == 0)
+        ui_text_clip(lx + 10, ly + 8, "(empty directory)", lw - 20, ui_sec());
+
+    /* Filename textbox */
+    int tby = my + mh - 66;
+    int tb_id = id + 3;
+    if (u->focus_id != tb_id) {
+        u->focus_id = tb_id;
+        u->cursor_pos = (int)strlen(d->name);
+        u->sel_anchor = 0;
+    }
+    u->modal_active = 0;
+    int tb_res = ui_textbox(u, tb_id, mx + 12, tby, mw - 24, 24, d->name, (int)sizeof(d->name), "Filename...");
+    u->modal_active = 1;
+
+    int by = my + mh - 34;
+    int res = 0;
+    if (ui_btn_ex(u, id + 1, mx + mw - 176, by, 78, 24, d->save_mode ? "Save" : "Open", 1, 1))
+        confirm = 1;
+    if (ui_btn_ex(u, id + 2, mx + mw - 90, by, 78, 24, "Cancel", 0, 1))
+        res = -1;
+    if (tb_res == 1 || confirm) {
+        if (d->name[0]) {
+            ui_file_dlg_build_path(d);
+            res = 1;
+        }
+    }
+    if (u->key == MINIOS_KEY_ESC) res = -1;
+    return res;
+}
+
 #endif /* MINIOS_SDK_UI_KIT_H */

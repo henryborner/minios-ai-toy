@@ -125,6 +125,9 @@ jobs:
       - name: Run Sound Blaster 16 ISA PCM audio (Phase A1) suite
         run: python3 c/tests/audio_sb16_test.py
 
+      - name: Run unified GUI menus and UiFileDlg (Phase U1) suite
+        run: python3 c/tests/ui_unified_test.py
+
       - name: Convert QEMU screenshots to PNG
         if: always()
         run: |

@@ -15,9 +15,10 @@
 #include <string.h>
 
 #include <minios.h>
-#include <ui_card.h>
+#include <ui_kit.h>
 
 #define MAX_W       600
+#define MENU_H      22
 #define MAX_H       420
 #define FLOOD_STACK 16384
 #define TOOL_W      38
@@ -46,6 +47,10 @@ static int  g_has_undo = 0;
 
 /* Inline path prompt overlay (0=none, 1=Open, 2=Save As, 3=Saving) */
 static int  g_prompt_mode = 0;
+static UiCtx g_ui;
+static UiFileDlg g_fdlg;
+static int  g_fdlg_mode = 0; /* 0=none, 1=Open, 2=Save As */
+static int  g_paint_quit = 0;
 static int  g_prompt_fresh = 0;
 static char g_prompt_buf[256];
 
@@ -444,14 +449,14 @@ static int load_ppm(int report_err) {
 }
 
 static int tool_btn_y(int idx) {
-    int step = (g_h - 10) / N_TOOLS;
+    int step = (g_h - MENU_H - 10) / N_TOOLS;
     if (step > 26) step = 26;
     if (step < 16) step = 16;
-    return 4 + idx * step;
+    return MENU_H + 4 + idx * step;
 }
 
 static int tool_btn_h(void) {
-    int step = (g_h - 10) / N_TOOLS;
+    int step = (g_h - MENU_H - 10) / N_TOOLS;
     if (step > 26) step = 26;
     if (step < 16) step = 16;
     return step - 3;
@@ -561,9 +566,15 @@ static void redraw_all(void) {
     minios_canvas_box(g_cx - 1, g_cy - 1, g_cw + 2, g_ch + 2, UI_COL_BDR);
     minios_canvas_blit32(g_cx, g_cy, g_cw, g_ch, g_pix);
 
+    /* Top Menu Bar */
+    (void)ui_theme_sync();
+    static const char *const k_pmenus[4] = { "File", "Edit", "Tools", "Brush" };
+    int menu_xs[4] = { 0, 0, 0, 0 };
+    int open_menu = ui_menubar(&g_ui, 500, 0, 0, g_w, MENU_H, k_pmenus, 4, menu_xs);
+
     /* Left minimalist card toolbar */
-    minios_canvas_rect(0, 0, TOOL_W, g_h, UI_COL_SURF);
-    minios_canvas_rect(TOOL_W, 0, 1, g_h, UI_COL_DIV);
+    minios_canvas_rect(0, MENU_H, TOOL_W, g_h - MENU_H, UI_COL_SURF);
+    minios_canvas_rect(TOOL_W, MENU_H, 1, g_h - MENU_H, UI_COL_DIV);
     int bh = tool_btn_h();
     for (int i = 0; i < N_TOOLS; i++) {
         int ty = tool_btn_y(i);
@@ -621,6 +632,67 @@ static void redraw_all(void) {
     }
 
     draw_prompt_overlay();
+
+    if (open_menu == 0 && !g_prompt_mode && !g_fdlg_mode) {
+        static const char *const fitems[6] = {
+            "New / Clear\tX", "Open...\tO", "Save\tS", "Save As...\tA", "---", "Exit\tEsc"
+        };
+        int mi = ui_menu_popup(&g_ui, 500, menu_xs[0], MENU_H, 164, fitems, 6);
+        if (mi == 0) { save_undo(); clear_canvas_buf(); }
+        else if (mi == 1) { ui_file_dlg_open(&g_fdlg, 0, g_path); g_fdlg_mode = 1; }
+        else if (mi == 2) { start_save_ppm(0); }
+        else if (mi == 3) { ui_file_dlg_open(&g_fdlg, 1, g_path); g_fdlg_mode = 2; }
+        else if (mi == 5) { g_paint_quit = 1; }
+    } else if (open_menu == 1 && !g_prompt_mode && !g_fdlg_mode) {
+        const char *eitems[2] = {
+            g_has_undo ? "Undo\tU" : "! Undo\tU",
+            "Clear Canvas\tX"
+        };
+        int mi = ui_menu_popup(&g_ui, 501, menu_xs[1], MENU_H, 152, eitems, 2);
+        if (mi == 0 && g_has_undo) do_undo();
+        else if (mi == 1) { save_undo(); clear_canvas_buf(); }
+    } else if (open_menu == 2 && !g_prompt_mode && !g_fdlg_mode) {
+        const char *titems[6] = {
+            g_tool == 'P' ? "[x] Pencil\tP" : "[ ] Pencil\tP",
+            g_tool == 'L' ? "[x] Line\tL" : "[ ] Line\tL",
+            g_tool == 'R' ? "[x] Rect\tR" : "[ ] Rect\tR",
+            g_tool == 'C' ? "[x] Circle\tC" : "[ ] Circle\tC",
+            g_tool == 'F' ? "[x] Fill\tF" : "[ ] Fill\tF",
+            g_tool == 'E' ? "[x] Picker\tE" : "[ ] Picker\tE"
+        };
+        int mi = ui_menu_popup(&g_ui, 502, menu_xs[2], MENU_H, 148, titems, 6);
+        if (mi >= 0 && mi < 6) g_tool = k_tools[mi];
+    } else if (open_menu == 3 && !g_prompt_mode && !g_fdlg_mode) {
+        const char *bitems[3] = {
+            g_brush == 1 ? "[x] 1 px" : "[ ] 1 px",
+            g_brush == 3 ? "[x] 3 px" : "[ ] 3 px",
+            g_brush == 5 ? "[x] 5 px" : "[ ] 5 px"
+        };
+        int mi = ui_menu_popup(&g_ui, 503, menu_xs[3], MENU_H, 108, bitems, 3);
+        if (mi == 0) g_brush = 1;
+        else if (mi == 1) g_brush = 3;
+        else if (mi == 2) g_brush = 5;
+    }
+
+    if (g_fdlg_mode) {
+        int mres = ui_file_dlg_draw(&g_ui, &g_fdlg, 700);
+        if (mres == 1) {
+            int mode = g_fdlg_mode;
+            g_fdlg_mode = 0;
+            g_ui.focus_id = 0;
+            char clean[256];
+            normalize_path(clean, (int)sizeof(clean), g_fdlg.out_path);
+            if (clean[0]) {
+                strcpy(g_path, clean);
+                if (mode == 1) load_ppm(1);
+                else start_save_ppm(0);
+            }
+        } else if (mres == -1) {
+            g_fdlg_mode = 0;
+            g_ui.focus_id = 0;
+        }
+    }
+    ui_ctx_end_frame(&g_ui);
     minios_canvas_present();
 }
 
@@ -671,7 +743,7 @@ int main(int argc, char **argv) {
 
     g_dock_y = g_h - DOCK_H;
     g_cx = TOOL_W + 4;
-    g_cy = 4;
+    g_cy = MENU_H + 4;
     g_cw = g_w - g_cx - 4;
     g_ch = g_dock_y - g_cy - 4;
     if (g_cw < 32) g_cw = 32;
@@ -708,8 +780,11 @@ int main(int argc, char **argv) {
     if (!selftest)
         load_ppm(0);
 
+    ui_ctx_init(&g_ui);
+    g_ui.w = g_w; g_ui.h = g_h;
     minios_canvas_batch(1);
     minios_canvas_capture(1);
+    ui_ctx_begin_frame(&g_ui);
     redraw_all();
 
     if (selftest) {
@@ -734,14 +809,22 @@ int main(int argc, char **argv) {
     while (running) {
         struct minios_canvas_event ev;
         int got_ev = 0;
+        ui_ctx_begin_frame(&g_ui);
         while (minios_canvas_event(&ev)) {
             got_ev = 1;
+            ui_ctx_event(&g_ui, &ev);
             if (ev.type == MINIOS_EV_CLOSE || ev.closed) {
                 running = 0;
                 break;
             }
             if (g_save_fp)
                 continue;
+            if (g_fdlg_mode) {
+                continue;
+            }
+            if (g_ui.open_popup_id != 0 || (ev.type == MINIOS_EV_MOUSE_DOWN && ev.y < MENU_H)) {
+                continue;
+            }
             if (g_prompt_mode) {
                 if (ev.type == MINIOS_EV_KEY &&
                     (g_prompt_mode == 1 || g_prompt_mode == 2)) {
@@ -818,7 +901,7 @@ int main(int argc, char **argv) {
             if (ev.type == MINIOS_EV_MOUSE_DOWN) {
                 g_status[0] = 0;
                 /* Left toolbar click */
-                if (ev.x < TOOL_W) {
+                if (ev.x < TOOL_W && ev.y >= MENU_H) {
                     int bh = tool_btn_h();
                     for (int i = 0; i < N_TOOLS; i++) {
                         if (ui_hit(ev.x, ev.y, 3, tool_btn_y(i), TOOL_W - 6, bh)) {
@@ -921,6 +1004,12 @@ int main(int argc, char **argv) {
                 dragging = 0;
             }
         }
+        if (got_ev && (g_fdlg_mode || g_ui.open_popup_id != 0 || g_ui.my < MENU_H || g_ui.mouse_pressed)) {
+            redraw_all();
+            if (g_paint_quit) { running = 0; break; }
+            if (g_ui.open_popup_id == 0 && g_ui.mouse_pressed) redraw_all();
+        }
+        if (g_paint_quit) { running = 0; break; }
         if (g_save_fp)
             step_save_ppm();
         if (minios_poll_ctrl_c())

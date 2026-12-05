@@ -12,8 +12,9 @@
 #include <stdint.h>
 #include <string.h>
 #include <minios.h>
-#include <ui_card.h>
+#include <ui_kit.h>
 
+#define MENU_H   22
 #define TAB_H    24
 #define STATUS_H 20
 
@@ -30,7 +31,8 @@
 #define OP_SHR   10
 
 static int g_w = 340;
-static int g_h = 340;
+static int g_h = 362;
+static UiCtx g_ui;
 static int g_mx = -1;
 static int g_my = -1;
 static int g_mode = 0;   /* 0 = Standard, 1 = Programmer */
@@ -228,9 +230,15 @@ static void draw_and_hit(int clicked) {
     ui_theme_sync();
     minios_canvas_clear(ui_bg());
 
+    /* 0. Top Menu Bar */
+    static const char *const k_cmenus[3] = { "Edit", "View", "Help" };
+    int menu_xs[3] = { 0, 0, 0 };
+    int open_menu = ui_menubar(&g_ui, 500, 0, 0, g_w, MENU_H, k_cmenus, 3, menu_xs);
+    int can_body = (g_ui.open_popup_id == 0);
+
     /* 1. Mode Tab Bar */
     int hov_tab = -1;
-    if (ui_hit(g_mx, g_my, 0, 0, g_w, TAB_H)) {
+    if (can_body && ui_hit(g_mx, g_my, 0, MENU_H, g_w, TAB_H)) {
         int rel = g_mx - 10;
         if (rel >= 0) {
             int idx = rel / 108;
@@ -244,11 +252,11 @@ static void draw_and_hit(int clicked) {
             }
         }
     }
-    ui_tab_bar(0, 0, g_w, TAB_H, k_tabs, 2, g_mode, hov_tab, 108);
+    ui_tab_bar(0, MENU_H, g_w, TAB_H, k_tabs, 2, g_mode, hov_tab, 108);
 
     /* 2. Display Well */
     int pad = 10;
-    int dy = TAB_H + 8;
+    int dy = MENU_H + TAB_H + 8;
     int dh = g_mode ? 78 : 54;
     int dw = g_w - pad * 2;
     ui_well(pad, dy, dw, dh);
@@ -318,7 +326,7 @@ static void draw_and_hit(int clicked) {
                 ui_text_clip(bx + (bw - UI_CHAR_W) / 2, by + (bh - UI_CHAR_H) / 2, lbl, bw - 4, ui_sec());
             } else {
                 ui_button(bx, by, bw, bh, lbl, prim, hov);
-                if (clicked && hov)
+                if (clicked && can_body && hov)
                     calc_action(lbl);
             }
         }
@@ -326,16 +334,44 @@ static void draw_and_hit(int clicked) {
 
     /* 4. Status Bar */
     ui_statusbar(0, g_h - STATUS_H, g_w, STATUS_H, g_status);
+
+    if (open_menu == 0) {
+        static const char *const eitems[3] = { "Clear\tDel", "Clear Entry", "Backspace" };
+        int mi = ui_menu_popup(&g_ui, 500, menu_xs[0], MENU_H, 148, eitems, 3);
+        if (mi == 0) calc_clear();
+        else if (mi == 1) { g_cur = 0; g_new_num = 1; }
+        else if (mi == 2) calc_backspace();
+    } else if (open_menu == 1) {
+        const char *vitems[4] = {
+            g_mode == 0 ? "[x] Standard\tM" : "[ ] Standard\tM",
+            g_mode == 1 ? "[x] Programmer\tM" : "[ ] Programmer\tM",
+            "---",
+            !g_mode ? "! [ ] Hex Input\tH" : (g_hex ? "[x] Hex Input\tH" : "[ ] Hex Input\tH")
+        };
+        int mi = ui_menu_popup(&g_ui, 501, menu_xs[1], MENU_H, 168, vitems, 4);
+        if (mi == 0) { g_mode = 0; g_hex = 0; sync_status(); }
+        else if (mi == 1) { g_mode = 1; sync_status(); }
+        else if (mi == 3 && g_mode) { g_hex = !g_hex; sync_status(); }
+    } else if (open_menu == 2) {
+        static const char *const hitems[2] = {
+            "! 0-9 A-F  + - * / %", "! & | ^ ~  Enter = ="
+        };
+        (void)ui_menu_popup(&g_ui, 502, menu_xs[2], MENU_H, 188, hitems, 2);
+    }
+    ui_ctx_end_frame(&g_ui);
     minios_canvas_present();
 }
 
 int main(void) {
     if (minios_canvas_open("Calculator") < 0)
         return 1;
-    minios_canvas_config(340, 360, 340, 360, MINIOS_CANVAS_FIXED_SIZE);
+    minios_canvas_config(340, 382, 340, 382, MINIOS_CANVAS_FIXED_SIZE);
     minios_canvas_size(&g_w, &g_h);
+    ui_ctx_init(&g_ui);
+    g_ui.w = g_w; g_ui.h = g_h;
     minios_canvas_batch(1);
     minios_canvas_capture(1);
+    ui_ctx_begin_frame(&g_ui);
     draw_and_hit(0);
 
     int running = 1;
@@ -344,7 +380,9 @@ int main(void) {
 
     while (running) {
         int dirty = 0, clicked = 0;
+        ui_ctx_begin_frame(&g_ui);
         while (minios_canvas_event(&ev) > 0) {
+            ui_ctx_event(&g_ui, &ev);
             if (ev.closed || ev.type == MINIOS_EV_CLOSE) {
                 running = 0;
                 break;
@@ -362,7 +400,7 @@ int main(void) {
             } else if (ev.type == MINIOS_EV_KEY) {
                 int k = (int)ev.key;
                 dirty = 1;
-                if (k == MINIOS_KEY_ESC) running = 0;
+                if (k == MINIOS_KEY_ESC) { if (g_ui.open_popup_id) g_ui.open_popup_id = 0; else running = 0; }
                 else if (k >= '0' && k <= '9') calc_digit(k - '0');
                 else if (k >= 'a' && k <= 'f') { if (g_mode && g_hex) calc_digit(10 + k - 'a'); else if (k == 'c') calc_clear(); }
                 else if (k >= 'A' && k <= 'F') { if (g_mode && g_hex) calc_digit(10 + k - 'A'); else if (k == 'C') calc_clear(); }

@@ -66,6 +66,7 @@ static int g_modal = MODAL_NONE;
 static int g_pending = PEND_NONE;
 static char g_name[256] = "NOTES.TXT";
 static char g_prompt_buf[256] = "";
+static UiFileDlg g_fdlg;
 static char g_find_buf[64] = "";
 static char g_repl_buf[64] = "";
 static int g_auto_indent = 1;
@@ -1018,7 +1019,7 @@ static void request_action(UiCtx *u, int action) {
             g_modal = MODAL_CONFIRM;
             u->dirty = 1;
         } else {
-            strcpy(g_prompt_buf, g_name);
+            ui_file_dlg_open(&g_fdlg, 0, g_name);
             g_modal = MODAL_OPEN;
             u->dirty = 1;
         }
@@ -1755,7 +1756,7 @@ int main(int argc, char **argv) {
             else if (mi == 1) request_action(&ui, PEND_OPEN);
             else if (mi == 2) save_file(g_name);
             else if (mi == 3) {
-                strcpy(g_prompt_buf, g_name);
+                ui_file_dlg_open(&g_fdlg, 1, g_name);
                 g_modal = MODAL_SAVE_AS;
                 ui.dirty = 1;
             } else if (mi == 4) save_and_sync();
@@ -1851,15 +1852,12 @@ int main(int argc, char **argv) {
         /* 8. Modal Dialogs (Open / Save As / Unsaved Changes Confirm) */
         ui.modal_active = 0;
         if (g_modal == MODAL_OPEN) {
-            int mres = ui_modal_prompt(&ui, 210, "Open File",
-                                       "Enter filename (e.g. HELLO.C or D:/SEED.TXT):",
-                                       g_prompt_buf, sizeof(g_prompt_buf),
-                                       "Open", "Cancel");
+            int mres = ui_file_dlg_draw(&ui, &g_fdlg, 210);
             if (mres == 1) {
                 g_modal = MODAL_NONE;
                 ui.focus_id = 0;
-                if (g_prompt_buf[0])
-                    load_file(g_prompt_buf);
+                if (g_fdlg.out_path[0])
+                    load_file(g_fdlg.out_path);
                 ui.dirty = 1;
             } else if (mres == -1) {
                 g_modal = MODAL_NONE;
@@ -1868,13 +1866,10 @@ int main(int argc, char **argv) {
                 ui.dirty = 1;
             }
         } else if (g_modal == MODAL_SAVE_AS) {
-            int mres = ui_modal_prompt(&ui, 220, "Save As",
-                                       "Enter filename (or D:/PATH/FILE):",
-                                       g_prompt_buf, sizeof(g_prompt_buf),
-                                       "Save", "Cancel");
+            int mres = ui_file_dlg_draw(&ui, &g_fdlg, 220);
             if (mres == 1) {
                 char clean[256];
-                normalize_name(clean, sizeof(clean), g_prompt_buf);
+                normalize_name(clean, sizeof(clean), g_fdlg.out_path);
                 g_modal = MODAL_NONE;
                 ui.focus_id = 0;
                 if (clean[0]) {
@@ -1904,7 +1899,7 @@ int main(int argc, char **argv) {
                     reset_buffer("NEW.TXT");
                     strcpy(g_status, "New document: NEW.TXT");
                 } else if (act == PEND_OPEN) {
-                    strcpy(g_prompt_buf, g_name);
+                    ui_file_dlg_open(&g_fdlg, 0, g_name);
                     g_modal = MODAL_OPEN;
                 } else if (act == PEND_EXIT) {
                     ui.closed = 1;
