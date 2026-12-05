@@ -52,9 +52,14 @@ static int parse_wav(FILE *f, struct wav_info *wi) {
     uint32_t pos = 12u;
     for (int iter = 0; iter < 32; iter++) {
         uint8_t chdr[8];
+        /* pos is a uint32 fed to fseek((long)pos): keep it inside the positive
+         * range a 32-bit long can seek to, or a malformed chunk size turns the
+         * offset negative and the walk jumps backwards. */
+        if (pos > 0x7FFFF000u) break;
         if (fseek(f, (long)pos, SEEK_SET) != 0) break;
         if (fread(chdr, 1, 8, f) != 8) break;
         uint32_t csz = rd32(chdr + 4);
+        if (pos + 8u < pos) break; /* wrap */
         pos += 8u;
         if (memcmp(chdr, "fmt ", 4) == 0 && csz >= 16u) {
             uint8_t fb[16];
@@ -78,7 +83,12 @@ static int parse_wav(FILE *f, struct wav_info *wi) {
             got_data = 1;
             break;
         }
-        pos += csz + (csz & 1u);
+        {
+            uint32_t adv = csz + (csz & 1u);
+            if (adv < csz || pos + adv < pos)
+                break; /* chunk size wraps: stop rather than seek anywhere */
+            pos += adv;
+        }
     }
     if (!got_fmt || !got_data || wi->data_size == 0u || wi->byte_rate == 0u)
         return -1;
@@ -189,6 +199,8 @@ static int run_gui(const char *path, FILE *f, const struct wav_info *wi) {
     int paused = 0;
     int stopped = 0;
     int finished = 0;
+    int truncated = 0;   /* file was shorter than the header claimed */
+    int audio_err = 0;   /* the device refused a write */
     uint32_t sent = 0u;
     uint32_t pending_off = 0u, pending_len = 0u;
     (void)fseek(f, (long)wi->data_off, SEEK_SET);
@@ -211,14 +223,26 @@ static int run_gui(const char *path, FILE *f, const struct wav_info *wi) {
                     size_t got = fread(g_io_buf, 1, (size_t)want, f);
                     pending_off = 0u;
                     pending_len = (uint32_t)got;
+                    if (got == 0u) {
+                        /* The header promised more samples than the file has.
+                         * Without this the pump re-reads EOF 50 times a
+                         * second and "Playing..." never ends. */
+                        truncated = 1;
+                        finished = 1;
+                        dirty = 1;
+                    }
                 }
-                if (pending_off < pending_len) {
+                if (!finished && pending_off < pending_len) {
                     int w = minios_audio_write(g_io_buf + pending_off, pending_len - pending_off);
-                    if (w > 0) {
+                    if (w < 0) {
+                        audio_err = 1;
+                        finished = 1;
+                        dirty = 1;
+                    } else if (w > 0) {
                         pending_off += (uint32_t)w;
                         sent += (uint32_t)w;
                     }
-                } else if (sent >= wi->data_size && !ai.playing && ai.queued_bytes == 0u) {
+                } else if (!finished && sent >= wi->data_size && !ai.playing && ai.queued_bytes == 0u) {
                     finished = 1;
                     dirty = 1;
                 }
@@ -348,6 +372,8 @@ static int run_gui(const char *path, FILE *f, const struct wav_info *wi) {
             ui_button(308, by, 38, 28, "+", 0, ui_hit(mx, my, 308, by, 38, 28));
 
             const char *st = !has_audio ? "No SB16 audio hardware" :
+                             audio_err ? "Audio device error" :
+                             truncated ? "Finished (file truncated)" :
                              finished ? "Finished" :
                              stopped ? "Stopped" :
                              paused ? "Paused" : "Playing...";

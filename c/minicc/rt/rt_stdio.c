@@ -542,6 +542,8 @@ int remove(const char *path) {
     return unlink(path);
 }
 
+static void rt_sync_errno(int fallback);
+
 int rename(const char *oldpath, const char *newpath) {
     char on[256];
     char nn[256];
@@ -565,21 +567,37 @@ int rename(const char *oldpath, const char *newpath) {
         return 0;
     }
     if (sys_stat_file(on, &st) < 0) {
-        errno = ENOENT;
+        rt_sync_errno(ENOENT);
         return -1;
     }
 
     if (sys_rename(on, nn) == 0)
         return 0;
+    /* Only fall back to copy+delete across volumes.  A failure on the same
+     * volume is the answer (ENOENT/EISDIR/ENOTEMPTY/ENODEV/MOVED...): copying
+     * there would run the copy loop against a directory or an unmounted
+     * drive and report a misleading ENOENT/ENOSPC instead. */
+    {
+        char od = (on[1] == ':' && on[0] >= 'D' && on[0] <= 'G') ? on[0] : 'C';
+        char nd = (nn[1] == ':' && nn[0] >= 'D' && nn[0] <= 'G') ? nn[0] : 'C';
+        if (od == nd) {
+            rt_sync_errno(EIO);
+            return -1;
+        }
+    }
+    if (st.kind == 4u) {          /* directories cannot be copied this way */
+        errno = EISDIR;
+        return -1;
+    }
     in = sys_open_ex(on, 0);
     if (in < 0) {
-        errno = ENOENT;
+        rt_sync_errno(ENOENT);
         return -1;
     }
     out = sys_open_ex(nn, MINIOS_O_CREAT | MINIOS_O_TRUNC | MINIOS_O_WRITE);
     if (out < 0) {
         (void)sys_close(in);
-        errno = ENOSPC;
+        rt_sync_errno(ENOSPC);
         return -1;
     }
 
@@ -609,11 +627,11 @@ int rename(const char *oldpath, const char *newpath) {
 
     if (left != 0) {
         (void)sys_unlink(nn);
-        errno = EIO;
+        rt_sync_errno(EIO);
         return -1;
     }
     if (sys_unlink(on) < 0) {
-        errno = EIO;
+        rt_sync_errno(EIO);
         return -1;
     }
     return 0;

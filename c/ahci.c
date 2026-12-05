@@ -5,6 +5,13 @@
 #include "ahci.h"
 #include "pci.h"
 
+extern unsigned long long kernel_uptime_us(void);
+/* Wall-clock budget for every port wait.  A spin count is not a timeout:
+ * 500000 port reads is milliseconds on a fast host, so it cut the wait
+ * short long before the intended 2 s - the same bug 4fb3d16 fixed in
+ * ata.c and nvme.c. */
+#define AHCI_WAIT_US 2000000ull
+
 typedef unsigned char      u8;
 typedef unsigned short     u16;
 typedef unsigned int       u32;
@@ -87,17 +94,22 @@ static int ahci_stop_port(volatile u32 *p) {
     u32 cmd = p[P_CMD];
     cmd &= ~(PCMD_ST | PCMD_FRE);
     p[P_CMD] = cmd;
-    for (u32 i = 0; i < 500000u; i++) {
+    unsigned long long dl = kernel_uptime_us() + AHCI_WAIT_US;
+    for (u32 i = 0;; i++) {
         u32 cur = p[P_CMD];
         if (!(cur & (PCMD_FR | PCMD_CR)))
             return 1;
+        if ((i & 0x3FFu) == 0u && kernel_uptime_us() >= dl)
+            return 0;
     }
-    return 0;
 }
 
 static int ahci_start_port(volatile u32 *p) {
-    for (u32 i = 0; i < 500000u; i++) {
+    unsigned long long dl = kernel_uptime_us() + AHCI_WAIT_US;
+    for (u32 i = 0; i < 400000000u; i++) {
         if (!(p[P_CMD] & PCMD_CR))
+            break;
+        if ((i & 0x3FFu) == 0u && kernel_uptime_us() >= dl)
             break;
     }
     if (p[P_CMD] & PCMD_CR)
@@ -113,8 +125,11 @@ static int ahci_start_port(volatile u32 *p) {
 static int ahci_exec_port(volatile u32 *p, u8 ata_cmd, u32 lba,
                           int is_write, u32 data_len) {
     /* Wait for port Task File not busy (BSY=0x80, DRQ=0x08). */
-    for (u32 i = 0; i < 500000u; i++) {
+    unsigned long long dl = kernel_uptime_us() + AHCI_WAIT_US;
+    for (u32 i = 0; i < 400000000u; i++) {
         if (!(p[P_TFD] & 0x88u))
+            break;
+        if ((i & 0x3FFu) == 0u && kernel_uptime_us() >= dl)
             break;
     }
     if (p[P_TFD] & 0x88u)
@@ -162,8 +177,8 @@ static int ahci_exec_port(volatile u32 *p, u8 ata_cmd, u32 lba,
     p[P_CI] = 1u;
 
     /* Poll until Command Issue bit 0 clears or error fires. */
-    u32 t0 = kernel_ticks();
-    for (u32 spin = 0; spin < 4000000u; spin++) {
+    unsigned long long t0 = kernel_uptime_us();
+    for (u32 spin = 0; spin < 400000000u; spin++) {
         u32 is = p[P_IS];
         if (is & PIS_TFES) {
             p[P_IS] = is;
@@ -171,7 +186,7 @@ static int ahci_exec_port(volatile u32 *p, u8 ata_cmd, u32 lba,
         }
         if (!(p[P_CI] & 1u))
             break;
-        if ((spin & 0x3FFFu) == 0u && (kernel_ticks() - t0) > 300u)
+        if ((spin & 0x3FFFu) == 0u && (kernel_uptime_us() - t0) > 3000000ull)
             return 0;
     }
     if (p[P_CI] & 1u)
@@ -299,8 +314,11 @@ int ahci_init(void) {
         /* BIOS/OS Handoff if supported by HBA (CAP2 bit 0). */
         if (abar[HBA_CAP2] & 1u) {
             abar[HBA_BOHC] |= 2u; /* OOS = 1 */
-            for (u32 i = 0; i < 200000u; i++) {
+            unsigned long long bdl = kernel_uptime_us() + AHCI_WAIT_US;
+            for (u32 i = 0; i < 400000000u; i++) {
                 if (!(abar[HBA_BOHC] & 1u))
+                    break;
+                if ((i & 0x3FFu) == 0u && kernel_uptime_us() >= bdl)
                     break;
             }
         }

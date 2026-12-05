@@ -12,6 +12,8 @@
  * bitfields, no 64-bit division, no empty inline assembly templates.
  */
 #include "e1000.h"
+
+extern unsigned long long kernel_uptime_us(void);
 #include "pci.h"
 
 typedef unsigned char      u8;
@@ -70,6 +72,7 @@ static u32           e1000_rx_cur;
 static u32           e1000_tx_cur;
 static u32           e1000_tx_pkts;
 static u32           e1000_rx_pkts;
+static u32           e1000_rx_dropped;
 
 static void e1000_wr(u32 off, u32 val)
 {
@@ -107,14 +110,19 @@ static int e1000_eeprom_read(u8 addr, u16 *out)
     u32 v;
 
     e1000_wr(E1000_EERD, ((u32)addr << 8) | 1u);
-    for (i = 0u; i < 100000u; i++) {
+    /* Wall clock, not a read count: MMIO reads are fast enough that 100000 of
+     * them finish well inside the time an EEPROM word really needs, and the
+     * cap then becomes the timeout instead of the budget. */
+    unsigned long long dl = kernel_uptime_us() + 100000ull;
+    for (i = 0u;; i++) {
         v = e1000_rd(E1000_EERD);
         if ((v & 0x10u) != 0u || (v & 0x2u) != 0u) {
             *out = (u16)(v >> 16);
             return 1;
         }
+        if ((i & 0x3FFu) == 0u && kernel_uptime_us() >= dl)
+            return 0;
     }
-    return 0;
 }
 
 static void e1000_mac_from_eeprom(void)
@@ -373,13 +381,12 @@ int e1000_send(const unsigned char *frame, unsigned int len)
     e1000_tx_cur = (i + 1u) & (E1000_TX_DESC - 1u);
     e1000_wr(E1000_TDT, e1000_tx_cur);
 
-    t0 = kernel_ticks();
-    spin = 0u;
+    /* 500 ms of wall clock.  The extra "spin > 2000000" guard won that race on
+     * a fast host (a few milliseconds of descriptor reads), so the 50-tick
+     * budget it was meant to guard never actually applied. */
+    unsigned long long deadline_us = kernel_uptime_us() + 500000ull;
     while ((d[3] & 1u) == 0u) {
-        if ((kernel_ticks() - t0) >= 50u)
-            break;
-        spin++;
-        if (spin > 2000000u)
+        if (kernel_uptime_us() >= deadline_us)
             break;
     }
     if ((d[3] & 1u) == 0u)
@@ -401,10 +408,25 @@ int e1000_recv(unsigned char *out, unsigned int max_len)
 
     i = e1000_rx_cur;
     d = e1000_rx_ring + (i << 2);
-    if ((d[3] & 1u) == 0u)
+    if ((d[3] & 1u) == 0u)      /* DD: this descriptor is done */
         return 0;
 
     len = d[2] & 0xFFFFu;
+    /* A descriptor without EOP holds only part of a frame, and the error bits
+     * (20..27) flag frames the hardware already knows are broken.  Both used
+     * to be passed up as if they were complete, and len was never clamped to
+     * the 2 KiB buffer.  Drop such descriptors, but retire them either way -
+     * not doing so would wedge RX on the first bad frame. */
+    if ((d[3] & 2u) == 0u || (d[3] & 0x0FF00000u) != 0u ||
+        len == 0u || len > E1000_BUF_SIZE) {
+        d[3] = 0u;
+        E1000_BARRIER();
+        e1000_wr(E1000_RDT, i);
+        e1000_rx_cur = (i + 1u) & (E1000_RX_DESC - 1u);
+        e1000_rx_dropped++;
+        return 0;
+    }
+
     buf = e1000_dma + E1000_OFF_RX_BUF + i * E1000_BUF_SIZE;
     n = (len < max_len) ? len : max_len;
     for (len = 0u; len < n; len++)

@@ -13,6 +13,7 @@
  *     PS/2 Set 1 scancodes and relative mouse events into existing kernel hooks.
  */
 #include "xhci.h"
+extern unsigned long long kernel_uptime_us(void);
 #include "pci.h"
 
 typedef unsigned char      u8;
@@ -308,8 +309,11 @@ static int xhci_pop_event(u32 *out0, u32 *out1, u32 *out2, u32 *out3) {
 }
 
 static int xhci_wait_cmd(u32 cmd_phys, u8 *out_slot, u8 *out_cc) {
-    u32 start = kernel_ticks();
-    for (u32 spin = 0; spin < 10000000u; spin++) {
+    /* Wall clock: 10 million iterations of an event-ring read is only a few
+     * milliseconds on a fast host, so the 150-tick budget below never got a
+     * chance to apply - the same cap-wins-over-timeout bug as ata.c/nvme.c. */
+    unsigned long long start = kernel_uptime_us();
+    for (u32 spin = 0; spin < 400000000u; spin++) {
         u32 d0, d1, d2, d3;
         if (xhci_pop_event(&d0, &d1, &d2, &d3)) {
             u32 type = (d3 >> 10) & 0x3Fu;
@@ -323,7 +327,7 @@ static int xhci_wait_cmd(u32 cmd_phys, u8 *out_slot, u8 *out_cc) {
             continue;
         }
         if ((spin & 0x3FFu) == 0u) {
-            if ((u32)(kernel_ticks() - start) >= 150u)
+            if (kernel_uptime_us() - start >= 1500000ull)
                 return 0;
             __asm__ __volatile__("pause");
         }
@@ -339,8 +343,8 @@ static int xhci_cmd(u32 dw0, u32 dw1, u32 dw2, u32 dw3, u8 *out_slot) {
 }
 
 static int xhci_wait_xfer(u8 slot_id, u8 ep_id) {
-    u32 start = kernel_ticks();
-    for (u32 spin = 0; spin < 10000000u; spin++) {
+    unsigned long long start = kernel_uptime_us();
+    for (u32 spin = 0; spin < 400000000u; spin++) {
         u32 d0, d1, d2, d3;
         if (xhci_pop_event(&d0, &d1, &d2, &d3)) {
             u32 type = (d3 >> 10) & 0x3Fu;
@@ -356,7 +360,7 @@ static int xhci_wait_xfer(u8 slot_id, u8 ep_id) {
             continue;
         }
         if ((spin & 0x3FFu) == 0u) {
-            if ((u32)(kernel_ticks() - start) >= 150u)
+            if (kernel_uptime_us() - start >= 1500000ull)
                 return 0;
             __asm__ __volatile__("pause");
         }
