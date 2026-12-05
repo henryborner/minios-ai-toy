@@ -29,6 +29,7 @@ static unsigned int sb16_rate    = 22050u;
 static unsigned int sb16_bits    = 16u;
 static unsigned int sb16_ch      = 1u;
 static unsigned int sb16_vol     = 220u;
+static unsigned int sb16_muted   = 0u;
 static unsigned int sb16_ring_r  = 0u;
 static unsigned int sb16_ring_w  = 0u;
 static unsigned int sb16_ring_n  = 0u;
@@ -257,7 +258,7 @@ void sb16_get_info(struct audio_info *out) {
     out->queued_bytes = sb16_ring_n;
     out->buf_cap      = SB_RING_CAP;
     out->irq_count    = sb16_irqs;
-    out->reserved     = 0u;
+    out->muted        = sb16_muted;
     irq_restore(fl);
 }
 
@@ -324,7 +325,14 @@ int sb16_ctl(unsigned int cmd, unsigned int val) {
         /* Set volume (0..255) */
         if (val > 255u) val = 255u;
         sb16_vol = val;
-        sb_apply_volume(val);
+        sb_apply_volume(sb16_muted ? 0u : sb16_vol);
+    } else if (cmd == 4u) {
+        /* Mute: 0 = unmute, 1 = mute, 2 = toggle */
+        if (val == 0u) sb16_muted = 0u;
+        else if (val == 1u) sb16_muted = 1u;
+        else if (val == 2u) sb16_muted ^= 1u;
+        else { irq_restore(fl); return -1; }
+        sb_apply_volume(sb16_muted ? 0u : sb16_vol);
     } else {
         irq_restore(fl);
         return -1;

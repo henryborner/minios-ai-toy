@@ -1347,7 +1347,18 @@ static inline int ui_menu_popup(UiCtx *u, int id, int x, int y, int w,
             iy += sep_h;
             continue;
         }
-        int ihov = ui_hit(u->mx, u->my, x + 3, iy, w - 6, item_h);
+        int disabled = 0;
+        int chk = -1;
+        if (it[0] == '!' && it[1] == ' ') {
+            disabled = 1;
+            it += 2;
+        }
+        if (it[0] == '[' && (it[1] == 'x' || it[1] == 'X' || it[1] == ' ') &&
+            it[2] == ']' && it[3] == ' ') {
+            chk = (it[1] == 'x' || it[1] == 'X') ? 1 : 0;
+            it += 4;
+        }
+        int ihov = !disabled && ui_hit(u->mx, u->my, x + 3, iy, w - 6, item_h);
         if (ihov) {
             minios_canvas_rect(x + 3, iy, w - 6, item_h, ui_sel_bg());
             if (u->mouse_pressed) {
@@ -1355,8 +1366,11 @@ static inline int ui_menu_popup(UiCtx *u, int id, int x, int y, int w,
                 u->open_popup_id = 0;
             }
         }
-        uint32_t lfg = ihov ? ui_sel_fg() : ui_pri();
-        uint32_t rfg = ihov ? ui_sel_fg() : ui_sec();
+        uint32_t lfg = disabled ? ui_sec() : (ihov ? ui_sel_fg() : ui_pri());
+        uint32_t rfg = disabled ? ui_sec() : (ihov ? ui_sel_fg() : ui_sec());
+        int tx = (chk >= 0) ? (x + 22) : (x + 10);
+        if (chk == 1)
+            ui_checkmark(x + 8, iy + (item_h - 8) / 2, lfg);
         const char *tab = strchr(it, '\t');
         int ty = iy + (item_h - UI_CHAR_H) / 2;
         if (tab) {
@@ -1367,10 +1381,10 @@ static inline int ui_menu_popup(UiCtx *u, int id, int x, int y, int w,
             lbuf[ln] = '\0';
             const char *hint = tab + 1;
             int rw = (int)strlen(hint) * UI_CHAR_W + 8;
-            ui_text_clip(x + 10, ty, lbuf, w - rw - 16, lfg);
+            ui_text_clip(tx, ty, lbuf, w - rw - (tx - x) - 6, lfg);
             minios_canvas_text(x + w - rw - 2, ty, hint, rfg);
         } else {
-            ui_text_clip(x + 10, ty, it, w - 20, lfg);
+            ui_text_clip(tx, ty, it, w - (tx - x) - 10, lfg);
         }
         iy += item_h;
     }

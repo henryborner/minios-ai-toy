@@ -15,7 +15,7 @@ struct audio_info {
     unsigned int queued_bytes;
     unsigned int buf_cap;
     unsigned int irq_count;
-    unsigned int reserved;
+    unsigned int muted;
 };
 
 int  sb16_init(void);

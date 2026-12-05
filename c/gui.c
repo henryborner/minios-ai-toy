@@ -1,6 +1,7 @@
 #include "gui.h"
 #include "gui_damage.h"
 #include "gui_font.h"
+#include "sb16.h"
 
 /* MiniOS High-Resolution Minimalist Card metrics (active at >= 800px wide). */
 #define UI_HI        (scr_w >= 800)
@@ -85,6 +86,10 @@
 #define HIT_TB_SYS 4
 #define HIT_TB_WIN 5
 #define HIT_TB_CLOCK 6
+#define HIT_TB_VOL 7
+#define HIT_VOL_SLIDER 8
+#define HIT_VOL_MUTE 9
+#define HIT_VOL_SETTINGS 10
 #define HIT_TB_WINDOW_BASE 400000
 #define HIT_MENU_BASE 100
 #define HIT_CTX_BASE 1000
@@ -252,6 +257,8 @@ static struct console *sys_output;
 static int menu_open;
 static int menu_sel = -1;
 static int list_open;
+static int vol_open;
+static int vol_drag;
 static int list_sel;
 static int ctx_open;
 static int ctx_x, ctx_y;
@@ -324,7 +331,8 @@ static int prev_cursor_x, prev_cursor_y, prev_cursor_shape;
 static int prev_buttons, prev_pressed_hit, prev_hover_hit;
 static int prev_focus_win = -1;
 static int prev_icon_sel = -1;
-static int prev_menu_open, prev_list_open, prev_ctx_open;
+static int prev_menu_open, prev_list_open, prev_ctx_open, prev_vol_open;
+static unsigned int prev_vol_val, prev_vol_muted;
 static int prev_menu_sel = -1;
 static int prev_list_sel;
 static int prev_list_y, prev_list_h, prev_win_live;
@@ -505,7 +513,7 @@ static void mark_cells(struct console *c, int row, int first, int end) {
 
 static void mark_clock_rect(void) {
     if (UI_HI)
-        mark_rect(scr_w - 132, TASKBAR_Y, 132, TASKBAR_H);
+        mark_rect(scr_w - 160, TASKBAR_Y, 160, TASKBAR_H);
     else
         mark_rect(scr_w - 56, TASKBAR_Y, 52, 14);
 }
@@ -948,7 +956,7 @@ int gui_runtime_keyboard_wanted(void) {
         if (ci >= 0)
             return canvases[ci].open && canvases[ci].key_capture;
     }
-    return menu_open || list_open;
+    return menu_open || list_open || vol_open;
 }
 
 extern u32 kernel_current_pid(void);
@@ -2729,6 +2737,47 @@ static int taskbar_dynamic_hit(int mx, int my) {
     return -1;
 }
 
+static int vol_w(void) { return UI_HI ? 172 : 136; }
+static int vol_h(void) { return UI_HI ? 84 : 52; }
+static int vol_x(void) { return scr_w - vol_w() - (UI_HI ? 8 : 4); }
+static int vol_y(void) { return TASKBAR_Y - vol_h() - (UI_HI ? 6 : 2); }
+
+static void mark_vol_area(void) {
+    int vx = vol_x(), vy = vol_y(), vw = vol_w(), vh = vol_h();
+    mark_rect(vx - 1, vy - 1, vw + SHADOW_PX + 2, vh + SHADOW_PX + 2);
+}
+
+static void draw_speaker_icon(int x, int y, unsigned int vol, unsigned int muted, u8 fg) {
+    /* Compact 14x12 speaker glyph */
+    fill_rect(x + 1, y + 4, 3, 4, fg);
+    fill_rect(x + 4, y + 3, 2, 6, fg);
+    fill_rect(x + 6, y + 2, 2, 8, fg);
+    if (muted || vol == 0u) {
+        u8 xc = 4; /* red X */
+        for (int i = 0; i < 5; i++) {
+            fill_rect(x + 9 + i, y + 3 + i, 1, 1, xc);
+            fill_rect(x + 13 - i, y + 3 + i, 1, 1, xc);
+        }
+    } else {
+        fill_rect(x + 10, y + 4, 1, 4, fg);
+        if (vol >= 128u) {
+            fill_rect(x + 12, y + 2, 1, 8, fg);
+        }
+    }
+}
+
+static void vol_apply_from_x(int mx) {
+    int vx = vol_x(), vw = vol_w();
+    int sx = vx + (UI_HI ? 14 : 10);
+    int sw = vw - (UI_HI ? 28 : 20);
+    int rel = mx - sx;
+    if (rel < 0) rel = 0;
+    if (rel > sw) rel = sw;
+    unsigned int v = (unsigned int)((rel * 255 + sw / 2) / sw);
+    (void)sb16_ctl(4u, 0u);
+    (void)sb16_ctl(3u, v);
+}
+
 static void draw_taskbar(void) {
     int ty = TASKBAR_Y;
     if (UI_HI && desktop_theme == 3) {
@@ -2757,6 +2806,14 @@ static void draw_taskbar(void) {
             taskbar_button(dx, ty + 1, bw, label, HIT_TB_WINDOW_BASE + id, focus_win == id);
             dx += bw + 4;
         }
+        struct audio_info ai;
+        sb16_get_info(&ai);
+        if (ai.present) {
+            int vp = vol_open || is_pressed(HIT_TB_VOL);
+            classic_bevel(scr_w - 106, ty + 5, 26, TASKBAR_H - 9, vp);
+            draw_speaker_icon(scr_w - 100 + (vp ? 1 : 0), ty + 13 + (vp ? 1 : 0),
+                              ai.volume, ai.muted, 0);
+        }
         int cpress = is_pressed(HIT_TB_CLOCK);
         classic_bevel(scr_w - 76, ty + 5, 70, TASKBAR_H - 9, 1);
         if (cpress)
@@ -2781,8 +2838,10 @@ static void draw_taskbar(void) {
         taskbar_button(50, ty + 1, 52, "Sys", HIT_TB_SYS, 0);
         taskbar_button(104, ty + 1, 56, "Wins", HIT_TB_WIN, list_open);
 
+        struct audio_info ai;
+        sb16_get_info(&ai);
         int dx = 166;
-        int limit = scr_w - 140;
+        int limit = scr_w - (ai.present ? 168 : 140);
         for (int id = 0; id < win_live; id++) {
             if (!taskbar_show(id))
                 continue;
@@ -2796,13 +2855,25 @@ static void draw_taskbar(void) {
             dx += bw + 4;
         }
 
-        /* Minimalist right tray: subtle RAM meter + clean clock */
-        int rx = scr_w - 126;
+        /* Minimalist right tray: subtle RAM meter + speaker + clean clock */
+        int rx = scr_w - (ai.present ? 156 : 126);
         fill_rect(rx, ty + 16, 44, 6, COL_TB_LINE);
         int fill = memory_bar;
         if (fill < 2) fill = 2;
         if (fill > 42) fill = 42;
         fill_rect(rx + 1, ty + 17, fill, 4, COL_ACCENT_HOV);
+        if (ai.present) {
+            int vx = scr_w - 106;
+            int v_hov = inside(pointer_x, pointer_y, vx, ty + 1, 28, TASKBAR_H - 1);
+            if (vol_open || is_pressed(HIT_TB_VOL))
+                fill_rect(vx, ty + 1, 28, TASKBAR_H - 1, COL_TB_ACT);
+            else if (v_hov)
+                fill_rect(vx, ty + 1, 28, TASKBAR_H - 1, COL_TB_HOV);
+            draw_speaker_icon(vx + 7, ty + 13, ai.volume, ai.muted,
+                              (vol_open || v_hov) ? COL_ACCENT_HOV : 15);
+            if (vol_open)
+                fill_rect(vx + 5, ty + TASKBAR_H - 2, 18, 2, COL_ACCENT_HOV);
+        }
         int c_hov = inside(pointer_x, pointer_y, scr_w - 76, ty + 1, 74, TASKBAR_H - 1);
         if (is_pressed(HIT_TB_CLOCK))
             fill_rect(scr_w - 76, ty + 1, 74, TASKBAR_H - 1, COL_TB_ACT);
@@ -2836,6 +2907,17 @@ static void draw_taskbar(void) {
         dx += bw + 2;
     }
 
+    {
+        struct audio_info ai;
+        sb16_get_info(&ai);
+        if (ai.present) {
+            int vx = scr_w - 76;
+            int vp = vol_open || is_pressed(HIT_TB_VOL);
+            fill_rect(vx, ty + 2, 18, 10, 0);
+            fill_rect(vx + 1, ty + 3, 16, 8, vp ? 1 : 15);
+            text(vx + 5, ty + 3, ai.muted ? "x" : "V", vp ? 15 : 0);
+        }
+    }
     int cx = scr_w - 56;
     int cpress = is_pressed(HIT_TB_CLOCK);
     fill_rect(cx, ty + 2, 52, 10, 0);
@@ -3239,6 +3321,81 @@ static void draw_list(void) {
     clip_full();
 }
 
+static void draw_vol_popup(void) {
+    if (!vol_open)
+        return;
+    struct audio_info ai;
+    sb16_get_info(&ai);
+    int vx = vol_x(), vy = vol_y(), vw = vol_w(), vh = vol_h();
+    int pct = (int)((ai.volume * 100u + 127u) / 255u);
+    char pbuf[10];
+    if (ai.muted) {
+        pbuf[0] = 'M'; pbuf[1] = 'u'; pbuf[2] = 't'; pbuf[3] = 'e'; pbuf[4] = 'd'; pbuf[5] = 0;
+    } else {
+        int n = 0;
+        if (pct >= 100) { pbuf[n++] = '1'; pbuf[n++] = '0'; pbuf[n++] = '0'; }
+        else if (pct >= 10) { pbuf[n++] = (char)('0' + pct / 10); pbuf[n++] = (char)('0' + pct % 10); }
+        else { pbuf[n++] = (char)('0' + pct); }
+        pbuf[n++] = '%'; pbuf[n] = 0;
+    }
+
+    if (UI_HI) {
+        draw_shadow(vx, vy, vw, vh);
+        if (desktop_theme == 3) {
+            classic_bevel(vx, vy, vw, vh, 0);
+            text(vx + 12, vy + 10, "Volume", 0);
+            text(vx + vw - 48, vy + 10, pbuf, ai.muted ? 4 : 0);
+        } else {
+            draw_card(vx, vy, vw, vh, COL_CARD_SURF, COL_ACCENT);
+            fill_rect(vx + 1, vy + 1, vw - 2, 26, COL_CARD_BG);
+            fill_rect(vx + 1, vy + 27, vw - 2, 1, COL_BORDER_IN);
+            text(vx + 12, vy + 6, "Volume", COL_TEXT_PRI);
+            text(vx + vw - 50, vy + 6, pbuf, ai.muted ? 4 : COL_ACCENT);
+        }
+
+        int sx = vx + 14, sy = vy + 38, sw = vw - 28;
+        int fill_w = (int)((ai.volume * (unsigned int)sw) / 255u);
+        fill_rect(sx, sy, sw, 6, desktop_theme == 3 ? 8 : COL_BORDER);
+        if (fill_w > 0)
+            fill_rect(sx, sy, fill_w, 6, ai.muted ? 8 : (desktop_theme == 3 ? 1 : COL_ACCENT));
+        int kx = sx + (int)((ai.volume * (unsigned int)(sw - 8)) / 255u);
+        fill_rect(kx, sy - 4, 8, 14, desktop_theme == 3 ? 15 : COL_TEXT_PRI);
+        fill_rect(kx + 1, sy - 3, 6, 12, ai.muted ? 8 : COL_ACCENT_HOV);
+
+        int by = vy + 56, bh = 20;
+        int m_hov = inside(pointer_x, pointer_y, vx + 12, by, 68, bh);
+        int s_hov = inside(pointer_x, pointer_y, vx + vw - 80, by, 68, bh);
+        if (desktop_theme == 3) {
+            classic_bevel(vx + 12, by, 68, bh, is_pressed(HIT_VOL_MUTE) || ai.muted);
+            text(vx + 20, by + 2, ai.muted ? "Unmute" : "Mute", 0);
+            classic_bevel(vx + vw - 80, by, 68, bh, is_pressed(HIT_VOL_SETTINGS));
+            text(vx + vw - 72, by + 2, "Sound", 0);
+        } else {
+            u8 mbg = ai.muted ? COL_ACCENT : (m_hov ? COL_CARD_HOV : COL_CARD_BG);
+            u8 mfg = ai.muted ? 15 : COL_TEXT_PRI;
+            draw_card(vx + 12, by, 68, bh, mbg, COL_BORDER);
+            text(vx + (ai.muted ? 20 : 28), by + 2, ai.muted ? "Unmute" : "Mute", mfg);
+            draw_card(vx + vw - 80, by, 68, bh, s_hov ? COL_CARD_HOV : COL_CARD_BG, COL_BORDER);
+            text(vx + vw - 66, by + 2, "Sound", COL_TEXT_PRI);
+        }
+        return;
+    }
+
+    fill_rect(vx + 2, vy + 2, vw, vh, 8);
+    fill_rect(vx, vy, vw, vh, 0);
+    fill_rect(vx + 1, vy + 1, vw - 2, vh - 2, 7);
+    text(vx + 6, vy + 4, "Vol", 0);
+    text(vx + vw - 42, vy + 4, pbuf, ai.muted ? 4 : 1);
+    int sx = vx + 10, sy = vy + 20, sw = vw - 20;
+    int fill_w = (int)((ai.volume * (unsigned int)sw) / 255u);
+    fill_rect(sx, sy, sw, 4, 8);
+    if (fill_w > 0) fill_rect(sx, sy, fill_w, 4, ai.muted ? 8 : 1);
+    fill_rect(vx + 10, vy + 32, 52, 14, ai.muted ? 4 : 15);
+    text(vx + 16, vy + 35, ai.muted ? "Unm" : "Mute", ai.muted ? 15 : 0);
+    fill_rect(vx + vw - 62, vy + 32, 52, 14, 15);
+    text(vx + vw - 56, vy + 35, "Sound", 0);
+}
+
 
 
 static void cursor_set(int r, int c, u8 col) {
@@ -3335,6 +3492,7 @@ static void open_context(int x, int y) {
     ctx_open = 1;
     menu_open = 0;
     list_open = 0;
+    vol_open = 0;
 }
 
 static void activate_context(int idx) {
@@ -4161,7 +4319,7 @@ static void mark_icon_area(int i) {
 
 static int is_taskbar_hit(int hit) {
     return hit == HIT_START || hit == HIT_TB_SYS || hit == HIT_TB_WIN ||
-           hit == HIT_TB_CLOCK ||
+           hit == HIT_TB_CLOCK || hit == HIT_TB_VOL ||
            (hit >= HIT_TB_WINDOW_BASE && hit < HIT_TB_WINDOW_BASE + win_live);
 }
 
@@ -4335,6 +4493,7 @@ static void gui_observe(void) {
         prev_icon_sel = icon_sel;
         prev_menu_open = menu_open;
         prev_list_open = list_open;
+    prev_vol_open = vol_open;
         prev_list_sel = list_sel;
         prev_list_y = list_y();
         prev_list_h = list_height();
@@ -4407,7 +4566,7 @@ static void gui_observe(void) {
             mark_window(focus_win);
     }
     if (list_changed || focus_changed || prev_menu_open != menu_open ||
-        prev_list_open != list_open ||
+        prev_list_open != list_open || prev_vol_open != vol_open ||
         (UI_HI && pointer_moved &&
          (prev_pointer_y >= TASKBAR_Y || pointer_y >= TASKBAR_Y)) ||
         (pressed_changed &&
@@ -4444,6 +4603,20 @@ static void gui_observe(void) {
         if (prev_win_live != win_live || list_changed || focus_changed ||
             list_sel != prev_list_sel || input_changed)
             mark_list_area(ly, lh);
+    }
+
+    {
+        struct audio_info ai;
+        sb16_get_info(&ai);
+        if (ai.present && (ai.volume != prev_vol_val || ai.muted != prev_vol_muted))
+            mark_taskbar();
+        if (prev_vol_open != vol_open) {
+            mark_vol_area();
+        } else if (vol_open && (input_changed || ai.volume != prev_vol_val || ai.muted != prev_vol_muted)) {
+            mark_vol_area();
+        }
+        prev_vol_val = ai.volume;
+        prev_vol_muted = ai.muted;
     }
 
     if (prev_ctx_open != ctx_open) {
@@ -4495,6 +4668,7 @@ static void gui_observe(void) {
     prev_menu_open = menu_open;
     prev_menu_sel = menu_sel;
     prev_list_open = list_open;
+    prev_vol_open = vol_open;
     prev_list_sel = list_sel;
     prev_list_y = ly;
     prev_list_h = lh;
@@ -4555,6 +4729,7 @@ static void gui_compose_rect(struct rect r) {
     draw_snap_preview();
     draw_menu();
     draw_list();
+    draw_vol_popup();
     draw_context();
     cursor_draw_art();
     compose_active = 0;
@@ -4654,6 +4829,29 @@ static int hit_test(int x, int y) {
         }
         return HIT_NONE;
     }
+    if (vol_open) {
+        int vx = vol_x(), vy = vol_y(), vw = vol_w();
+        if (UI_HI) {
+            if (inside(x, y, vx + 10, vy + 30, vw - 20, 22))
+                return HIT_VOL_SLIDER;
+            if (inside(x, y, vx + 12, vy + 56, 68, 20))
+                return HIT_VOL_MUTE;
+            if (inside(x, y, vx + vw - 80, vy + 56, 68, 20))
+                return HIT_VOL_SETTINGS;
+            if (inside(x, y, scr_w - 106, TASKBAR_Y, 28, TASKBAR_H))
+                return HIT_TB_VOL;
+        } else {
+            if (inside(x, y, vx + 8, vy + 16, vw - 16, 12))
+                return HIT_VOL_SLIDER;
+            if (inside(x, y, vx + 10, vy + 32, 52, 14))
+                return HIT_VOL_MUTE;
+            if (inside(x, y, vx + vw - 62, vy + 32, 52, 14))
+                return HIT_VOL_SETTINGS;
+            if (inside(x, y, scr_w - 76, TASKBAR_Y, 18, 14))
+                return HIT_TB_VOL;
+        }
+        return HIT_NONE;
+    }
     if (list_open) {
         int ly = list_y(), lh = list_height();
         int list_max = UI_HI ? ((lh - LIST_HDR_H - 28) / LIST_ITEM_H)
@@ -4686,6 +4884,7 @@ static int hit_test(int x, int y) {
             if (inside(x, y, 0, TASKBAR_Y, 48, TASKBAR_H)) return HIT_START;
             if (inside(x, y, 50, TASKBAR_Y, 52, TASKBAR_H)) return HIT_TB_SYS;
             if (inside(x, y, 104, TASKBAR_Y, 56, TASKBAR_H)) return HIT_TB_WIN;
+            { struct audio_info ai; sb16_get_info(&ai); if (ai.present && inside(x, y, scr_w - 106, TASKBAR_Y, 28, TASKBAR_H)) return HIT_TB_VOL; }
             if (inside(x, y, scr_w - 76, TASKBAR_Y, 76, TASKBAR_H)) return HIT_TB_CLOCK;
             int id = taskbar_dynamic_hit(x, y);
             return id >= 0 ? (HIT_TB_WINDOW_BASE + id) : HIT_NONE;
@@ -4693,6 +4892,7 @@ static int hit_test(int x, int y) {
         if (inside(x, y, 2, TASKBAR_Y, 44, 14)) return HIT_START;
         if (inside(x, y, 48, TASKBAR_Y, 50, 14)) return HIT_TB_SYS;
         if (inside(x, y, 100, TASKBAR_Y, 56, 14)) return HIT_TB_WIN;
+        { struct audio_info ai; sb16_get_info(&ai); if (ai.present && inside(x, y, scr_w - 76, TASKBAR_Y, 18, 14)) return HIT_TB_VOL; }
         if (inside(x, y, scr_w - 56, TASKBAR_Y, 52, 14)) return HIT_TB_CLOCK;
         int id = taskbar_dynamic_hit(x, y);
         return id >= 0 ? (HIT_TB_WINDOW_BASE + id) : HIT_NONE;
@@ -4997,6 +5197,7 @@ static void activate_hit(int hit) {
         menu_open = !menu_open;
         menu_sel = -1;
         list_open = 0;
+        vol_open = 0;
         return;
     }
     if (hit >= HIT_TB_WINDOW_BASE && hit < HIT_TB_WINDOW_BASE + win_live) {
@@ -5004,11 +5205,13 @@ static void activate_hit(int hit) {
         return;
     }
     if (hit == HIT_TB_SYS) { gui_shell_exec("settings system"); return; }
-    if (hit == HIT_TB_CLOCK) { gui_shell_exec("clock"); return; }
+    if (hit == HIT_TB_CLOCK) { vol_open = 0; gui_shell_exec("clock"); return; }
+    if (hit == HIT_TB_VOL) { vol_open = !vol_open; vol_drag = 0; menu_open = 0; list_open = 0; return; }
     if (hit == HIT_TB_WIN) {
         list_open = !list_open;
         list_sel = list_show(focus_win) ? focus_win : list_first();
         menu_open = 0;
+        vol_open = 0;
         return;
     }
     if (hit >= HIT_MAX_BASE && hit < HIT_MAX_BASE + win_live) {
@@ -5195,6 +5398,41 @@ void gui_mouse_event(int x, int y, int buttons) {
         int cy = y - canvas_content_y(&wins[cid]);
         canvas_push_event(GUI_EV_MOUSE_UP, cx, cy, (u32)buttons, 0);
         canvas_rdrag_slot = -1;
+        last_buttons = buttons;
+        return;
+    }
+
+    if (vol_open) {
+        if (press) {
+            if (hit == HIT_VOL_SLIDER) {
+                vol_drag = 1;
+                pressed_hit = hit;
+                vol_apply_from_x(x);
+            } else if (hit == HIT_VOL_MUTE || hit == HIT_VOL_SETTINGS || hit == HIT_TB_VOL) {
+                pressed_hit = hit;
+            } else {
+                int vx = vol_x(), vy = vol_y(), vw = vol_w(), vh = vol_h();
+                if (!inside(x, y, vx, vy, vw, vh)) {
+                    vol_open = 0;
+                    vol_drag = 0;
+                }
+                pressed_hit = HIT_NONE;
+            }
+        } else if (vol_drag && (buttons & 1)) {
+            vol_apply_from_x(x);
+        }
+        if (release) {
+            vol_drag = 0;
+            if (pressed_hit == HIT_VOL_MUTE && hit == HIT_VOL_MUTE) {
+                (void)sb16_ctl(4u, 2u);
+            } else if (pressed_hit == HIT_VOL_SETTINGS && hit == HIT_VOL_SETTINGS) {
+                vol_open = 0;
+                gui_shell_exec("settings sound");
+            } else if (pressed_hit == HIT_TB_VOL && hit == HIT_TB_VOL) {
+                vol_open = 0;
+            }
+            pressed_hit = HIT_NONE;
+        }
         last_buttons = buttons;
         return;
     }
@@ -5481,6 +5719,10 @@ void gui_key_ex(u8 key, u8 mods) {
             ctx_open = 0;
         return;
     }
+    if (vol_open) {
+        if (key == 27) { vol_open = 0; vol_drag = 0; }
+        return;
+    }
     if (list_open) {
         if (key == 27) {
             list_open = 0;
@@ -5580,6 +5822,7 @@ void gui_special(int key) {
         list_open = !list_open;
         list_sel = list_show(focus_win) ? focus_win : list_first();
         menu_open = 0;
+        vol_open = 0;
     } else if (key == 5) {
         focus_window(WIN_C1);
         menu_open = 0;

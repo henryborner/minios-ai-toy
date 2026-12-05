@@ -31,6 +31,7 @@ ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 
 from fat32_test import Hmp, free_port, wait_for, get_metrics  # noqa: E402
+from kernel_k10_test import screendump, roi_diff_count, mouse_click  # noqa: E402
 from sdk_mex_test import inject as inject_floppy  # noqa: E402
 
 QEMU = os.environ.get(
@@ -138,13 +139,35 @@ int main(void) {
         }
     }
 
-    /* 4. Volume control & stop/flush */
+    /* 4. Volume control, mute/unmute/toggle & stop/flush */
     if (minios_audio_ctl(3u, 180u) != 0) {
         fail("ctl_vol", -1, 0);
         errs++;
     }
-    if (minios_audio_info(&ai) != 0 || ai.volume != 180u) {
+    if (minios_audio_info(&ai) != 0 || ai.volume != 180u || ai.muted != 0u) {
         fail("vol_readback", (int)ai.volume, 180);
+        errs++;
+    }
+    if (minios_audio_ctl(4u, 1u) != 0 || minios_audio_info(&ai) != 0 ||
+        ai.muted != 1u || ai.volume != 180u) {
+        fail("mute_on", (int)ai.muted, 1);
+        errs++;
+    }
+    if (minios_audio_ctl(4u, 0u) != 0 || minios_audio_info(&ai) != 0 ||
+        ai.muted != 0u || ai.volume != 180u) {
+        fail("mute_off", (int)ai.muted, 0);
+        errs++;
+    }
+    if (minios_audio_ctl(4u, 2u) != 0 || minios_audio_info(&ai) != 0 || ai.muted != 1u) {
+        fail("mute_toggle1", (int)ai.muted, 1);
+        errs++;
+    }
+    if (minios_audio_ctl(4u, 2u) != 0 || minios_audio_info(&ai) != 0 || ai.muted != 0u) {
+        fail("mute_toggle2", (int)ai.muted, 0);
+        errs++;
+    }
+    if (minios_audio_ctl(4u, 9u) != -1) {
+        fail("mute_bad_val", 0, -1);
         errs++;
     }
     if (minios_audio_ctl(0u, 0u) != 0) {
@@ -240,14 +263,37 @@ def main() -> int:
             assert b"AUDIOTST_FAIL" not in data, f"audiotst failed: {data[-600:]!r}"
             print("[PASS] 2. AUDIOTST.MEX: 16-bit DMA5 + 8-bit DMA1 + IRQ5 + ctl + EFAULT OK", flush=True)
 
+            # 3. Taskbar volume tray icon + popup open/mute/slider/dismiss ROI check
+            popup_roi = (840, 636, 178, 92)
+            img_before = screendump(h, td_path / "vol_before.ppm")
+            assert img_before.size == (1024, 768), f"unexpected size {img_before.size}"
+            mouse_click(h, 932, 750, settle=0.5)
+            img_open = screendump(h, td_path / "vol_open.ppm")
+            diff_open = roi_diff_count(img_before, img_open, popup_roi)
+            assert diff_open > 3000, f"volume popup did not open (diff={diff_open})"
+            mouse_click(h, 890, 706, settle=0.4)   # Mute button
+            mouse_click(h, 940, 680, settle=0.4)   # Slider drag/click (unmutes)
+            mouse_click(h, 500, 300, settle=0.5)   # Click outside to close
+            img_after = screendump(h, td_path / "vol_after.ppm")
+            diff_ghost = roi_diff_count(img_before, img_after, popup_roi)
+            assert diff_ghost == 0, f"volume popup left ghost pixels: {diff_ghost}"
+            print(f"[PASS] 3. Taskbar volume tray popup open/interact/dismiss OK (diff={diff_open}, ghost=0)", flush=True)
+
+            # 4. Launch settings sound tab, verify render & clean close
             f1, _ = get_metrics(h, log)
+            h.type("settings sound\n")
+            time.sleep(2.5)
+            img_set = screendump(h, td_path / "settings_sound.ppm")
+            assert roi_diff_count(img_after, img_set) > 20000, "settings sound window did not render"
+            h.cmd("sendkey esc")
+            time.sleep(1.2)
             off = log.stat().st_size
             h.type("audiotst\n")
             data = wait_probe(log, off, 30.0)
             assert b"AUDIOTST_FAIL" not in data, f"audiotst run 2 failed: {data[-600:]!r}"
             f2, tot = get_metrics(h, log)
-            assert f1 == f2, f"frame leak across audiotst: before={f1} after={f2}"
-            print(f"[PASS] 3. 0-frame-leak verified ({f2}/{tot})", flush=True)
+            assert f1 == f2, f"frame leak across settings+audiotst: before={f1} after={f2}"
+            print(f"[PASS] 4. SETTINGS.MEX Sound tab + 0-frame-leak verified ({f2}/{tot})", flush=True)
 
             h.cmd("quit")
         finally:

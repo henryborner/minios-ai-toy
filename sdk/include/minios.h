@@ -399,7 +399,7 @@ struct minios_audio_info {
     uint32_t queued_bytes;
     uint32_t buf_cap;
     uint32_t irq_count;
-    uint32_t reserved;
+    uint32_t muted;
 };
 static inline int minios_audio_info(struct minios_audio_info *out) {
     uint32_t ret;
