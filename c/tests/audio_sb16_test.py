@@ -121,6 +121,29 @@ int main(void) {
 
     uint32_t after16_irqs = ai.irq_count;
 
+    /* 2b. 16-bit STEREO 22050 Hz PCM (verifies 4 KiB half-buffer cadence = 2048 words/IRQ) */
+    if (minios_audio_config(22050u, 16u, 2u) != 0) {
+        fail("cfg_16stereo", -1, 0);
+        errs++;
+    } else {
+        int w = minios_audio_write(pcm16_buf, sizeof(pcm16_buf));
+        if (w != (int)sizeof(pcm16_buf)) {
+            fail("write_16stereo", w, (int)sizeof(pcm16_buf));
+            errs++;
+        } else if (wait_drained(after16_irqs + 2u, 3000u, &ai) != 0) {
+            fail("drain_16stereo_irq", (int)(ai.irq_count - after16_irqs), 2);
+            errs++;
+        } else {
+            uint32_t delta = ai.irq_count - after16_irqs;
+            /* 16 KiB = 4 halves + 2 silent halves -> ~4..6 IRQs (broken /4 cadence fired ~10+ IRQs) */
+            if (delta < 2u || delta > 7u) {
+                fail("stereo_cadence_irqs", (int)delta, 5);
+                errs++;
+            }
+        }
+    }
+    after16_irqs = ai.irq_count;
+
     /* 3. 8-bit mono 11025 Hz PCM (DMA ch1 + IRQ 5) */
     if (minios_audio_config(11025u, 8u, 1u) != 0) {
         fail("cfg_8bit", -1, 0);
@@ -187,6 +210,12 @@ int main(void) {
     }
     if (minios_audio_config(22050u, 24u, 1u) != -1) {
         fail("bad_bits", 0, -1);
+        errs++;
+    }
+
+    /* 5b. Oversized write (> 32 KiB) -> EINVAL */
+    if (minios_audio_write(pcm16_buf, 40000u) != -1 || minios_last_errno() != EINVAL) {
+        fail("einval_oversize", minios_last_errno(), EINVAL);
         errs++;
     }
 

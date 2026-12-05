@@ -561,13 +561,18 @@ static void draw_prompt_overlay(void) {
 }
 
 static void redraw_all(void) {
+    /* Start the frame through the kit rather than repeating two of its three
+     * steps by hand: the hand-rolled version lost u->frame_ms, which is what
+     * ui_btn_ex()/ui_textbox()/ui_menu_popup() compare against to time double
+     * clicks - with frame_ms frozen at 0, any two clicks on the same control
+     * counted as a double click no matter how far apart they were. */
+    ui_ctx_begin_frame(&g_ui);
+
     /* Background & canvas frame */
-    minios_canvas_clear(UI_COL_BG);
     minios_canvas_box(g_cx - 1, g_cy - 1, g_cw + 2, g_ch + 2, UI_COL_BDR);
     minios_canvas_blit32(g_cx, g_cy, g_cw, g_ch, g_pix);
 
     /* Top Menu Bar */
-    (void)ui_theme_sync();
     static const char *const k_pmenus[4] = { "File", "Edit", "Tools", "Brush" };
     int menu_xs[4] = { 0, 0, 0, 0 };
     int open_menu = ui_menubar(&g_ui, 500, 0, 0, g_w, MENU_H, k_pmenus, 4, menu_xs);
@@ -638,10 +643,10 @@ static void redraw_all(void) {
             "New / Clear\tX", "Open...\tO", "Save\tS", "Save As...\tA", "---", "Exit\tEsc"
         };
         int mi = ui_menu_popup(&g_ui, 500, menu_xs[0], MENU_H, 164, fitems, 6);
-        if (mi == 0) { save_undo(); clear_canvas_buf(); }
-        else if (mi == 1) { ui_file_dlg_open(&g_fdlg, 0, g_path); g_fdlg_mode = 1; }
-        else if (mi == 2) { start_save_ppm(0); }
-        else if (mi == 3) { ui_file_dlg_open(&g_fdlg, 1, g_path); g_fdlg_mode = 2; }
+        if (mi == 0) { save_undo(); clear_canvas_buf(); g_ui.dirty = 1; }
+        else if (mi == 1) { ui_file_dlg_open(&g_fdlg, 0, g_path); g_fdlg_mode = 1; g_ui.mouse_pressed = 0; g_ui.dirty = 1; }
+        else if (mi == 2) { start_save_ppm(0); g_ui.dirty = 1; }
+        else if (mi == 3) { ui_file_dlg_open(&g_fdlg, 1, g_path); g_fdlg_mode = 2; g_ui.mouse_pressed = 0; g_ui.dirty = 1; }
         else if (mi == 5) { g_paint_quit = 1; }
     } else if (open_menu == 1 && !g_prompt_mode && !g_fdlg_mode) {
         const char *eitems[2] = {
@@ -649,8 +654,8 @@ static void redraw_all(void) {
             "Clear Canvas\tX"
         };
         int mi = ui_menu_popup(&g_ui, 501, menu_xs[1], MENU_H, 152, eitems, 2);
-        if (mi == 0 && g_has_undo) do_undo();
-        else if (mi == 1) { save_undo(); clear_canvas_buf(); }
+        if (mi == 0 && g_has_undo) { do_undo(); g_ui.dirty = 1; }
+        else if (mi == 1) { save_undo(); clear_canvas_buf(); g_ui.dirty = 1; }
     } else if (open_menu == 2 && !g_prompt_mode && !g_fdlg_mode) {
         const char *titems[6] = {
             g_tool == 'P' ? "[x] Pencil\tP" : "[ ] Pencil\tP",
@@ -661,7 +666,7 @@ static void redraw_all(void) {
             g_tool == 'E' ? "[x] Picker\tE" : "[ ] Picker\tE"
         };
         int mi = ui_menu_popup(&g_ui, 502, menu_xs[2], MENU_H, 148, titems, 6);
-        if (mi >= 0 && mi < 6) g_tool = k_tools[mi];
+        if (mi >= 0 && mi < 6) { g_tool = k_tools[mi]; g_ui.dirty = 1; }
     } else if (open_menu == 3 && !g_prompt_mode && !g_fdlg_mode) {
         const char *bitems[3] = {
             g_brush == 1 ? "[x] 1 px" : "[ ] 1 px",
@@ -669,9 +674,9 @@ static void redraw_all(void) {
             g_brush == 5 ? "[x] 5 px" : "[ ] 5 px"
         };
         int mi = ui_menu_popup(&g_ui, 503, menu_xs[3], MENU_H, 108, bitems, 3);
-        if (mi == 0) g_brush = 1;
-        else if (mi == 1) g_brush = 3;
-        else if (mi == 2) g_brush = 5;
+        if (mi == 0) { g_brush = 1; g_ui.dirty = 1; }
+        else if (mi == 1) { g_brush = 3; g_ui.dirty = 1; }
+        else if (mi == 2) { g_brush = 5; g_ui.dirty = 1; }
     }
 
     if (g_fdlg_mode) {
@@ -693,7 +698,6 @@ static void redraw_all(void) {
         }
     }
     ui_ctx_end_frame(&g_ui);
-    minios_canvas_present();
 }
 
 static void pick_spectrum(int mx, int my) {
@@ -784,7 +788,6 @@ int main(int argc, char **argv) {
     g_ui.w = g_w; g_ui.h = g_h;
     minios_canvas_batch(1);
     minios_canvas_capture(1);
-    ui_ctx_begin_frame(&g_ui);
     redraw_all();
 
     if (selftest) {
@@ -809,7 +812,6 @@ int main(int argc, char **argv) {
     while (running) {
         struct minios_canvas_event ev;
         int got_ev = 0;
-        ui_ctx_begin_frame(&g_ui);
         while (minios_canvas_event(&ev)) {
             got_ev = 1;
             ui_ctx_event(&g_ui, &ev);
@@ -1005,9 +1007,10 @@ int main(int argc, char **argv) {
             }
         }
         if (got_ev && (g_fdlg_mode || g_ui.open_popup_id != 0 || g_ui.my < MENU_H || g_ui.mouse_pressed)) {
+            g_ui.dirty = 0;
             redraw_all();
             if (g_paint_quit) { running = 0; break; }
-            if (g_ui.open_popup_id == 0 && g_ui.mouse_pressed) redraw_all();
+            if (g_ui.dirty) { g_ui.dirty = 0; redraw_all(); }
         }
         if (g_paint_quit) { running = 0; break; }
         if (g_save_fp)

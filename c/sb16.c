@@ -36,6 +36,7 @@ static unsigned int sb16_ring_n  = 0u;
 static unsigned int sb16_half    = 0u;
 static unsigned int sb16_silent  = 0u;
 static volatile unsigned int sb16_irqs = 0u;
+static unsigned int sb16_owner_pid = 0u;
 
 static inline void outb_io(unsigned short port, unsigned char val) {
     __asm__ __volatile__("outb %0, %1" : : "a"(val), "Nd"(port));
@@ -126,13 +127,11 @@ static void sb_program_dma_and_start(void) {
         (void)sb_write_dsp((unsigned char)((sb16_rate >> 8) & 0xFFu));
         (void)sb_write_dsp((unsigned char)(sb16_rate & 0xFFu));
 
-        /* The DSP counts samples per half, so the byte count has to be
-         * divided by the whole frame size: 16-bit stereo is 4 bytes a frame,
-         * not 2.  Using SB_HALF_SIZE/2 unconditionally made stereo ask for
-         * twice the frames in a half, which walks the DSP past the half it is
-         * supposed to be playing and breaks the double-buffer cadence. */
-        unsigned int frame = (sb16_ch == 2u) ? 4u : 2u;
-        unsigned int half_samples = (SB_HALF_SIZE / frame) - 1u;
+        /* SB16 DSP 0xB6 length is the number of 16-bit DMA transfers per IRQ
+         * minus 1 (individual channel samples, NOT stereo frames).  For a 4 KiB
+         * half-buffer that is always SB_HALF_SIZE/2 - 1 (2047) in both mono and
+         * stereo so IRQ 5 fires strictly once per 4 KiB half. */
+        unsigned int half_samples = (SB_HALF_SIZE / 2u) - 1u;
         unsigned char mode = (sb16_ch == 2u) ? 0x30u : 0x10u; /* signed stereo/mono */
         (void)sb_write_dsp(0xB6u); /* 16-bit Auto-Init FIFO output */
         (void)sb_write_dsp(mode);
@@ -155,10 +154,10 @@ static void sb_program_dma_and_start(void) {
         (void)sb_write_dsp((unsigned char)((sb16_rate >> 8) & 0xFFu));
         (void)sb_write_dsp((unsigned char)(sb16_rate & 0xFFu));
 
-        /* Same frame-size correction as the 16-bit path: 8-bit stereo is two
-         * bytes a frame, so a half holds half as many frames. */
-        unsigned int frame = (sb16_ch == 2u) ? 2u : 1u;
-        unsigned int half_samples = (SB_HALF_SIZE / frame) - 1u;
+        /* SB16 DSP 0xC6 length is 8-bit DMA byte transfers per IRQ minus 1
+         * (individual channel samples, NOT stereo frames) -> SB_HALF_SIZE - 1
+         * in both mono and stereo. */
+        unsigned int half_samples = SB_HALF_SIZE - 1u;
         unsigned char mode = (sb16_ch == 2u) ? 0x20u : 0x00u; /* unsigned stereo/mono */
         (void)sb_write_dsp(0xC6u); /* 8-bit Auto-Init FIFO output */
         (void)sb_write_dsp(mode);
@@ -339,4 +338,23 @@ int sb16_ctl(unsigned int cmd, unsigned int val) {
     }
     irq_restore(fl);
     return 0;
+}
+
+void sb16_set_owner(unsigned int pid) {
+    unsigned int fl = irq_save();
+    sb16_owner_pid = pid;
+    irq_restore(fl);
+}
+
+void sb16_release_owner(unsigned int pid) {
+    if (!sb16_present || pid == 0u) return;
+    unsigned int fl = irq_save();
+    if (sb16_owner_pid == pid) {
+        sb_stop_dma();
+        sb16_ring_r = 0u;
+        sb16_ring_w = 0u;
+        sb16_ring_n = 0u;
+        sb16_owner_pid = 0u;
+    }
+    irq_restore(fl);
 }

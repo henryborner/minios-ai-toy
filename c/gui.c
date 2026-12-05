@@ -2704,9 +2704,11 @@ static void title_icon_col(int kind, int bx, int by, int maximized, u8 col) {
 static int taskbar_dynamic_hit(int mx, int my) {
     if (my < TASKBAR_Y)
         return -1;
+    struct audio_info ai;
+    sb16_get_info(&ai);
     if (UI_HI) {
         int dx = 166;
-        int limit = scr_w - 140;
+        int limit = scr_w - (ai.present ? 168 : 140);
         for (int id = 0; id < win_live; id++) {
             if (!taskbar_show(id))
                 continue;
@@ -2720,7 +2722,7 @@ static int taskbar_dynamic_hit(int mx, int my) {
         return -1;
     }
     int dx = 160;
-    int limit = scr_w - 60;
+    int limit = scr_w - (ai.present ? 78 : 60);
     for (int id = 0; id < win_live; id++) {
         if (!taskbar_show(id))
             continue;

@@ -4145,6 +4145,7 @@ static void task_exit(u32 status) {
     adopt_children(me);
     pipe_release_task(me);
     net_tcp_release_owner(tasks[me].pid);
+    sb16_release_owner(tasks[me].pid);
     tasks[me].exit_code = status;
     tasks[me].state = TASK_DONE;
     tasks[me].reap_pending = 1;
@@ -8392,26 +8393,37 @@ static void sys_hw_io(u32 arg, u32 frame) {
             SYS_RET(frame) = 0xFFFFFFFFu;
         }
     } else if (op == 4) {
+        struct audio_info ai;
+        sb16_get_info(&ai);
         u32 bits = b & 0xFFu;
         u32 ch   = (b >> 8) & 0xFFu;
         int r = sb16_config(a, bits, ch);
         if (r < 0)
-            task_set_errno(K_EINVAL);
+            task_set_errno(ai.present ? K_EINVAL : K_ENODEV);
+        else
+            sb16_set_owner(tasks[current_task].pid);
         SYS_RET(frame) = (u32)r;
     } else if (op == 5) {
-        if (b <= 32768u && (b == 0u || user_ptr_ok(a, b))) {
+        if (b > 32768u) {
+            task_set_errno(K_EINVAL);
+            SYS_RET(frame) = 0xFFFFFFFFu;
+        } else if (b > 0u && !user_ptr_ok(a, b)) {
+            task_set_errno(K_EFAULT);
+            SYS_RET(frame) = 0xFFFFFFFFu;
+        } else {
             int r = sb16_write((const u8 *)a, b);
             if (r < 0)
                 task_set_errno(K_ENODEV);
+            else
+                sb16_set_owner(tasks[current_task].pid);
             SYS_RET(frame) = (u32)r;
-        } else {
-            task_set_errno(K_EFAULT);
-            SYS_RET(frame) = 0xFFFFFFFFu;
         }
     } else if (op == 6) {
+        struct audio_info ai;
+        sb16_get_info(&ai);
         int r = sb16_ctl(a, b);
         if (r < 0)
-            task_set_errno(K_EINVAL);
+            task_set_errno(ai.present ? K_EINVAL : K_ENODEV);
         SYS_RET(frame) = (u32)r;
     } else {
         SYS_RET(frame) = 0;

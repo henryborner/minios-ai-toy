@@ -681,8 +681,8 @@ int main(int argc, char **argv) {
     while (running) {
         int dirty = 0;
         while (minios_canvas_event(&ev) > 0) {
-            if (ev.closed || ev.type == 6) { running = 0; break; }
-            if (ev.type == 5) { minios_canvas_size(&g_w, &g_h); dirty = 1; }
+            if (ev.closed || ev.type == MINIOS_EV_CLOSE) { running = 0; break; }
+            if (ev.type == MINIOS_EV_RESIZE) { minios_canvas_size(&g_w, &g_h); dirty = 1; }
             else if (ev.type == 2) {
                 g_vol_drag = 0;
             }

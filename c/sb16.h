@@ -24,5 +24,7 @@ void sb16_get_info(struct audio_info *out);
 int  sb16_config(unsigned int rate, unsigned int bits, unsigned int channels);
 int  sb16_write(const unsigned char *pcm, unsigned int len);
 int  sb16_ctl(unsigned int cmd, unsigned int val);
+void sb16_set_owner(unsigned int pid);
+void sb16_release_owner(unsigned int pid);
 
 #endif /* MINIOS_SB16_H */

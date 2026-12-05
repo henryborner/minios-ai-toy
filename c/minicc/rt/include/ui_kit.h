@@ -1490,7 +1490,7 @@ static inline void ui_file_dlg_reload(UiFileDlg *d) {
         for (int j = i + 1; j < d->count; j++) {
             int di = (d->kinds[i] == MINIOS_FS_FAT32_DIR);
             int dj = (d->kinds[j] == MINIOS_FS_FAT32_DIR);
-            if (dj > di) {
+            if (dj > di || (dj == di && strcmp(d->names[i], d->names[j]) > 0)) {
                 char tmp[36];
                 uint8_t tk = d->kinds[i];
                 memcpy(tmp, d->names[i], 36u);
@@ -1657,6 +1657,9 @@ static inline int ui_file_dlg_draw(UiCtx *u, UiFileDlg *d, int id) {
                 int same = (d->sel == idx);
                 d->sel = idx;
                 strcpy(d->name, d->names[idx]);
+                u->cursor_pos = (int)strlen(d->name);
+                u->sel_anchor = u->cursor_pos;
+                u->scroll_x = 0;
                 if (same && !d->save_mode) confirm = 1;
             }
         }

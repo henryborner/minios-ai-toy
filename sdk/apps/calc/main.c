@@ -227,8 +227,7 @@ static const char *const k_prg_grid[30] = {
 };
 
 static void draw_and_hit(int clicked) {
-    ui_theme_sync();
-    minios_canvas_clear(ui_bg());
+    ui_ctx_begin_frame(&g_ui);
 
     /* 0. Top Menu Bar */
     static const char *const k_cmenus[3] = { "Edit", "View", "Help" };
@@ -359,7 +358,6 @@ static void draw_and_hit(int clicked) {
         (void)ui_menu_popup(&g_ui, 502, menu_xs[2], MENU_H, 188, hitems, 2);
     }
     ui_ctx_end_frame(&g_ui);
-    minios_canvas_present();
 }
 
 int main(void) {
@@ -371,7 +369,6 @@ int main(void) {
     g_ui.w = g_w; g_ui.h = g_h;
     minios_canvas_batch(1);
     minios_canvas_capture(1);
-    ui_ctx_begin_frame(&g_ui);
     draw_and_hit(0);
 
     int running = 1;
@@ -380,7 +377,6 @@ int main(void) {
 
     while (running) {
         int dirty = 0, clicked = 0;
-        ui_ctx_begin_frame(&g_ui);
         while (minios_canvas_event(&ev) > 0) {
             ui_ctx_event(&g_ui, &ev);
             if (ev.closed || ev.type == MINIOS_EV_CLOSE) {
