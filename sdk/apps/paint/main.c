@@ -567,6 +567,7 @@ static void redraw_all(void) {
      * clicks - with frame_ms frozen at 0, any two clicks on the same control
      * counted as a double click no matter how far apart they were. */
     ui_ctx_begin_frame(&g_ui);
+    g_ui.modal_active = (g_fdlg_mode != 0) ? 1 : 0;
 
     /* Background & canvas frame */
     minios_canvas_box(g_cx - 1, g_cy - 1, g_cw + 2, g_ch + 2, UI_COL_BDR);
@@ -684,6 +685,7 @@ static void redraw_all(void) {
         if (mres == 1) {
             int mode = g_fdlg_mode;
             g_fdlg_mode = 0;
+            g_ui.modal_active = 0;
             g_ui.focus_id = 0;
             char clean[256];
             normalize_path(clean, (int)sizeof(clean), g_fdlg.out_path);
@@ -694,6 +696,7 @@ static void redraw_all(void) {
             }
         } else if (mres == -1) {
             g_fdlg_mode = 0;
+            g_ui.modal_active = 0;
             g_ui.focus_id = 0;
         }
     }

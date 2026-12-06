@@ -4775,7 +4775,7 @@ static const char hdr_ui_kit[] =
 "        int r = (d->dir[0] == 'C' && d->dir[1] == ':' && d->dir[2] == '/' && d->dir[3] == '\\0')\n"
 "                ? minios_readdir(i, &de)\n"
 "                : minios_readdir_path(d->dir, i, &de);\n"
-"        if (r != 0 || de.name[0] == '\\0') break;\n"
+"        if (r <= 0 || de.name[0] == '\\0') break;\n"
 "        if (strcmp(de.name, \".\") == 0 || strcmp(de.name, \"..\") == 0) continue;\n"
 "        int dst = d->count++;\n"
 "        size_t ln = strlen(de.name);\n"

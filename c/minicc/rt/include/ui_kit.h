@@ -1476,7 +1476,7 @@ static inline void ui_file_dlg_reload(UiFileDlg *d) {
         int r = (d->dir[0] == 'C' && d->dir[1] == ':' && d->dir[2] == '/' && d->dir[3] == '\0')
                 ? minios_readdir(i, &de)
                 : minios_readdir_path(d->dir, i, &de);
-        if (r != 0 || de.name[0] == '\0') break;
+        if (r <= 0 || de.name[0] == '\0') break;
         if (strcmp(de.name, ".") == 0 || strcmp(de.name, "..") == 0) continue;
         int dst = d->count++;
         size_t ln = strlen(de.name);

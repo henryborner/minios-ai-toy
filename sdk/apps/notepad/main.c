@@ -413,8 +413,7 @@ static void load_file(const char *raw_name) {
     if (!fp) {
         g_lines[0][0] = '\0';
         g_nlines = 1;
-        strcpy(g_status, "New file: ");
-        strcat(g_status, g_name);
+        snprintf(g_status, sizeof(g_status), "New file: %s", g_name);
         return;
     }
 
@@ -455,20 +454,13 @@ static void load_file(const char *raw_name) {
         g_nlines = 1;
         g_lines[0][0] = '\0';
     }
-    char nb[16];
-    ui_fmt_i32(nb, g_nlines);
-    strcpy(g_status, "Opened ");
-    strcat(g_status, g_name);
-    strcat(g_status, " (");
-    strcat(g_status, nb);
-    strcat(g_status, " lines)");
+    snprintf(g_status, sizeof(g_status), "Opened %s (%d lines)", g_name, g_nlines);
 }
 
 static int save_file(const char *path) {
     FILE *fp = fopen(path, "wb");
     if (!fp) {
-        strcpy(g_status, "Save FAILED: ");
-        strcat(g_status, path);
+        snprintf(g_status, sizeof(g_status), "Save FAILED: %s", path);
         return 0;
     }
     for (int i = 0; i < g_nlines; i++) {
@@ -479,13 +471,7 @@ static int save_file(const char *path) {
     }
     fclose(fp);
     g_mod = 0;
-    char nb[16];
-    ui_fmt_i32(nb, g_nlines);
-    strcpy(g_status, "Saved ");
-    strcat(g_status, path);
-    strcat(g_status, " (");
-    strcat(g_status, nb);
-    strcat(g_status, " lines)");
+    snprintf(g_status, sizeof(g_status), "Saved %s (%d lines)", path, g_nlines);
     return 1;
 }
 
@@ -493,13 +479,11 @@ static void save_and_sync(void) {
     if (!save_file(g_name))
         return;
     if (is_d_path(g_name)) {
-        strcpy(g_status, "Saved to FAT32 ");
-        strcat(g_status, g_name);
+        snprintf(g_status, sizeof(g_status), "Saved to FAT32 %s", g_name);
         return;
     }
     if (minios_sync() == 0) {
-        strcpy(g_status, "Saved + synced ");
-        strcat(g_status, g_name);
+        snprintf(g_status, sizeof(g_status), "Saved + synced %s", g_name);
     } else {
         strcpy(g_status, "Saved (no floppy / RAM mode)");
     }
@@ -528,9 +512,7 @@ static void run_current_file(void) {
         req.argv = av;
         req.argc = 2;
         if (minios_spawn_ex(&req) > 0) {
-            strcpy(g_status, "Running ");
-            strcat(g_status, g_name);
-            strcat(g_status, " via MPY.BIN (see Terminal)");
+            snprintf(g_status, sizeof(g_status), "Running %s via MPY.BIN (see Terminal)", g_name);
         } else {
             strcpy(g_status, "Failed to launch MPY.BIN");
         }
@@ -541,9 +523,7 @@ static void run_current_file(void) {
         req.argv = av;
         req.argc = 2;
         if (minios_spawn_ex(&req) > 0) {
-            strcpy(g_status, "Running ");
-            strcat(g_status, g_name);
-            strcat(g_status, " via SHELL.MEX");
+            snprintf(g_status, sizeof(g_status), "Running %s via SHELL.MEX", g_name);
         } else {
             strcpy(g_status, "Failed to launch SHELL.MEX");
         }
@@ -557,9 +537,7 @@ static void run_current_file(void) {
         req.argv = av;
         req.argc = 4;
         if (minios_spawn_ex(&req) > 0) {
-            strcpy(g_status, "Compiling ");
-            strcat(g_status, g_name);
-            strcat(g_status, " via CC.MEX (see Terminal)");
+            snprintf(g_status, sizeof(g_status), "Compiling %s via CC.MEX (see Terminal)", g_name);
         } else {
             strcpy(g_status, "Failed to launch CC.MEX");
         }
@@ -752,6 +730,8 @@ static void ed_redo_pop(int vis_rows, int vis_cols) {
 static void ed_insert_char(char ch) {
     char *ln = g_lines[g_row];
     int len = (int)strlen(ln);
+    if (g_col < 0) g_col = 0;
+    if (g_col > len) g_col = len;
     if (len >= LINE_CAP - 1)
         return;
     if (!g_undo_typing || ch == ' ') {
@@ -848,6 +828,7 @@ static void ed_delete(void) {
 
 static void ed_delete_line(void) {
     g_undo_typing = 0;
+    g_sel_on = 0;
     ed_undo_push();
     if (g_nlines == 1) {
         g_lines[0][0] = '\0';
@@ -867,6 +848,7 @@ static void ed_dup_line(void) {
     if (g_nlines >= MAX_LINES)
         return;
     g_undo_typing = 0;
+    g_sel_on = 0;
     ed_undo_push();
     for (int i = g_nlines; i > g_row + 1; i--)
         memcpy(g_lines[i], g_lines[i - 1], LINE_CAP);
@@ -886,10 +868,21 @@ static int ed_has_sel(void) {
 }
 
 static void ed_sel_bounds(int *r0, int *c0, int *r1, int *c1) {
-    if (g_sel_r < g_row || (g_sel_r == g_row && g_sel_c <= g_col)) {
-        *r0 = g_sel_r; *c0 = g_sel_c; *r1 = g_row; *c1 = g_col;
+    int sr = g_sel_r, sc = g_sel_c, rr = g_row, cc = g_col;
+    if (sr < 0) sr = 0;
+    if (sr >= g_nlines) sr = g_nlines - 1;
+    if (rr < 0) rr = 0;
+    if (rr >= g_nlines) rr = g_nlines - 1;
+    int slen = (int)strlen(g_lines[sr]);
+    int rlen = (int)strlen(g_lines[rr]);
+    if (sc < 0) sc = 0;
+    if (sc > slen) sc = slen;
+    if (cc < 0) cc = 0;
+    if (cc > rlen) cc = rlen;
+    if (sr < rr || (sr == rr && sc <= cc)) {
+        *r0 = sr; *c0 = sc; *r1 = rr; *c1 = cc;
     } else {
-        *r0 = g_row; *c0 = g_col; *r1 = g_sel_r; *c1 = g_sel_c;
+        *r0 = rr; *c0 = cc; *r1 = sr; *c1 = sc;
     }
 }
 
@@ -936,6 +929,7 @@ static void ed_delete_sel(void) {
     g_row = r0;
     g_col = c0;
     g_sel_on = 0;
+    clamp_cursor();
     g_mod = 1;
 }
 
@@ -1185,6 +1179,7 @@ static void ed_replace_all(const char *find, const char *repl) {
     }
     if (count > 0) {
         g_mod = 1;
+        ed_clear_sel();
         clamp_cursor();
     }
     {
@@ -1515,8 +1510,13 @@ int main(int argc, char **argv) {
 
         /* Right-aligned filename + modified (*) badge on toolbar */
         char fbadge[24];
-        strcpy(fbadge, g_name);
-        if (g_mod) strcat(fbadge, " *");
+        const char *fdisp = g_name;
+        for (const char *p = g_name; *p; p++) {
+            if (*p == '/' || *p == '\\' || *p == ':')
+                fdisp = p + 1;
+        }
+        if (!*fdisp) fdisp = g_name;
+        snprintf(fbadge, sizeof(fbadge), "%.21s%s", fdisp, g_mod ? " *" : "");
         int bw = (int)strlen(fbadge) * UI_CHAR_W + 14;
         if (bw < 60) bw = 60;
         int badge_x = w - bw - 8;

@@ -116,10 +116,11 @@ static void calc_apply(void) {
     else if (g_op == OP_MUL) r = a * b;
     else if (g_op == OP_DIV) {
         if (b == 0) { g_err = 1; strcpy(g_status, "Error: Divide by zero"); return; }
+        if (a == (-2147483647 - 1) && b == -1) { g_err = 1; strcpy(g_status, "Error: Overflow"); return; }
         r = a / b;
     } else if (g_op == OP_MOD) {
         if (b == 0) { g_err = 1; strcpy(g_status, "Error: Mod by zero"); return; }
-        r = a % b;
+        r = (a == (-2147483647 - 1) && b == -1) ? 0 : (a % b);
     } else if (g_op == OP_AND) r = (int32_t)((uint32_t)a & (uint32_t)b);
     else if (g_op == OP_OR)  r = (int32_t)((uint32_t)a | (uint32_t)b);
     else if (g_op == OP_XOR) r = (int32_t)((uint32_t)a ^ (uint32_t)b);
@@ -140,11 +141,11 @@ static void calc_digit(int d) {
         g_cur = (int32_t)(((uint32_t)g_cur << 4) | (uint32_t)d);
     } else {
         if (g_cur >= 0) {
-            if (g_cur <= 214748364)
+            if (g_cur < 214748364 || (g_cur == 214748364 && d <= 7))
                 g_cur = g_cur * 10 + d;
         } else {
-            if (g_cur >= -214748364)
-                g_cur = g_cur * 10 - d;
+            if (g_cur > -214748364 || (g_cur == -214748364 && d <= 8))
+                g_cur = (g_cur == -214748364 && d == 8) ? (-2147483647 - 1) : (g_cur * 10 - d);
         }
     }
 }
@@ -196,7 +197,10 @@ static void calc_action(const char *lbl) {
     if (strcmp(lbl, "CLR") == 0) { calc_clear(); sync_status(); }
     else if (strcmp(lbl, "CE") == 0) { g_cur = 0; g_new_num = 1; g_err = 0; }
     else if (strcmp(lbl, "BS") == 0) { calc_backspace(); }
-    else if (strcmp(lbl, "+/-") == 0) { g_cur = -g_cur; }
+    else if (strcmp(lbl, "+/-") == 0) {
+        if (g_cur == (-2147483647 - 1)) { g_err = 1; strcpy(g_status, "Error: Overflow"); }
+        else g_cur = -g_cur;
+    }
     else if (strcmp(lbl, "AND") == 0) { calc_op(OP_AND); }
     else if (strcmp(lbl, "OR") == 0)  { calc_op(OP_OR); }
     else if (strcmp(lbl, "XOR") == 0) { calc_op(OP_XOR); }

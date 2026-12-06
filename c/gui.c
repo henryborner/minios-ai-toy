@@ -1007,7 +1007,7 @@ static int canvas_alloc_slot(void) {
 static int canvas_current_slot(void) {
     int s = canvas_slot_for_owner(kernel_current_pid());
     if (s < 0)
-        s = 0;
+        return -1;
     canvas_active = &canvases[s];
     return s;
 }
@@ -1027,7 +1027,8 @@ int gui_canvas_is_open(void) {
 }
 
 void gui_canvas_capture(int on) {
-    canvas_current_slot();
+    if (canvas_current_slot() < 0)
+        return;
     canvas_key_capture = on;
 }
 
@@ -3767,12 +3768,14 @@ int gui_canvas_has_event(void) {
 }
 
 int gui_canvas_w(void) {
-    canvas_current_slot();
+    if (canvas_current_slot() < 0)
+        return 0;
     return canvas_w;
 }
 
 int gui_canvas_h(void) {
-    canvas_current_slot();
+    if (canvas_current_slot() < 0)
+        return 0;
     return canvas_h;
 }
 

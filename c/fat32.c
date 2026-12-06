@@ -2010,7 +2010,7 @@ int fat32_readdir(const char *dir_path, unsigned int index,
 int fat32_load_file_to(const char *path, unsigned char *dst,
                        unsigned int max, unsigned int *out_size) {
     if (select_vol_for_path(path) < 0)
-        return -1;
+        return 0;
     struct fat32_file f;
     if (!dst || !out_size)
         return 0;

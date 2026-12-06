@@ -900,13 +900,15 @@ static void make_copy_dest_name(char *out, int cap, const char *base_name, int d
     int n;
     if (cap <= 0) return;
     out[0] = '\0';
-    if (dst_drive == 1) {
+    if (dst_drive >= 1) {
         for (n = 1; n <= 9; n++) {
             if (n == 1) snprintf(cand, sizeof(cand), "COPY_%s", base_name);
             else snprintf(cand, sizeof(cand), "COPY%d_%s", n, base_name);
-            copy_str_bounded(out, cap, cand);
-            make_full_path(full, sizeof(full), out);
-            if (minios_stat(full, &st) < 0) return;
+            make_full_path(full, sizeof(full), cand);
+            if (minios_stat(full, &st) < 0) {
+                copy_str_bounded(out, cap, cand);
+                return;
+            }
         }
         return;
     }
@@ -937,9 +939,11 @@ static void make_copy_dest_name(char *out, int cap, const char *base_name, int d
             for (i = 0; stem[i] && p < 15 - el; i++) cand[p++] = stem[i];
             for (i = 0; ext[i] && p < 15; i++) cand[p++] = ext[i];
             cand[p] = '\0';
-            copy_str_bounded(out, cap, cand);
-            make_full_path(full, sizeof(full), out);
-            if (minios_stat(full, &st) < 0) return;
+            make_full_path(full, sizeof(full), cand);
+            if (minios_stat(full, &st) < 0) {
+                copy_str_bounded(out, cap, cand);
+                return;
+            }
         }
     }
 }

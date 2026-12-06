@@ -2443,7 +2443,7 @@ static void kmutex_release_owner(kmutex_t *m, int slot) {
 }
 
 static void kmutex_release_task_all(int slot) {
-    for (u32 i = 0; i < 3u; i++)
+    for (u32 i = 0; i < (u32)(sizeof(k_all_mutexes) / sizeof(k_all_mutexes[0])); i++)
         kmutex_release_owner(k_all_mutexes[i], slot);
 }
 
@@ -5517,7 +5517,7 @@ static int run_user_module_ex(const char *name, int argc,
     idt_set_flags(0x80, (u32)syscall_stub, 0xEE);
     /* Task 0 already owns scheduler state; do not clear peers. */
 
-    if (cache >= 0) {
+    if (!from_ramfs && cache >= 0) {
         warm_copy(cache, size);
         cache_hit = 1;
     }
@@ -6766,142 +6766,6 @@ static u32 crc32_finish(u32 crc) {
     return ~crc;
 }
 
-#if 0
-/* The individual sector writes each take the FDC lock, but that is per
- * sector: two concurrent syncs interleave their snapshots and leave the
- * SaveFS image holding a mix of both.  kmutex_lock is re-entrant for the
- * owning task, so holding it here for the whole snapshot is enough. */
-static int savefs_sync_locked(void) {
-    struct savefs_header h;
-    u8 *hp = (u8 *)&h;
-    for (u32 i = 0; i < sizeof(h); i++)
-        hp[i] = 0;
-    h.magic[0] = 'M'; h.magic[1] = 'S'; h.magic[2] = 'V'; h.magic[3] = '2';
-    h.generation = ++savefs_generation;
-
-    u32 total = 0, count = 0;
-    for (int i = 0; i < ramfile_cap; i++) {
-        if (!ramfiles[i].used)
-            continue;
-        if (count >= 16 || ramfiles[i].size > RAMFILE_MAX_PAGES * 0x1000u)
-            return 0;
-        total += (ramfiles[i].size + 511u) / 512u;
-        count++;
-    }
-    if (total > SAVE_DATA_SECTORS)
-        return 0;
-
-    u32 lba = SAVE_DATA_LBA;
-    count = 0;
-    for (int i = 0; i < ramfile_cap; i++) {
-        if (!ramfiles[i].used)
-            continue;
-        struct ramfile *r = &ramfiles[i];
-        u32 sectors = (r->size + 511u) / 512u;
-        u32 crc = 0xFFFFFFFFu;
-        for (u32 s = 0; s < sectors; s++) {
-            for (int j = 0; j < 512; j++)
-                fs_sector[j] = 0;
-            u32 chunk = r->size - s * 512u;
-            if (chunk > 512) chunk = 512;
-            if (ramfile_rw(r, s * 512u, fs_sector, chunk, 0) != (int)chunk)
-                return 0;
-            crc = crc32_bytes(crc, fs_sector, chunk);
-            if (!fdc_write_sector(lba + s, fs_sector))
-                return 0;
-        }
-        for (int j = 0; j < 16; j++)
-            h.entries[count].name[j] = r->name[j];
-        h.entries[count].size = r->size;
-        h.entries[count].start_lba = lba;
-        h.entries[count].crc = crc32_finish(crc);
-        count++;
-        lba += sectors;
-    }
-    h.count = count;
-    h.header_crc = crc32_finish(crc32_bytes(0xFFFFFFFFu, hp, sizeof(h)));
-    for (int j = 0; j < 512; j++)
-        fs_sector[j] = 0;
-    for (u32 j = 0; j < sizeof(h); j++)
-        fs_sector[j] = hp[j];
-    if (!fdc_write_sector(SAVE_HEADER_LBA, fs_sector))
-        return 0;
-    return 1;
-}
-
-static int savefs_sync(void) {
-    if (!kernel_fdc_lock())
-        return 0;
-    int r = savefs_sync_locked();
-    kernel_fdc_unlock();
-    return r;
-}
-
-static int savefs_restore(void) {
-    if (!fdc_read_sector(SAVE_HEADER_LBA, fs_sector))
-        return 0;
-    struct savefs_header h;
-    u8 *hp = (u8 *)&h;
-    for (u32 i = 0; i < sizeof(h); i++)
-        hp[i] = fs_sector[i];
-    if (h.magic[0] != 'M' || h.magic[1] != 'S' ||
-        h.magic[2] != 'V' || (h.magic[3] != '1' && h.magic[3] != '2'))
-        return 0;
-    u32 stored = h.header_crc;
-    h.header_crc = 0;
-    u32 hdr_len = (h.magic[3] == '1')
-        ? (u32)(16 + 8 * sizeof(struct savefs_entry))
-        : (u32)sizeof(h);
-    if (crc32_finish(crc32_bytes(0xFFFFFFFFu, hp, hdr_len)) != stored)
-        return 0;
-    u32 max_entries = (h.magic[3] == '1') ? 8u : 16u;
-    if (h.count > max_entries)
-        return 0;
-
-    for (u32 i = 0; i < h.count; i++) {
-        if (h.entries[i].size > RAMFILE_MAX_PAGES * 0x1000u)
-            return 0;
-        u32 sectors = (h.entries[i].size + 511u) / 512u;
-        if (h.entries[i].start_lba < SAVE_DATA_LBA ||
-            h.entries[i].start_lba + sectors > SAVE_DATA_LBA + SAVE_DATA_SECTORS)
-            return 0;
-    }
-
-    int made[16];
-    int made_count = 0;
-    for (u32 i = 0; i < h.count; i++) {
-        int idx = ramfile_create(h.entries[i].name);
-        if (idx < 0)
-            goto fail;
-        made[made_count++] = idx;
-        struct ramfile *r = &ramfiles[idx];
-        u32 sectors = (h.entries[i].size + 511u) / 512u;
-        u32 crc = 0xFFFFFFFFu;
-        u32 done = 0;
-        for (u32 s = 0; s < sectors; s++) {
-            if (!fdc_read_sector(h.entries[i].start_lba + s, fs_sector))
-                goto fail;
-            u32 chunk = h.entries[i].size - done;
-            if (chunk > 512) chunk = 512;
-            if (ramfile_rw(r, done, fs_sector, chunk, 1) != (int)chunk)
-                goto fail;
-            crc = crc32_bytes(crc, fs_sector, chunk);
-            done += chunk;
-        }
-        if (crc32_finish(crc) != h.entries[i].crc)
-            goto fail;
-        r->size = h.entries[i].size;
-    }
-    return 1;
-
-fail:
-    for (int i = 0; i < made_count; i++)
-        ramfile_delete(made[i]);
-    return 0;
-}
-
-#endif
-
 #define SAVE3_HEADER_A 2560u
 #define SAVE3_DATA_A   2561u
 #define SAVE3_HEADER_B 2690u
@@ -6970,9 +6834,11 @@ fail:
     return 0;
 }
 
-static int savefs_sync(void) {
-    if (mram_no_floppy())
-        return 0;
+/* Hold the FDC lock across the whole MSV3 snapshot: fdc_write_sector() only
+ * locks per sector, so without an outer lock a concurrent MiniFS reader could
+ * clobber the shared fs_sector[] buffer between sectors and corrupt the image.
+ * kmutex_lock is re-entrant for the owning task. */
+static int savefs_sync_locked(void) {
     if (fs_snapshot_busy)
         return 0;
     fs_snapshot_busy = 1;
@@ -7046,6 +6912,16 @@ fail:
     fs_snapshot_busy = 0;
     fs_sync_owner = -1;
     return 0;
+}
+
+static int savefs_sync(void) {
+    if (mram_no_floppy())
+        return 0;
+    if (!kernel_fdc_lock())
+        return 0;
+    int r = savefs_sync_locked();
+    kernel_fdc_unlock();
+    return r;
 }
 
 static int savefs_restore(void) {
