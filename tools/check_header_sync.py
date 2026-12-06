@@ -1,19 +1,8 @@
 #!/usr/bin/env python3
-"""Keep the duplicated SDK headers in sync.
-
-The SDK ships the same public headers twice - once for applications under
-sdk/include/ and once for the MiniCC runtime under c/minicc/rt/include/ - and
-a third copy of the MiniOS API lives inside c/minicc/src/builtin_inc.c as C
-string literals for programs compiled in-guest.
-
-Nothing enforced that, and the drift showed up for real: errno wiring landed in
-one runtime and not the other, and a set of UI helpers reached ui_kit.h before
-it reached builtin_inc.c. This script fails when the copies disagree, so a
-change that only updates one of them is caught before it ships.
+"""Keep all duplicated SDK/runtime headers, builtin_inc.c, and FS_LBA in sync.
 
 Run: python tools/check_header_sync.py
 """
-
 from __future__ import annotations
 
 import re
@@ -21,31 +10,50 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-
-# Headers that exist in both include trees and must stay byte-identical
-# (modulo line endings, which differ between checkouts on Windows).
-PAIRS = [
-    "minios.h",
-    "ui_kit.h",
-    "ui_card.h",
-]
-
+SDK_INC = ROOT / "sdk" / "include"
+RT_INC = ROOT / "c" / "minicc" / "rt" / "include"
 BUILTIN = ROOT / "c" / "minicc" / "src" / "builtin_inc.c"
+
+# Headers embedded verbatim into c/minicc/src/builtin_inc.c
+VERBATIM_BUILTIN = {
+    "ui_card.h": "hdr_ui_card",
+    "ui_kit.h": "hdr_ui_kit",
+}
 
 
 def norm(p: Path) -> str:
     return p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
 
 
-def check_pairs() -> list[str]:
+def unescape_c_str(s: str) -> str:
+    out: list[str] = []
+    i = 0
+    while i < len(s):
+        if s[i] == "\\" and i + 1 < len(s):
+            c = s[i + 1]
+            out.append({"n": "\n", "t": "\t", "r": "\r", '"': '"', "\\": "\\"}.get(c, c))
+            i += 2
+        else:
+            out.append(s[i])
+            i += 1
+    return "".join(out)
+
+
+def check_all_pairs() -> tuple[list[str], list[str]]:
     problems: list[str] = []
-    for name in PAIRS:
-        a = ROOT / "sdk" / "include" / name
-        b = ROOT / "c" / "minicc" / "rt" / "include" / name
-        if not a.exists() or not b.exists():
-            problems.append(f"missing copy of {name}: {a.exists()=} {b.exists()=}")
-            continue
-        ta, tb = norm(a), norm(b)
+    sdk_files = sorted(p.relative_to(SDK_INC).as_posix() for p in SDK_INC.rglob("*.h"))
+    rt_files = sorted(p.relative_to(RT_INC).as_posix() for p in RT_INC.rglob("*.h"))
+
+    only_sdk = sorted(set(sdk_files) - set(rt_files))
+    only_rt = sorted(set(rt_files) - set(sdk_files))
+    if only_sdk:
+        problems.append(f"headers only in sdk/include: {', '.join(only_sdk)}")
+    if only_rt:
+        problems.append(f"headers only in c/minicc/rt/include: {', '.join(only_rt)}")
+
+    common = sorted(set(sdk_files) & set(rt_files))
+    for rel in common:
+        ta, tb = norm(SDK_INC / rel), norm(RT_INC / rel)
         if ta == tb:
             continue
         la, lb = ta.splitlines(), tb.splitlines()
@@ -53,43 +61,91 @@ def check_pairs() -> list[str]:
         if first < len(la) and first < len(lb):
             detail = f"{la[first].strip()!r} vs {lb[first].strip()!r}"
         else:
-            # One copy simply ends earlier: naming a line that only one side
-            # has would otherwise index past the shorter list.
-            only_a = len(la) - first
-            only_b = len(lb) - first
-            detail = f"one copy has {only_a} extra trailing line(s), the other {only_b}"
+            detail = f"trailing line count mismatch ({len(la)} vs {len(lb)})"
         problems.append(
-            f"{name}: sdk/include has {len(la)} lines, rt/include has {len(lb)}; "
-            f"first difference at line {first + 1}: {detail}"
+            f"{rel}: sdk/include ({len(la)} lines) != rt/include ({len(lb)} lines) "
+            f"at line {first + 1}: {detail}"
         )
+    return problems, common
+
+
+def check_builtin(all_headers: list[str]) -> list[str]:
+    problems: list[str] = []
+    if not BUILTIN.exists():
+        return [f"missing {BUILTIN}"]
+    bi = norm(BUILTIN)
+
+    # 1. Every header in sdk/include must be registered in builtin_headers[]
+    reg = dict(re.findall(r'\{\s*"([^"]+)",\s*(hdr_\w+),', bi))
+    missing_hdrs = [h for h in all_headers if h not in reg]
+    if missing_hdrs:
+        problems.append(f"builtin_inc.c missing header table entries: {', '.join(missing_hdrs)}")
+
+    # 2. Every static inline API in minios.h, ui_card.h, ui_kit.h must be present
+    for hname in ("minios.h", "ui_card.h", "ui_kit.h"):
+        src = norm(SDK_INC / hname)
+        names = re.findall(r"static\s+inline\s+[A-Za-z_][\w\s\*]*?\b(\w+)\s*\(", src)
+        missing = [n for n in dict.fromkeys(names) if n not in bi]
+        if missing:
+            problems.append(
+                f"{hname} declares inline APIs missing from builtin_inc.c: "
+                + ", ".join(sorted(missing)[:12])
+                + (" ..." if len(missing) > 12 else "")
+            )
+
+    # 3. Verbatim-embedded UI headers must match sdk/include byte-for-byte
+    chunks = re.split(r"(?=^static const char hdr_)", bi, flags=re.M)
+    by_sym: dict[str, str] = {}
+    for ch in chunks:
+        m = re.match(r"^static const char (hdr_\w+)\[\] =\n(.*?);\n", ch, re.S)
+        if m:
+            parts = []
+            for ln in m.group(2).splitlines():
+                ln = ln.strip()
+                if ln.startswith('"') and ln.endswith('"'):
+                    parts.append(unescape_c_str(ln[1:-1]))
+            by_sym[m.group(1)] = "".join(parts)
+
+    for hname, sym in VERBATIM_BUILTIN.items():
+        expected = norm(SDK_INC / hname)
+        actual = by_sym.get(sym)
+        if actual != expected:
+            problems.append(
+                f"{hname} in builtin_inc.c ({sym}) drifted from sdk/include/{hname}"
+            )
     return problems
 
 
-def check_builtin() -> list[str]:
-    """Every inline API in minios.h should also be embedded for in-guest cc."""
-    if not BUILTIN.exists():
-        return [f"missing {BUILTIN}"]
-    src = norm(ROOT / "sdk" / "include" / "minios.h")
-    builtin = norm(BUILTIN)
-    names = re.findall(r"static\s+inline\s+[A-Za-z_][\w\s\*]*?\b(\w+)\s*\(", src)
-    missing = [n for n in dict.fromkeys(names) if n not in builtin]
-    if not missing:
-        return []
-    return [
-        "minios.h declares inline functions that builtin_inc.c does not embed: "
-        + ", ".join(sorted(missing)[:12])
-        + (" ..." if len(missing) > 12 else "")
-    ]
+def check_layout_sync() -> list[str]:
+    problems: list[str] = []
+    sys.path.insert(0, str(ROOT / "c"))
+    try:
+        from minios_layout import FS_LBA
+    except ImportError as exc:
+        return [f"cannot import c/minios_layout.py: {exc}"]
+
+    for rel in ("c/kernel.c", "c/uefi/bootx64.c"):
+        text = norm(ROOT / rel)
+        m = re.search(r"^\s*#define\s+FS_LBA\s+(\d+)u?\b", text, re.M)
+        if not m:
+            problems.append(f"{rel}: missing #define FS_LBA")
+        elif int(m.group(1)) != FS_LBA:
+            problems.append(f"{rel}: FS_LBA={m.group(1)} != c/minios_layout.py FS_LBA={FS_LBA}")
+    return problems
 
 
 def main() -> int:
-    problems = check_pairs() + check_builtin()
+    pair_problems, common = check_all_pairs()
+    problems = pair_problems + check_builtin(common) + check_layout_sync()
     if problems:
-        print("header sync check FAILED:")
+        print("header & layout sync check FAILED:")
         for p in problems:
             print("  -", p)
         return 1
-    print(f"header sync OK ({len(PAIRS)} pairs identical, builtin_inc.c embeds every inline API)")
+    print(
+        f"header & layout sync OK ({len(common)}/36 header pairs identical, "
+        f"builtin_inc.c verified, FS_LBA in sync)"
+    )
     return 0
 
 

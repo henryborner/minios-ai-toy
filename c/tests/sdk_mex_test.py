@@ -56,11 +56,8 @@ QEMU = Path(os.environ.get(
     r"C:\msys64\ucrt64\bin\qemu-system-i386.exe"
     if os.name == "nt" else "qemu-system-i386"))
 
-FLOPPY_SIZE = 1_474_560
-FS_LBA = 584
-FS_OFFSET = FS_LBA * 512
-SAVEFS_LBA = 2560
-FS_MAX_BYTES = (SAVEFS_LBA - FS_LBA) * 512
+sys.path.insert(0, str(ROOT / "c"))
+from minios_layout import FLOPPY_SIZE, FS_LBA, FS_MAX_BYTES, FS_OFFSET, SAVEFS_LBA
 MAX_MEX_FILE = 10_000
 
 KEYMAP = {

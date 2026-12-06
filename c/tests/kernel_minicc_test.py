@@ -68,19 +68,27 @@ def _opt_argv(argv):
         out.append(argv[i])
         i += 1
     return out
+sys.path.insert(0, str(CDIR))
+from minios_layout import (
+    FLOPPY_SIZE,
+    FS_LBA,
+    FS_OFFSET,
+    KERNEL_LBA,
+    KERNEL_MAX as KERNEL_WINDOW,
+    KERNEL_SECTORS,
+    STAGE2_LBA,
+)
+
 LINKER_LD = CDIR / "linker.ld"
 QEMU = Path(os.environ.get(
-    "MINIOS_QEMU", r"C:\msys64\ucrt64\bin\qemu-system-i386.exe"))
+    "MINIOS_QEMU",
+    shutil.which("qemu-system-i386") or (
+        r"C:\msys64\ucrt64\bin\qemu-system-i386.exe" if os.name == "nt" else "qemu-system-i386"
+    ),
+))
 
-FLOPPY_SIZE = 1_474_560
-KERNEL_LBA = 1
-KERNEL_SECTORS = 512
-KERNEL_WINDOW = KERNEL_SECTORS * 512          # 262,144 B loaded at 0x10000
-STAGE2_LBA = 577
 PACK_FIRST_LBA = KERNEL_SECTORS + 1
 STAGE2_FORCE_VGA_OFF = 0x1FD                   # c/stage2.asm force_vga byte
-FS_LBA = 584
-FS_OFFSET = FS_LBA * 512
 STUB_DST = 0x00300000
 STUB_DST_MAX = 0x000F0000
 STUB_SCRATCH = 0x00200000

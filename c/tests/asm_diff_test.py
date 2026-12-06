@@ -44,14 +44,18 @@ TESTS = ROOT / "c" / "tests"
 MINICC_DIR = ROOT / "c" / "minicc"
 SRC_DIR = MINICC_DIR / "src"
 BUILD_DIR = MINICC_DIR / "build"
-HOST_EXE = BUILD_DIR / "minicc_host.exe"
+HOST_EXE = BUILD_DIR / ("minicc_host.exe" if os.name == "nt" else "minicc_host")
 CC_BIN = BUILD_DIR / "cc.bin"
 IMAGE = ROOT / "MiniOS-C.img"
 
 CLANG = shutil.which("clang") or r"C:\msys64\ucrt64\bin\clang.exe"
 OBJDUMP = shutil.which("objdump") or r"C:\msys64\ucrt64\bin\objdump.exe"
 OBJCOPY = shutil.which("objcopy") or r"C:\msys64\ucrt64\bin\objcopy.exe"
-QEMU = r"C:\msys64\ucrt64\bin\qemu-system-i386.exe"
+QEMU = (
+    os.environ.get("MINIOS_QEMU")
+    or shutil.which("qemu-system-i386")
+    or (r"C:\msys64\ucrt64\bin\qemu-system-i386.exe" if os.name == "nt" else "qemu-system-i386")
+)
 
 FLOPPY_SIZE = 1_474_560
 

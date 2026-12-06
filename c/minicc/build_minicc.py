@@ -414,6 +414,7 @@ RT_CFLAGS = [
     "-m80387",
     "-Wall",
     "-Wextra",
+    "-Werror",
     f"-I{RT_INCLUDE}",
     f"-I{RT}",
 ]

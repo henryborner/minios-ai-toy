@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import re
+import os
 import shutil
 import socket
 import struct
@@ -33,16 +34,18 @@ import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-IMAGE = ROOT / "MiniOS-C.img"
-HOST_EXE = ROOT / "c" / "minicc" / "build" / "minicc_host.exe"
-BUILD_SCRIPT = ROOT / "c" / "minicc" / "build_minicc.py"
-QEMU = Path(r"C:\msys64\ucrt64\bin\qemu-system-i386.exe")
+sys.path.insert(0, str(ROOT / "c"))
+from minios_layout import FLOPPY_SIZE, FS_LBA, FS_MAX_BYTES, FS_OFFSET, SAVEFS_LBA
 
-FLOPPY_SIZE = 1_474_560
-FS_LBA = 584
-SAVEFS_LBA = 2560
-FS_OFFSET = FS_LBA * 512
-FS_MAX_BYTES = (SAVEFS_LBA - FS_LBA) * 512
+IMAGE = ROOT / "MiniOS-C.img"
+HOST_EXE = ROOT / "c" / "minicc" / "build" / ("minicc_host.exe" if os.name == "nt" else "minicc_host")
+BUILD_SCRIPT = ROOT / "c" / "minicc" / "build_minicc.py"
+QEMU = Path(os.environ.get(
+    "MINIOS_QEMU",
+    shutil.which("qemu-system-i386") or (
+        r"C:\msys64\ucrt64\bin\qemu-system-i386.exe" if os.name == "nt" else "qemu-system-i386"
+    ),
+))
 
 KEYMAP = {
     " ": "spc", "\n": "ret", "-": "minus", ".": "dot", "/": "slash",

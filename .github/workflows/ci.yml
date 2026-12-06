@@ -10,7 +10,7 @@ on:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
 
     steps:
       - name: Checkout repository
@@ -45,16 +45,37 @@ jobs:
         run: |
           python3 c/build_c.py
           python3 - << 'EOF'
+          import re, subprocess
           from pathlib import Path
           img = Path("MiniOS-C.img").stat().st_size
           kern = Path("c/build/kernel.bin").stat().st_size
+          syms = subprocess.check_output(["objdump", "-t", "c/build/kernel.elf"], text=True)
+          m = re.search(r"^([0-9a-fA-F]+)\s+g\s+.*__bss_end$", syms, re.MULTILINE)
+          assert m is not None, "__bss_end symbol missing from c/build/kernel.elf"
+          bss_end = int(m.group(1), 16)
           assert img == 1_474_560, f"MiniOS-C.img size {img} != 1,474,560"
           assert kern <= 262_144, f"kernel.bin size {kern} > 262,144"
-          print(f"[ci] invariants OK: MiniOS-C.img={img:,} B, kernel.bin={kern:,} B")
+          assert bss_end < 0x400000, f"__bss_end 0x{bss_end:x} >= 0x400000"
+          print(f"[ci] invariants OK: MiniOS-C.img={img:,} B, kernel.bin={kern:,} B, __bss_end=0x{bss_end:x}")
           EOF
 
-      - name: Check the duplicated SDK headers are in sync
+      - name: Check all SDK/runtime headers, builtin_inc.c, and FS_LBA are in sync
         run: python3 tools/check_header_sync.py
+
+      - name: Run host-side allocator & E820 unit tests
+        run: python3 tools/host_tests.py
+
+      - name: Run MiniCC host & freestanding frontend test suite
+        run: python3 c/minicc/build_minicc.py --test-frontend
+
+      - name: Run MiniCC assembler differential oracle (1,077 forms + 83 live QEMU cases)
+        run: python3 c/tests/asm_diff_test.py --no-guest
+
+      - name: Run MiniOS SDK v1 & MEX end-to-end suite
+        run: python3 c/tests/sdk_mex_test.py
+
+      - name: Run MiniCC full host corpus + self-hosted in-guest E2E suite
+        run: python3 c/tests/minicc_test.py
 
       - name: Run QEMU smoke tests (VBE + VGA fallback + 0-frame-leak)
         run: python3 tools/smoke_test.py

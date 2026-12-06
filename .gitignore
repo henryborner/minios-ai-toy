@@ -16,6 +16,8 @@ __pycache__/
 !/tools/mkiso.py
 !/tools/mkesp.py
 !/tools/check_header_sync.py
+!/tools/codemap.py
+!/tools/host_tests.py
 
 # Scratch files
 /screenshots/*.bin
@@ -23,6 +25,7 @@ __pycache__/
 # on every run and leave the tree dirty.  The curated stage screenshots that
 # live under screenshots/ stay tracked.
 /screenshots/c-clock-app.png
+/MiniOS-C.img
 /MiniOS-C-paintc.img
 /MiniOS-C.iso
 /platform.info

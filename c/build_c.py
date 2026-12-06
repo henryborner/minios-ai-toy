@@ -11,24 +11,28 @@ import sys
 import zlib
 from pathlib import Path
 
+from minios_layout import (
+    BOOT_SIZE,
+    FLOPPY_SIZE,
+    FS_LBA,
+    FS_MAX_BYTES,
+    FS_OFFSET,
+    KERNEL_BSS_LIMIT,
+    KERNEL_MAX,
+    KERNEL_SECTORS,
+    PACK_BYTES,
+    PACK_OFFSET,
+    PACK_SECTORS,
+    SAVEFS_LBA,
+    STAGE2_LBA,
+    STAGE2_OFFSET,
+    STAGE2_SIZE,
+)
+
 ROOT = Path(__file__).resolve().parent.parent
 CDIR = ROOT / "c"
 BUILD = CDIR / "build"
 IMAGE = ROOT / "MiniOS-C.img"
-FLOPPY_SIZE = 1_474_560
-BOOT_SIZE = 512
-KERNEL_SECTORS = 512
-KERNEL_MAX = KERNEL_SECTORS * 512
-PACK_SECTORS = 64
-PACK_BYTES = PACK_SECTORS * 512
-PACK_OFFSET = (1 + KERNEL_SECTORS) * 512
-STAGE2_LBA = 577
-STAGE2_OFFSET = STAGE2_LBA * 512
-STAGE2_SIZE = 512
-FS_LBA = 584
-FS_OFFSET = FS_LBA * 512
-SAVEFS_LBA = 2560
-FS_MAX_BYTES = (SAVEFS_LBA - FS_LBA) * 512
 # In-place UMPZ expansion happens inside the 1 MiB BIG_CODE_PHYS staging
 # window, so orig_size + comp_size must fit below the 944 KiB code cap.
 UMPZ_LOAD_MAX = 0x000EC000
@@ -274,35 +278,20 @@ def main() -> int:
     run([nasm, "-f", "bin", "-o", str(crash_test_bin), "crash_test.asm"])
     run([nasm, "-f", "bin", "-o", str(div0_test_bin), "div0_test.asm"])
     run([nasm, "-f", "elf32", "-o", str(sched_o), "sched.asm"])
-    run([
-        clang, "--target=i386-unknown-none-elf", "-m32", "-march=i586",
+    kernel_cflags = [
+        "--target=i386-unknown-none-elf", "-m32", "-march=i586",
         "-ffreestanding", "-fno-pic", "-fno-pie", "-fno-stack-protector",
         "-fno-builtin", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
         "-mno-sse", "-mno-mmx", "-mno-80387", "-msoft-float",
-        "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections", "-fno-omit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "kernel.c", "-o", str(kernel_o),
-    ])
-    run([
-        clang, "--target=i386-unknown-none-elf", "-m32", "-march=i586",
-        "-ffreestanding", "-fno-pic", "-fno-pie", "-fno-stack-protector",
-        "-fno-builtin", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
-        "-mno-sse", "-mno-mmx", "-mno-80387", "-msoft-float",
-        "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections", "-fno-omit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "umpz.c", "-o", str(umpz_o),
-    ])
-    run([
-        clang, "--target=i386-unknown-none-elf", "-m32", "-march=i586",
-        "-ffreestanding", "-fno-pic", "-fno-pie", "-fno-stack-protector",
-        "-fno-builtin", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
-        "-mno-sse", "-mno-mmx", "-mno-80387", "-msoft-float",
-        "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections", "-fno-omit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "gui.c", "-o", str(gui_o),
-    ])
-    run([
-        clang, "--target=i386-unknown-none-elf", "-m32", "-march=i586",
-        "-ffreestanding", "-fno-pic", "-fno-pie", "-fno-stack-protector",
-        "-fno-builtin", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
-        "-mno-sse", "-mno-mmx", "-mno-80387", "-msoft-float",
-        "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections", "-fno-omit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra", "-c", "fdc.c", "-o", str(fdc_o),
-    ])
+        "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections",
+        "-fdata-sections", "-fno-omit-frame-pointer", "-fno-unroll-loops",
+        "-Wall", "-Wextra", "-Werror",
+    ]
     for src_name, obj_path in [
+        ("kernel.c", kernel_o),
+        ("umpz.c", umpz_o),
+        ("gui.c", gui_o),
+        ("fdc.c", fdc_o),
         ("pci.c", pci_o),
         ("xhci.c", xhci_o),
         ("ata.c", ata_o),
@@ -314,15 +303,7 @@ def main() -> int:
         ("net.c", net_o),
         ("sb16.c", sb16_o),
     ]:
-        run([
-            clang, "--target=i386-unknown-none-elf", "-m32", "-march=i586",
-            "-ffreestanding", "-fno-pic", "-fno-pie", "-fno-stack-protector",
-            "-fno-builtin", "-fno-asynchronous-unwind-tables", "-fno-unwind-tables",
-            "-mno-sse", "-mno-mmx", "-mno-80387", "-msoft-float",
-            "-Oz", "-flto", "-fmerge-all-constants", "-ffunction-sections", "-fdata-sections",
-            "-fno-omit-frame-pointer", "-fno-unroll-loops", "-Wall", "-Wextra",
-            "-c", src_name, "-o", str(obj_path),
-        ])
+        run([clang, *kernel_cflags, "-c", src_name, "-o", str(obj_path)])
     run([
         ld, "-m", "elf_i386", "-T", "linker.ld",
         "--gc-sections", "--icf=all", "-Map", str(BUILD / "kernel.map"), "-o", str(kernel_elf), str(entry), str(interrupts_o),
@@ -335,15 +316,17 @@ def main() -> int:
     kernel_data = kernel_bin.read_bytes()
     syms = subprocess.check_output([objdump, "-t", str(kernel_elf)], text=True)
     m = re.search(r"^([0-9a-fA-F]+)\s+g\s+.*__bss_end$", syms, re.MULTILINE)
-    bss_end = int(m.group(1), 16) if m else 0
+    if not m:
+        raise SystemExit("[kernel] __bss_end symbol missing from kernel.elf")
+    bss_end = int(m.group(1), 16)
     code_left = KERNEL_MAX - len(kernel_data)
-    bss_left = 0x400000 - bss_end
+    bss_left = KERNEL_BSS_LIMIT - bss_end
     print(f"[kernel] code {len(kernel_data):,} B / {KERNEL_MAX:,} B, BSS end 0x{bss_end:x}, "
           f"headroom code {code_left:,} B / BSS {bss_left:,} B")
-    if bss_end >= 0x400000:
-        raise SystemExit(f"[kernel] BSS overflow: 0x{bss_end:x} >= 0x400000")
+    if bss_end >= KERNEL_BSS_LIMIT:
+        raise SystemExit(f"[kernel] BSS overflow: 0x{bss_end:x} >= 0x{KERNEL_BSS_LIMIT:x}")
     if len(kernel_data) > KERNEL_MAX:
-        raise SystemExit("[kernel] 64 KB loader overflow")
+        raise SystemExit(f"[kernel] binary too large: {len(kernel_data):,} > {KERNEL_MAX:,} bytes")
 
     boot_data = boot.read_bytes()
     stage2_data = stage2.read_bytes()
@@ -351,8 +334,6 @@ def main() -> int:
         raise SystemExit(f"boot sector is {len(boot_data)} bytes, expected 512")
     if len(stage2_data) != STAGE2_SIZE:
         raise SystemExit(f"stage2 sector is {len(stage2_data)} bytes, expected 512")
-    if len(kernel_data) > KERNEL_MAX:
-        raise SystemExit(f"kernel too large: {len(kernel_data)} > {KERNEL_MAX}")
 
     from build_mpy import build_mpy
     mpy_bin = build_mpy(stage_to_c_build=True)
@@ -550,6 +531,7 @@ def main() -> int:
         "-O2",
         "-Wall",
         "-Wextra",
+        "-Werror",
         "-I", str(BUILD),
         "-c", str(uefi_dir / "bootx64.c"),
         "-o", str(bootx64_o),

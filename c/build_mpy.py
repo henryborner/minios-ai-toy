@@ -228,8 +228,10 @@ def build_mpy(stage_to_c_build: bool = False) -> Path:
         Path("C:/msys64/ucrt64/bin/objcopy.exe"),
         Path("C:/msys64/usr/bin/objcopy.exe"),
     ])
+    py_dir = Path(sys.executable).resolve().parent
     mpy_cross = find_tool(["mpy-cross"], [
-        Path("C:/Users/Henry/AppData/Local/Programs/Python/Python313/Scripts/mpy-cross.exe"),
+        py_dir / "Scripts" / "mpy-cross.exe",
+        py_dir / "mpy-cross",
     ])
 
     BUILD.mkdir(parents=True, exist_ok=True)
