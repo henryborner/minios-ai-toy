@@ -5,7 +5,7 @@ typedef unsigned char  u8;
 typedef unsigned short u16;
 typedef unsigned int   u32;
 
-extern volatile u32 ticks;
+extern unsigned long long kernel_uptime_us(void);
 
 #define FDC_DOR   0x3F2
 #define FDC_MSR   0x3F4
@@ -77,9 +77,10 @@ static void fdc_reset_controller(void) {
 }
 
 static void delay_ms(int ms) {
-    u32 start = ticks;
-    u32 wait = (u32)(ms / 10 + 1);
-    while ((u32)(ticks - start) < wait) {}
+    if (ms <= 0)
+        return;
+    unsigned long long dl = kernel_uptime_us() + (unsigned long long)(u32)ms * 1000ull;
+    while (kernel_uptime_us() < dl) {}
 }
 
 extern int kernel_fdc_wait(int ms);
@@ -89,9 +90,8 @@ static int wait_irq(int ms) {
         return 1;
     if (kernel_fdc_wait(ms))
         return fdc_irq_seen;
-    u32 start = ticks;
-    u32 wait = (u32)(ms / 10 + 1);
-    while ((u32)(ticks - start) < wait) {
+    unsigned long long dl = kernel_uptime_us() + (unsigned long long)(ms > 0 ? (u32)ms : 0u) * 1000ull;
+    while (kernel_uptime_us() < dl) {
         if (fdc_irq_seen)
             return 1;
     }
@@ -102,7 +102,6 @@ static int wait_msr(u8 mask, u8 value) {
     /* A count of port reads is not a timeout: a million of them is a few
      * hundred milliseconds on a fast host, while a single floppy command may
      * legitimately take half a second. */
-    extern unsigned long long kernel_uptime_us(void);
     unsigned long long dl = kernel_uptime_us() + 2000000ull;
     for (u32 i = 0;; i++) {
         if ((inb(FDC_MSR) & mask) == value)
@@ -346,6 +345,7 @@ int fdc_write_sector_locked(u32 lba, const u8 *src) {
     if (!fdc_seek(cyl, head))
         return 0;
 
+    cache_valid = 0;            /* FDC_DMA_BUF is about to be overwritten */
     u8 *dma = (u8 *)FDC_DMA_BUF;
     for (int i = 0; i < 512; i++)
         dma[i] = src[i];
@@ -373,7 +373,6 @@ int fdc_write_sector_locked(u32 lba, const u8 *src) {
     (void)fdc_read_byte();
     (void)fdc_read_byte();
     (void)fdc_read_byte();
-    cache_valid = 0;
     return (st0 & 0xC0) == 0 && (st1 & 0x20) == 0;
 }
 

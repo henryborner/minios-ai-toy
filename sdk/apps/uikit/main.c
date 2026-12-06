@@ -85,7 +85,7 @@ int main(void) {
         int tnow = minios_get_theme();
         if (tnow != last_theme) { last_theme = tnow; ui.dirty = 1; }
         if (!ui.dirty) {
-            minios_sleep_ms(16);
+            minios_canvas_wait(100);
             continue;
         }
 
@@ -222,7 +222,17 @@ int main(void) {
         } else {
             /* Tab 2: Draggable Split Pane + Multi-Column Table + V/H Scrollbars */
             int px = 10, py = body_y, ph = body_h;
-            if (ui_splitter_v(&ui, 70, py, ph, 96, w - 180, &split_x))
+            int min_x = 96;
+            int max_x = w - 180;
+            if (max_x < min_x) {
+                min_x = w / 3;
+                max_x = (w * 2) / 3;
+                if (max_x < min_x)
+                    max_x = min_x;
+            }
+            if (split_x < min_x) split_x = min_x;
+            if (split_x > max_x) split_x = max_x;
+            if (ui_splitter_v(&ui, 70, py, ph, min_x, max_x, &split_x))
                 strcpy(status, "Resized split pane");
 
             /* Left pane: inspector card */

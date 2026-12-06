@@ -47,7 +47,10 @@ static void save_hs(int v) {
     if (!fp) return;
     char buf[32];
     int n = snprintf(buf, sizeof(buf), "%d\n", v);
-    (void)fwrite(buf, 1, (size_t)n, fp);
+    if (n > 0) {
+        size_t wn = (n < (int)sizeof(buf)) ? (size_t)n : (sizeof(buf) - 1);
+        (void)fwrite(buf, 1, wn, fp);
+    }
     fclose(fp);
 }
 
@@ -89,6 +92,18 @@ static int run_snake(int selftest) {
         int quit = 0;
         while (minios_canvas_event(&ev)) {
             if (ev.type == MINIOS_EV_CLOSE || ev.closed) { quit = 1; break; }
+            if (ev.type == MINIOS_EV_RESIZE) {
+                minios_canvas_size(&cw, &ch);
+                cols = cw / SNAKE_CELL;
+                rows = (ch - 14) / SNAKE_CELL;
+                if (cols < 8) cols = 8;
+                if (rows < 6) rows = 6;
+                if (fx < 0) fx = 0;
+                if (fx > cols - 1) fx = cols - 1;
+                if (fy < 0) fy = 0;
+                if (fy > rows - 1) fy = rows - 1;
+                continue;
+            }
             if (ev.type == MINIOS_EV_KEY) {
                 uint32_t k = ev.key;
                 if (k == 'q' || k == 'Q' || k == 27 || k == 3) { quit = 1; break; }
@@ -165,7 +180,7 @@ static int run_snake(int selftest) {
         frames++;
         if (selftest && frames >= 3)
             break;
-        minios_sleep_ms(20);
+        minios_canvas_wait(20);
     }
 
     minios_canvas_capture(0);
@@ -231,6 +246,14 @@ static int run_life(int selftest) {
         int quit = 0;
         while (minios_canvas_event(&ev)) {
             if (ev.type == MINIOS_EV_CLOSE || ev.closed) { quit = 1; break; }
+            if (ev.type == MINIOS_EV_RESIZE) {
+                minios_canvas_size(&cw, &ch);
+                w = (cw - 8) / 4;
+                h = (ch - 20) / 4;
+                if (w < 12) w = 12; if (w > LIFE_MAX_W) w = LIFE_MAX_W;
+                if (h < 8)  h = 8;  if (h > LIFE_MAX_H) h = LIFE_MAX_H;
+                continue;
+            }
             if (ev.type == MINIOS_EV_MOUSE_DOWN &&
                 ev.x >= 4 && ev.x < 4 + w * 4 &&
                 ev.y >= 16 && ev.y < 16 + h * 4) {
@@ -260,7 +283,7 @@ static int run_life(int selftest) {
         frames++;
         if (selftest && frames >= 3)
             break;
-        minios_sleep_ms(60);
+        minios_canvas_wait(60);
     }
 
     minios_canvas_capture(0);

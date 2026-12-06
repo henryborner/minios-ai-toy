@@ -26,7 +26,7 @@ static int g_row;
 static int g_col;
 static int g_top;
 static int g_mod;
-static char g_name[32];
+static char g_name[256];
 static char g_msg[96];
 
 static int ci_ext(const char *s, const char *ext) {
@@ -40,13 +40,14 @@ static int ci_ext(const char *s, const char *ext) {
     return 1;
 }
 
-static void load_file(const char *path) {
+static int load_file(const char *path) {
     g_nlines = 0;
+    int truncated = 0;
     FILE *fp = fopen(path, "rb");
     if (!fp) {
         g_lines[0][0] = 0;
         g_nlines = 1;
-        return;
+        return 0;
     }
     char buf[512];
     int cur = 0;
@@ -60,11 +61,13 @@ static void load_file(const char *path) {
                 continue;
             if (ch == '\n') {
                 g_lines[cur][col] = 0;
-                if (cur + 1 < MAX_LINES) {
-                    cur++;
-                    col = 0;
-                    g_lines[cur][0] = 0;
+                if (cur + 1 >= MAX_LINES) {
+                    truncated = 1;
+                    break;
                 }
+                cur++;
+                col = 0;
+                g_lines[cur][0] = 0;
             } else if (ch == '\t') {
                 for (int s = 0; s < 4 && col < LINE_CAP - 1; s++)
                     g_lines[cur][col++] = ' ';
@@ -76,6 +79,8 @@ static void load_file(const char *path) {
                 }
             }
         }
+        if (truncated)
+            break;
     }
     fclose(fp);
     g_nlines = cur + 1;
@@ -86,19 +91,29 @@ static void load_file(const char *path) {
         g_nlines = 1;
         g_lines[0][0] = 0;
     }
+    return truncated;
 }
 
 static int save_file(const char *path) {
     FILE *fp = fopen(path, "wb");
     if (!fp)
         return 0;
+    int ok = 1;
     for (int i = 0; i < g_nlines; i++) {
         size_t len = strlen(g_lines[i]);
-        if (len > 0)
-            (void)fwrite(g_lines[i], 1, len, fp);
-        (void)fwrite("\n", 1, 1, fp);
+        if (len > 0 && fwrite(g_lines[i], 1, len, fp) != len) {
+            ok = 0;
+            break;
+        }
+        if (fwrite("\n", 1, 1, fp) != 1) {
+            ok = 0;
+            break;
+        }
     }
-    fclose(fp);
+    if (fclose(fp) != 0)
+        ok = 0;
+    if (!ok)
+        return 0;
     g_mod = 0;
     return 1;
 }
@@ -274,11 +289,12 @@ static void run_current_file(void) {
 
 int main(int argc, char **argv) {
     const char *path = (argc >= 2 && argv[1][0]) ? argv[1] : "NOTES.TXT";
-    strncpy(g_name, path, sizeof(g_name) - 1);
-    g_name[sizeof(g_name) - 1] = 0;
+    snprintf(g_name, sizeof(g_name), "%s", path);
 
-    load_file(g_name);
+    int truncated = load_file(g_name);
     strcpy(g_msg, "Ctrl-S save | Ctrl-W sync | Ctrl-R save+run | Ctrl-Q save+quit | Ctrl-C quit");
+    if (truncated)
+        snprintf(g_msg, sizeof(g_msg), "Loaded (truncated at 512 lines)");
     render();
 
     for (;;) {
@@ -292,8 +308,11 @@ int main(int argc, char **argv) {
             return 0;
         }
         if (c == 17) { /* Ctrl-Q: save if modified + quit */
-            if (g_mod)
-                (void)save_file(g_name);
+            if (g_mod && !save_file(g_name)) {
+                snprintf(g_msg, sizeof(g_msg), "save FAILED: %s", g_name);
+                render();
+                continue;
+            }
             printf("\x1b[2J\x1b[H");
             printf("left %s\n", g_name);
             fflush(stdout);
@@ -319,7 +338,11 @@ int main(int argc, char **argv) {
             continue;
         }
         if (c == 18) { /* Ctrl-R: save + run */
-            (void)save_file(g_name);
+            if (!save_file(g_name)) {
+                snprintf(g_msg, sizeof(g_msg), "save FAILED: %s", g_name);
+                render();
+                continue;
+            }
             printf("\x1b[2J\x1b[H");
             printf("running %s...\n", g_name);
             fflush(stdout);

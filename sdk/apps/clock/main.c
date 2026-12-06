@@ -91,7 +91,8 @@ static int calc_wday(int y, int m, int d) {
     static const uint8_t t[12] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 };
     if (m < 3)
         y -= 1;
-    return (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;
+    int w = (y + y / 4 - y / 100 + y / 400 + t[m - 1] + d) % 7;
+    return (w < 0) ? (w + 7) : w;
 }
 
 static int day_of_year(int y, int m, int d) {
@@ -743,8 +744,8 @@ int main(int argc, char **argv) {
                 } else if (g_tab == 1) {
                     if (k == MINIOS_KEY_LEFT) cal_shift_month(-1);
                     else if (k == MINIOS_KEY_RIGHT) cal_shift_month(1);
-                    else if (k == MINIOS_KEY_UP) { g_cal_year--; cal_clamp_day(); }
-                    else if (k == MINIOS_KEY_DOWN) { g_cal_year++; cal_clamp_day(); }
+                    else if (k == MINIOS_KEY_UP) { if (g_cal_year > 1970) g_cal_year--; cal_clamp_day(); }
+                    else if (k == MINIOS_KEY_DOWN) { if (g_cal_year < 2099) g_cal_year++; cal_clamp_day(); }
                     else if (k == 't' || k == 'T') cal_jump_today(&rtc);
                 } else if (g_tab == 2 && k == ' ') {
                     if (g_timer_mode == 0) {
@@ -795,7 +796,7 @@ int main(int argc, char **argv) {
                 draw_and_hit(0, &rtc);
             }
         } else if (running) {
-            minios_sleep_ms(30);
+            minios_canvas_wait(30);
         }
     }
 

@@ -15,6 +15,10 @@ static inline void pci_outl(u16 port, u32 val) {
     __asm__ __volatile__("outl %0, %1" : : "a"(val), "d"(port));
 }
 
+static inline void pci_outw(u16 port, u16 val) {
+    __asm__ __volatile__("outw %0, %1" : : "a"(val), "d"(port));
+}
+
 static inline u32 pci_inl(u16 port) {
     u32 val;
     __asm__ __volatile__("inl %1, %0" : "=a"(val) : "d"(port));
@@ -50,17 +54,14 @@ void pci_write32(u8 bus, u8 slot, u8 func, u8 off, u32 val) {
 }
 
 void pci_write16(u8 bus, u8 slot, u8 func, u8 off, u16 val) {
-    u32 shift = (u32)(off & 2u) * 8u;
-    u32 old = pci_read32(bus, slot, func, off);
-    u32 mask = 0xFFFFu << shift;
-    u32 next = (old & ~mask) | ((u32)val << shift);
-    pci_write32(bus, slot, func, off, next);
+    pci_outl(PCI_CFG_ADDR, pci_addr(bus, slot, func, off));
+    pci_outw((u16)(PCI_CFG_DATA + (off & 2u)), val);
 }
 
 int pci_find_class_nth(u8 class_code, u8 subclass, int prog_if,
                        int index, struct pci_dev *out) {
     int found = 0;
-    for (u32 bus = 0; bus < 64u; bus++) {
+    for (u32 bus = 0; bus < 256u; bus++) {
         for (u32 slot = 0; slot < 32u; slot++) {
             u32 id0 = pci_read32((u8)bus, (u8)slot, 0u, 0x00u);
             if ((id0 & 0xFFFFu) == 0xFFFFu)

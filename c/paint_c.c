@@ -64,8 +64,13 @@ void _start(void) {
 
     for (;;) {
         if (sys_canvas_event(&ev) > 0) {
-            if (ev.type == 5)
+            if (ev.closed || ev.type == 5)   /* MINIOS_EV_CLOSE */
                 break;
+            if (ev.type == 6) {              /* MINIOS_EV_RESIZE: repaint, keep running */
+                banner(color);
+                present();
+                continue;
+            }
             if (ev.type == 4) {
                 uint32_t k = ev.key;
                 if (k == 'q' || k == 'Q' || k == 27)

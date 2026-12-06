@@ -50,6 +50,10 @@ int main(int argc, char **argv) {
     }
 
     int use_stdin = (!path || strcmp(path, "-") == 0);
+    if (off > 0x7FFFFFFFu) {
+        printf("xxd: offset out of range\n");
+        return 1;
+    }
     FILE *fp = NULL;
     if (!use_stdin) {
         fp = fopen(path, "rb");
@@ -58,8 +62,9 @@ int main(int argc, char **argv) {
             return 1;
         }
         if (off > 0 && fseek(fp, (long)off, SEEK_SET) != 0) {
+            printf("xxd: seek failed\n");
             fclose(fp);
-            return 0;
+            return 1;
         }
     } else {
         /* Discard `off` bytes from stdin if requested. */
