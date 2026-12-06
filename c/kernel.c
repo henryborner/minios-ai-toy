@@ -235,6 +235,11 @@ static volatile struct k_mouse_ev mouse_q[16];
 static volatile u8 mouse_qhead;
 static volatile u8 mouse_qtail;
 
+static volatile u8 kill_fg_q[8];
+static volatile u8 kill_fg_head;
+static volatile u8 kill_fg_tail;
+static volatile int mouse_wheel_accum;
+
 static void mouse_q_push(int x, int y, u8 buttons) {
     if (mouse_qhead != mouse_qtail) {
         u8 prev = (u8)((mouse_qhead - 1u) & 15u);
@@ -250,7 +255,22 @@ static void mouse_q_push(int x, int y, u8 buttons) {
         mouse_q[mouse_qhead].y = y;
         mouse_q[mouse_qhead].buttons = buttons;
         mouse_qhead = next;
+    } else if (mouse_qhead != mouse_qtail) {
+        /* Queue full on a button transition: preserve the latest button state
+         * in the newest slot so button releases are never lost. */
+        u8 prev = (u8)((mouse_qhead - 1u) & 15u);
+        mouse_q[prev].x = x;
+        mouse_q[prev].y = y;
+        mouse_q[prev].buttons = buttons;
     }
+}
+
+static int mouse_wheel_pop(void) {
+    u32 flags = irq_save_flags();
+    int dz = mouse_wheel_accum;
+    mouse_wheel_accum = 0;
+    irq_restore_flags(flags);
+    return dz;
 }
 
 static int mouse_q_pop(int *x, int *y, int *buttons) {
@@ -298,6 +318,22 @@ static int cpu_has_mtrr(void) {
     return (d & (1u << 12)) != 0;
 }
 
+static u32 cpu_max_phys_mask_hi(void) {
+    u32 a = 0x80000000u, b, c, d;
+    __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
+    u32 bits = 36u;
+    if (a >= 0x80000008u) {
+        a = 0x80000008u;
+        __asm__ __volatile__("cpuid" : "+a"(a), "=b"(b), "=c"(c), "=d"(d));
+        u32 pa = a & 0xFFu;
+        if (pa >= 32u && pa <= 52u)
+            bits = pa;
+    }
+    if (bits <= 32u)
+        return 0u;
+    return (1u << (bits - 32u)) - 1u;
+}
+
 /* Mark a 4 MiB-aligned physical span as write-combining if the CPU exposes
    a free variable MTRR and WC support. */
 static int mtrr_wc_4m(u32 phys) {
@@ -310,21 +346,31 @@ static int mtrr_wc_4m(u32 phys) {
     int count = (int)(cap_lo & 0xFF);
     if (count > 8)
         count = 8;
+    u32 base_aligned = phys & 0xFFC00000u;
+    u32 mask_hi_val = cpu_max_phys_mask_hi();
+    int free_idx = -1;
     for (int i = 0; i < count; i++) {
         u32 base_lo, base_hi, mask_lo, mask_hi;
         rdmsr(0x200u + (u32)i * 2u, &base_lo, &base_hi);
         rdmsr(0x201u + (u32)i * 2u, &mask_lo, &mask_hi);
-        if (mask_lo & 0x800u)
+        if (mask_lo & 0x800u) {
+            if ((base_lo & 0xFFC00000u) == base_aligned && base_hi == 0u &&
+                (base_lo & 0xFFu) == 1u)
+                return 1;
             continue;
-        base_lo = phys & 0xFFC00000u;
-        wrmsr(0x200u + (u32)i * 2u, base_lo | 6u, 0);
-        wrmsr(0x201u + (u32)i * 2u, 0xFFC00800u, 0);
-        u32 def_lo, def_hi;
-        rdmsr(0x2FF, &def_lo, &def_hi);
-        wrmsr(0x2FF, def_lo | 0x800u, def_hi);
-        return 1;
+        }
+        if (free_idx < 0)
+            free_idx = i;
     }
-    return 0;
+    if (free_idx < 0)
+        return 0;
+    /* Type 1 = Write-Combining (WC); type 6 is Write-Back. */
+    wrmsr(0x200u + (u32)free_idx * 2u, base_aligned | 1u, 0u);
+    wrmsr(0x201u + (u32)free_idx * 2u, 0xFFC00800u, mask_hi_val);
+    u32 def_lo, def_hi;
+    rdmsr(0x2FF, &def_lo, &def_hi);
+    wrmsr(0x2FF, def_lo | 0x800u, def_hi);
+    return 1;
 }
 
 /* COM1, 115200 8N1. */
@@ -764,8 +810,24 @@ void kernel_keyboard_led_poll(void) {
     __asm__ __volatile__("pushf; pop %0; cli" : "=r"(flags));
     u8 state = kbd_led_state;
     kbd_led_dirty = 0;
-    kbc_cmd(0xED);
+    /* 0xED (Set LEDs) is a PS/2 keyboard command sent to data port 0x60,
+     * not an 8042 controller command on port 0x64. */
+    kbc_data(0xED);
+    for (int i = 0; i < 4000; i++) {
+        u8 st = inb(0x64);
+        if ((st & 0x21u) == 0x01u) {
+            (void)inb(0x60);
+            break;
+        }
+    }
     kbc_data(state);
+    for (int i = 0; i < 4000; i++) {
+        u8 st = inb(0x64);
+        if ((st & 0x21u) == 0x01u) {
+            (void)inb(0x60);
+            break;
+        }
+    }
     __asm__ __volatile__("pushl %0; popfl" : : "r"(flags) : "memory", "cc");
 }
 
@@ -784,14 +846,24 @@ void kernel_kbd_inject(int cid, const char *s) {
     irq_restore_flags(flags);
 }
 
+static int console_has_killable_fg_child(int cid);
+
 static void kbd_push(u8 ch) {
     if (key_debug)
         key_debug_byte("KBD CH=", ch);
     int c = gui_focused_console();
     if (c < 0 || c >= kbd_console_count)
         c = 0;
-    if (ch == 28 && console_kill_fg_child(c))
+    if (ch == 28 && console_has_killable_fg_child(c)) {
+        /* Defer actual task_kill_pid() out of IRQ1 to Task 0 so PIC EOI,
+         * FAT32 flush locks, PMM, and GUI redraws never run inside an ISR. */
+        u8 next = (u8)((kill_fg_head + 1u) & 7u);
+        if (next != kill_fg_tail) {
+            kill_fg_q[kill_fg_head] = (u8)c;
+            kill_fg_head = next;
+        }
         return;
+    }
     if (ch == 3)
         task_signal_console(c, SIGINT);
     u8 mods = (u8)((shift_down ? 1u : 0u) | (ctrl_down ? 2u : 0u) | (alt_down ? 4u : 0u));
@@ -867,14 +939,6 @@ static void keyboard_scancode(u8 sc) {
     }
     if (extended) {
         extended = 0;
-        if (sc == 0x38) {
-            alt_down = 1;
-            return;
-        }
-        if (sc == 0xB8) {
-            alt_down = 0;
-            return;
-        }
         if (sc == 0x1D) {
             ctrl_right_down = 1;
             ctrl_down = 1;
@@ -1115,18 +1179,19 @@ static void mouse_byte(u8 data) {
         if (dz & 8)
             dz -= 16;
         if (dz)
-            gui_mouse_wheel(dz);
+            mouse_wheel_accum += dz;
     }
 }
 
 void irq1_handler(void) {
     u8 st = inb(0x64);
-    u8 sc = inb(0x60);
-
-    if (st & 0x20)
-        mouse_byte(sc);
-    else
-        keyboard_scancode(sc);
+    if (st & 0x01u) {
+        u8 sc = inb(0x60);
+        if (st & 0x20u)
+            mouse_byte(sc);
+        else
+            keyboard_scancode(sc);
+    }
     outb(0x20, 0x20);
 }
 
@@ -1146,12 +1211,13 @@ void irq6_handler(void) {
  * ----------------------------------------------------------------------------- */
 void irq12_handler(void) {
     u8 st = inb(0x64);
-    u8 data = inb(0x60);
-
-    if (st & 0x20)
-        mouse_byte(data);
-    else
-        keyboard_scancode(data);
+    if (st & 0x01u) {
+        u8 data = inb(0x60);
+        if (st & 0x20u)
+            mouse_byte(data);
+        else
+            keyboard_scancode(data);
+    }
     outb(0xA0, 0x20);
     outb(0x20, 0x20);
 }
@@ -1177,7 +1243,7 @@ void kernel_inject_mouse(int dx, int dy, u8 buttons, int wheel) {
     mouse_buttons = buttons & 7u;
     mouse_q_push(nx, ny, (u8)(mouse_buttons & 7));
     if (wheel)
-        gui_mouse_wheel(wheel);
+        mouse_wheel_accum += wheel;
     irq_restore_flags(flags);
 }
 
@@ -1636,6 +1702,7 @@ static void init_shared_pae_pds(void) {
 static void enable_pae(void) {
     u32 cr4;
     __asm__ __volatile__("mov %%cr4, %0" : "=r"(cr4));
+    cr4 &= ~((1u << 20) | (1u << 21)); /* Clear SMEP/SMAP if left by firmware */
     cr4 |= 0x00000030u; /* CR4.PAE (bit 5) | CR4.PSE (bit 4) */
     __asm__ __volatile__("mov %0, %%cr4" : : "r"(cr4));
 }
@@ -2171,6 +2238,7 @@ struct task {
     u8 kill_pending;
     u8 sig_pending;
     u8 frames_freed;
+    u8 freeing;
     u32 sig_ignored;
     u8 wait_kbd;
     u8 wait_fdc;
@@ -2579,8 +2647,9 @@ struct fd_entry {
     u8 kind;            /* 0 = MiniFS read-only, 1 = RAMFS, 2 = FAT32 */
     u8 writable;
     u8 append;
-    u8 ram_index;
     u8 mount_idx;       /* index into vfs_mounts[] */
+    u8 pad0;
+    u16 ram_index;
     u32 start_lba;
     u32 size;
     u32 offset;
@@ -2796,23 +2865,31 @@ static u32 frame_fail_after;
 void kernel_mem_fail_after(u32 n) { frame_fail_after = n; }
 
 static u64 frame_alloc_from64(u32 pages, u32 first_page, u32 last_page) {
+    u32 flags = irq_save_flags();
     if (frame_fail_after) {
         if (frame_fail_after == 1) {
             frame_fail_after = 0;
+            irq_restore_flags(flags);
             return 0;
         }
         frame_fail_after--;
     }
-    if (pages == 0 || pages > frame_total - frame_used)
+    if (pages == 0 || pages > frame_total - frame_used) {
+        irq_restore_flags(flags);
         return 0;
+    }
     if (last_page > frame_max_pages)
         last_page = frame_max_pages;
-    if (first_page >= last_page)
+    if (first_page >= last_page) {
+        irq_restore_flags(flags);
         return 0;
+    }
     u32 start = frame_find_run_from(frame_bitmap, last_page, pages,
                                     first_page);
-    if (start == 0xFFFFFFFFu || start + pages > last_page)
+    if (start == 0xFFFFFFFFu || start + pages > last_page) {
+        irq_restore_flags(flags);
         return 0;
+    }
     for (u32 j = 0; j < pages; j++) {
         u32 bit = start + j;
         frame_bitmap[bit / 32] |= (1u << (bit % 32));
@@ -2828,6 +2905,7 @@ static u64 frame_alloc_from64(u32 pages, u32 first_page, u32 last_page) {
         }
     }
     frame_used += pages;
+    irq_restore_flags(flags);
     return (u64)start << 12;
 }
 
@@ -2858,14 +2936,19 @@ static u32 frame_alloc_low_pages(u32 pages) {
 static void frame_free_pages64(u64 base, u32 pages) {
     if (pages == 0 || (base & 0xFFFULL) || base >= MAX_PHYS_PAE)
         return;
+    u32 flags = irq_save_flags();
     u32 start = (u32)(base >> 12);
-    if (start + pages > frame_max_pages)
+    if (start + pages > frame_max_pages) {
+        irq_restore_flags(flags);
         return;
+    }
     for (u32 j = 0; j < pages; j++) {
         u32 bit = start + j;
         if (!(frame_bitmap[bit / 32] & (1u << (bit % 32))) ||
-            !(frame_alloc_bitmap[bit / 32] & (1u << (bit % 32))))
+            !(frame_alloc_bitmap[bit / 32] & (1u << (bit % 32)))) {
+            irq_restore_flags(flags);
             return;
+        }
     }
     for (u32 j = 0; j < pages; j++) {
         u32 bit = start + j;
@@ -2873,6 +2956,7 @@ static void frame_free_pages64(u64 base, u32 pages) {
         frame_alloc_bitmap[bit / 32] &= ~(1u << (bit % 32));
     }
     frame_used -= pages;
+    irq_restore_flags(flags);
 }
 
 static void frame_free_pages(u32 base, u32 pages) {
@@ -2915,9 +2999,10 @@ void *kernel_mmio_map(u64 phys, u32 bytes) {
         return 0;
     u64 page_base = phys & PAE_ADDR_MASK;
     u32 page_off = (u32)(phys & 0xFFFULL);
-    u32 pages = (page_off + bytes + 0xFFFu) >> 12;
-    if (pages == 0u || mmio_next_slot + pages > MMIO_MAX_PAGES)
+    u64 pages64 = ((u64)page_off + (u64)bytes + 0xFFFULL) >> 12;
+    if (pages64 == 0ULL || pages64 > (u64)(MMIO_MAX_PAGES - mmio_next_slot))
         return 0;
+    u32 pages = (u32)pages64;
     u32 slot = mmio_next_slot;
     mmio_next_slot += pages;
     for (u32 i = 0; i < pages; i++) {
@@ -3229,7 +3314,8 @@ static int task_alloc_slot(void) {
     task_tables_init();
     for (int t = 1; t < task_cap; t++)
         if (tasks[t].state == TASK_FREE ||
-            (tasks[t].state == TASK_DONE && !tasks[t].reap_pending))
+            (tasks[t].state == TASK_DONE && !tasks[t].reap_pending &&
+             !tasks[t].freeing && tasks[t].frames_freed))
             return t;
     int old = task_cap;
     task_tables_grow();
@@ -3920,6 +4006,10 @@ static int next_ready(void) {
 
 static void sched_switch(int next) {
     int prev = current_task;
+    if (next == prev) {
+        tasks[next].state = TASK_RUNNING;
+        return;
+    }
     if (prev >= 0 && prev < task_cap && tasks[prev].state != TASK_DONE)
         __asm__ __volatile__("fsave %0" : "=m"(tasks[prev].fpu));
     if (next == 0) {
@@ -3952,12 +4042,12 @@ static u32 task0_fdc_blocks;
 
 static int sched_block_current(void) {
     int me = current_task;
-    if (me < 0 || me >= task_cap)
+    if (!scheduler_active || me < 0 || me >= task_cap)
         return 0;
     tasks[me].state = TASK_BLOCKED;
     int next = next_ready();
     if (next < 0 || next == me) {
-        tasks[me].state = TASK_READY;
+        tasks[me].state = TASK_RUNNING;
         return 0;
     }
     if (me == 0)
@@ -3976,13 +4066,24 @@ static void sched_yield(void) {
     } else if (tasks[current_task].state == TASK_RUNNING) {
         tasks[current_task].state = TASK_READY;
     }
-    int next = next_ready();
-    if (next < 0) {
-        if (current_task == 0)
+    for (;;) {
+        int next = next_ready();
+        if (next >= 0) {
+            sched_switch(next);
+            return;
+        }
+        if (current_task == 0) {
             tasks[0].state = TASK_RUNNING;
-        return;
+            return;
+        }
+        if (tasks[current_task].state != TASK_BLOCKED) {
+            tasks[current_task].state = TASK_RUNNING;
+            return;
+        }
+        /* Blocked user task with no runnable peer (e.g. task 0 blocked on I/O):
+         * halt with interrupts enabled until an IRQ wakes us or a peer. */
+        __asm__ __volatile__("sti; hlt; cli");
     }
-    sched_switch(next);
 }
 
 static void __attribute__((unused)) switch_task(int next) {
@@ -3999,8 +4100,14 @@ static void __attribute__((unused)) switch_task(int next) {
 }
 
 static void task_free_frames(int slot) {
-    if (slot == current_task)
+    u32 flags = irq_save_flags();
+    if (slot <= 0 || slot >= task_cap || slot == current_task ||
+        tasks[slot].frames_freed || tasks[slot].freeing) {
+        irq_restore_flags(flags);
         return;
+    }
+    tasks[slot].freeing = 1;
+    irq_restore_flags(flags);
     if (fs_sync_owner == slot) {
         fs_sync_owner = -1;
         fs_snapshot_busy = 0;
@@ -4059,18 +4166,24 @@ static void task_free_frames(int slot) {
     tasks[slot].heap_phys = 0;
     tasks[slot].code_pages = 0;
     tasks[slot].stack_pages = 0;
+    flags = irq_save_flags();
+    tasks[slot].frames_freed = 1;
+    tasks[slot].freeing = 0;
+    irq_restore_flags(flags);
 }
 
 static void task_reap_done(void) {
     for (int t = 1; t < task_cap; t++) {
-        if (tasks[t].state != TASK_DONE || !tasks[t].reap_pending)
+        if (tasks[t].state != TASK_DONE || !tasks[t].reap_pending || tasks[t].freeing)
             continue;
-        if (!tasks[t].frames_freed) {
+        if (!tasks[t].frames_freed)
             task_free_frames(t);
-            tasks[t].frames_freed = 1;
-        }
-        if (tasks[t].parent_pid == 0)
+        if (tasks[t].state == TASK_DONE && tasks[t].frames_freed &&
+            !tasks[t].freeing && tasks[t].parent_pid == 0) {
             tasks[t].reap_pending = 0;
+            tasks[t].state = TASK_FREE;
+            tasks[t].frames_freed = 0;
+        }
     }
 }
 
@@ -4098,6 +4211,14 @@ static void wake_parent(int child_slot) {
         (wait_pid == 0 || wait_pid == tasks[child_slot].pid)) {
         tasks[parent].wait_status = tasks[child_slot].exit_code;
         tasks[parent].waiting_pid = WAIT_NONE;
+        /* Exit status has been delivered to the blocked waiter: detach parent
+         * so the child slot is reaped instead of leaking as a zombie. */
+        tasks[child_slot].parent_pid = 0;
+        if (tasks[child_slot].frames_freed && !tasks[child_slot].freeing) {
+            tasks[child_slot].reap_pending = 0;
+            tasks[child_slot].state = TASK_FREE;
+            tasks[child_slot].frames_freed = 0;
+        }
         if (tasks[parent].state == TASK_STOPPED)
             tasks[parent].stop_prev_state = TASK_READY;
         else
@@ -4120,7 +4241,9 @@ static void irq_restore_flags(u32 flags) {
 
 static int task0_wanted(void) {
     extern int gui_dirty_pending(void);
-    if (mouse_qtail != mouse_qhead || gui_special_tail != gui_special_head || gui_dirty_pending())
+    if (mouse_qtail != mouse_qhead || mouse_wheel_accum != 0 ||
+        gui_special_tail != gui_special_head ||
+        kill_fg_tail != kill_fg_head || gui_dirty_pending())
         return 1;
     for (int t = 1; t < task_cap; t++)
         if (tasks[t].state == TASK_DONE && tasks[t].reap_pending)
@@ -4223,8 +4346,14 @@ static void task_exit(u32 status) {
     gui_canvas_release_owner(tasks[me].pid);
     if (cid >= 0 && !console_has_live_task(cid))
         gui_prompt_console(cid);
-    if (me != 0)
-        sched_switch(0);
+    if (me != 0) {
+        for (;;) {
+            int next = (tasks[0].state == TASK_READY) ? 0 : next_ready();
+            if (next >= 0 && next != me)
+                sched_switch(next);
+            __asm__ __volatile__("sti; hlt; cli");
+        }
+    }
     for (;;) {
         __asm__ __volatile__("sti; hlt");
     }
@@ -4302,6 +4431,8 @@ static void crash_disk_dump(u32 vector) {
         sector[16 + i] = (u8)crash_log[i];
     scheduler_active = 0;
     runtime_busy = 0;
+    k_fdc_mtx.owner = -1;
+    k_fdc_mtx.depth = 0;
     if (mram_no_floppy()) {
         serial_puts("BSOD disk dump skipped (ramdisk boot)\r\n");
         return;
@@ -4473,8 +4604,6 @@ void exception_handler(u32 *frame) {
 
     if (scheduler_active && (cs & 3) == 3) {
         gui_sys_print("[fault] Ring3 task killed; returning to shell.\n");
-        __asm__ __volatile__("movw $0x23, %%ax; movw %%ax, %%ds; movw %%ax, %%es"
-                             : : : "eax");
         task_exit(0xDEADu);
     }
 
@@ -4667,6 +4796,11 @@ int kernel_console_has_shell(int cid) {
     return 0;
 }
 
+static int console_has_killable_fg_child(int cid) {
+    int fg = console_fg_slot(cid);
+    return fg > 0 && !tasks[fg].is_shell && tasks[fg].waiting_pid == WAIT_NONE;
+}
+
 static int console_kill_fg_child(int cid) {
     int fg = console_fg_slot(cid);
     if (fg <= 0 || tasks[fg].is_shell || tasks[fg].waiting_pid != WAIT_NONE)
@@ -4723,14 +4857,21 @@ int task_kill_pid(u32 pid) {
     u32 tpid = tasks[target].pid;
     adopt_children(target);
     tasks[target].state = TASK_DONE;
-    tasks[target].reap_pending = tasks[target].parent_pid != 0;
+    /* Keep reap_pending=1 until task_free_frames() finishes so no other task
+     * can reuse or double-free this slot while kernel_ata_lock() blocks. */
+    tasks[target].reap_pending = 1;
     tasks[target].frames_freed = 0;
     /* The kill path used to skip this: a killed network task leaked its TCP
      * slots and a killed audio task left SB16 DMA running. */
     task_release_io_owners(tpid);
-    wake_parent(target);
     task_free_frames(target);
-    tasks[target].frames_freed = 1;
+    tasks[target].reap_pending = tasks[target].parent_pid != 0;
+    wake_parent(target);
+    if (tasks[target].parent_pid == 0 && tasks[target].state == TASK_DONE) {
+        tasks[target].reap_pending = 0;
+        tasks[target].state = TASK_FREE;
+        tasks[target].frames_freed = 0;
+    }
     extern void gui_canvas_release_owner(u32 pid);
     extern void gui_prompt_console(int cid);
     gui_canvas_release_owner(tpid);
@@ -4763,7 +4904,10 @@ int task_stop_pid(u32 pid) {
     tasks[t].stop_prev_state = tasks[t].state;
     tasks[t].sig_pending |= SIGSTOP;
     tasks[t].state = TASK_STOPPED;
+    int self_stop = (t == current_task);
     irq_restore_flags(flags);
+    if (self_stop)
+        sched_yield();
     return 1;
 }
 
@@ -4880,7 +5024,7 @@ static int vfs_load_file_to(const char *name, u8 *dst, u32 max,
                             u32 *out_size, int *out_from_ramfs);
 
 static int image_is_ump1(const u8 *p, u32 size) {
-    return size >= 4 && p[0] == 'U' && p[1] == 'M' && p[2] == 'P' && p[3] == '1';
+    return size >= 20 && p[0] == 'U' && p[1] == 'M' && p[2] == 'P' && p[3] == '1';
 }
 
 static int ump1_header_ok(const struct module_header *h, u32 size) {
@@ -5058,6 +5202,8 @@ static int build_user_args_on_stack(int slot, u32 argc, u32 uargv,
         ptrs[i] = sp;
     }
     sp &= ~3u;
+    if (sp < stack_base + 64u + (argc + 2u) * 4u)
+        return 0;
     sp -= 4;
     if (!user_write_u32(slot, sp, 0))
         return 0;
@@ -5067,8 +5213,6 @@ static int build_user_args_on_stack(int slot, u32 argc, u32 uargv,
             return 0;
     }
     sp -= 4;
-    if (sp < stack_base + 64)
-        return 0;
     if (!user_write_u32(slot, sp, argc))
         return 0;
     ((u32 *)tasks[slot].esp)[11] = sp;
@@ -5117,11 +5261,11 @@ static int task_wait_block(u32 want_pid, int nohang, u32 frame) {
     if (child < 0)
         return -1;
     if (tasks[child].state == TASK_DONE) {
+        while (tasks[child].freeing)
+            sched_yield();
         u32 status = tasks[child].exit_code;
-        if (!tasks[child].frames_freed) {
+        if (!tasks[child].frames_freed)
             task_free_frames(child);
-            tasks[child].frames_freed = 1;
-        }
         tasks[child].state = TASK_FREE;
         tasks[child].reap_pending = 0;
         tasks[child].frames_freed = 0;
@@ -5280,6 +5424,8 @@ static int build_args_on_stack(int slot, u32 argc, const char *const *argv,
         ptrs[i] = sp;
     }
     sp &= ~3u;
+    if (sp < stack_base + 64u + (argc + 2u) * 4u)
+        return 0;
     sp -= 4;
     if (!user_write_u32(slot, sp, 0))
         return 0;
@@ -5289,8 +5435,6 @@ static int build_args_on_stack(int slot, u32 argc, const char *const *argv,
             return 0;
     }
     sp -= 4;
-    if (sp < stack_base + 64)
-        return 0;
     if (!user_write_u32(slot, sp, argc))
         return 0;
     ((u32 *)tasks[slot].esp)[11] = sp;
@@ -6550,9 +6694,11 @@ int serial_upload_file(const char *name) {
         idx = ramfile_create(name);
     if (idx < 0)
         return 0;
-    struct ramfile *r = &ramfiles[idx];
-    ramfile_free_from(r, 0);
-    r->size = 0;
+    char saved_name[16];
+    for (int i = 0; i < 16; i++)
+        saved_name[i] = ramfiles[idx].name[i];
+    ramfile_free_from(&ramfiles[idx], 0);
+    ramfiles[idx].size = 0;
     u8 tmp[256];
     u32 n = 0, tn = 0;
     u8 old_busy = runtime_busy;
@@ -6564,16 +6710,23 @@ int serial_upload_file(const char *name) {
             break;
         tmp[tn++] = (u8)ch;
         if (tn == sizeof(tmp)) {
-            if (ramfile_rw(r, n, tmp, tn, 1) != (int)tn)
+            if (idx >= ramfile_cap || !ramfiles[idx].used ||
+                !name16_eq(ramfiles[idx].name, saved_name))
+                break;
+            if (ramfile_rw(&ramfiles[idx], n, tmp, tn, 1) != (int)tn)
                 break;
             n += tn;
             tn = 0;
         }
     }
-    if (tn && ramfile_rw(r, n, tmp, tn, 1) == (int)tn)
+    if (tn && idx < ramfile_cap && ramfiles[idx].used &&
+        name16_eq(ramfiles[idx].name, saved_name) &&
+        ramfile_rw(&ramfiles[idx], n, tmp, tn, 1) == (int)tn)
         n += tn;
     runtime_busy = old_busy;
-    r->size = n;
+    if (idx < ramfile_cap && ramfiles[idx].used &&
+        name16_eq(ramfiles[idx].name, saved_name))
+        ramfiles[idx].size = n;
     gui_sys_print("[serial] upload done: ");
     if (n >= 100000) gui_sys_print("?");
     else {
@@ -6619,9 +6772,11 @@ int serial_upload_binary(const char *name, u32 expected_size) {
         idx = ramfile_create(name);
     if (idx < 0)
         return 0;
-    struct ramfile *r = &ramfiles[idx];
-    ramfile_free_from(r, 0);
-    r->size = 0;
+    char saved_name[16];
+    for (int i = 0; i < 16; i++)
+        saved_name[i] = ramfiles[idx].name[i];
+    ramfile_free_from(&ramfiles[idx], 0);
+    ramfiles[idx].size = 0;
 
     char msg[80];
     int mi = 0;
@@ -6648,16 +6803,23 @@ int serial_upload_binary(const char *name, u32 expected_size) {
         s2 = (s2 + s1) % 65521u;
         tmp[tn++] = byte;
         if (tn == sizeof(tmp)) {
-            if (ramfile_rw(r, n, tmp, tn, 1) != (int)tn)
+            if (idx >= ramfile_cap || !ramfiles[idx].used ||
+                !name16_eq(ramfiles[idx].name, saved_name))
+                break;
+            if (ramfile_rw(&ramfiles[idx], n, tmp, tn, 1) != (int)tn)
                 break;
             n += tn;
             tn = 0;
         }
     }
-    if (tn && ramfile_rw(r, n, tmp, tn, 1) == (int)tn)
+    if (tn && idx < ramfile_cap && ramfiles[idx].used &&
+        name16_eq(ramfiles[idx].name, saved_name) &&
+        ramfile_rw(&ramfiles[idx], n, tmp, tn, 1) == (int)tn)
         n += tn;
     runtime_busy = old_busy;
-    r->size = n;
+    if (idx < ramfile_cap && ramfiles[idx].used &&
+        name16_eq(ramfiles[idx].name, saved_name))
+        ramfiles[idx].size = n;
 
     u32 adler = (s2 << 16) | s1;
     int ok = (n == expected_size);
@@ -7289,6 +7451,10 @@ static int vfs_c_open_ro(int vol_idx, const char *kpath, struct fd_entry *e) {
 
 static int vfs_c_open_ex(int vol_idx, const char *kpath, unsigned int flags, struct fd_entry *e) {
     const char *name = strip_c_drive(kpath);
+    if (!name[0]) {
+        task_set_errno(K_EINVAL);
+        return -1;
+    }
     if (fs_snapshot_busy && (flags & (O_CREAT | O_TRUNC)))
         return -1;
     int ri = ramfile_find(name);
@@ -7296,7 +7462,7 @@ static int vfs_c_open_ex(int vol_idx, const char *kpath, unsigned int flags, str
         e->kind = 1;
         e->writable = (flags & O_WRITE) ? 1 : 0;
         e->append = (flags & O_APPEND) ? 1 : 0;
-        e->ram_index = (u8)ri;
+        e->ram_index = (u16)ri;
         e->start_lba = 0;
         e->size = ramfiles[ri].size;
         e->offset = 0;
@@ -7316,7 +7482,7 @@ static int vfs_c_open_ex(int vol_idx, const char *kpath, unsigned int flags, str
         e->kind = 1;
         e->writable = 1;
         e->append = (flags & O_APPEND) ? 1 : 0;
-        e->ram_index = (u8)ri;
+        e->ram_index = (u16)ri;
         e->start_lba = 0;
         e->size = 0;
         e->offset = 0;
@@ -7387,10 +7553,12 @@ static int vfs_c_write(struct fd_entry *f, const unsigned char *buf, unsigned in
         return -1;
     if (f->append)
         f->offset = r->size;
+    if (len == 0)
+        return 0;
     if (f->offset + len > RAMFILE_MAX_PAGES * 0x1000u)
         return -1;
     int wrote = ramfile_rw(r, f->offset, (u8 *)buf, len, 1);
-    if (wrote <= 0)
+    if (wrote < 0)
         return -1;
     f->offset += (u32)wrote;
     if (f->offset > r->size)
@@ -8302,7 +8470,7 @@ static void sys_readdir_call(u32 arg, u32 frame) {
 static void sys_sync_call(u32 arg, u32 frame) {
     (void)arg;
     __asm__ __volatile__("sti");
-    int r = savefs_sync();
+    int r = mram_no_floppy() ? 1 : savefs_sync();
     if (fat32_mounted() && kernel_ata_lock()) {
         if (!fat32_flush())
             r = 0;
@@ -8697,19 +8865,25 @@ static void sys_sig_call(u32 arg, u32 frame) {
 
 static void sys_fdc_wait_call(u32 arg, u32 frame) {
     (void)arg;
+    int ms = (int)SYS_ARG1(frame);
+    if (ms < 0) ms = 0;
+    if (ms > 5000) ms = 5000;
     __asm__ __volatile__("sti");
-    int r = kernel_fdc_wait((int)SYS_ARG1(frame));
+    int r = kernel_fdc_wait(ms);
     __asm__ __volatile__("cli");
     SYS_RET(frame) = (u32)r;
 }
 
 static void sys_fdc_lock_wait_call(u32 arg, u32 frame) {
     (void)arg;
+    int ms = (int)SYS_ARG1(frame);
+    if (ms < 0) ms = 0;
+    if (ms > 5000) ms = 5000;
     __asm__ __volatile__("sti");
     int locked = kernel_fdc_lock();
     int waited = 0;
     if (locked) {
-        waited = kernel_fdc_wait((int)SYS_ARG1(frame));
+        waited = kernel_fdc_wait(ms);
         kernel_fdc_unlock();
     }
     __asm__ __volatile__("cli");
@@ -9482,6 +9656,19 @@ void kmain(void) {
             event = 1;
         }
 
+        for (;;) {
+            u32 kf = irq_save_flags();
+            if (kill_fg_tail == kill_fg_head) {
+                irq_restore_flags(kf);
+                break;
+            }
+            u8 kcid = kill_fg_q[kill_fg_tail];
+            kill_fg_tail = (u8)((kill_fg_tail + 1u) & 7u);
+            irq_restore_flags(kf);
+            if (console_kill_fg_child((int)kcid))
+                event = 1;
+        }
+
         int cid = gui_focused_console();
         if (cid < 0 || cid >= kbd_console_count)
             cid = 0;
@@ -9499,6 +9686,11 @@ void kmain(void) {
             gui_mouse_event(mx, my, mb);
             event = 1;
         }
+        int mdz = mouse_wheel_pop();
+        if (mdz) {
+            gui_mouse_wheel(mdz);
+            event = 1;
+        }
 
         u32 blink = ticks / 50;
         int periodic = blink != last_blink;
@@ -9509,7 +9701,9 @@ void kmain(void) {
         if (next_ready() >= 0)
             sched_yield();
 
-        if ((mouse_qtail == mouse_qhead) && (gui_special_tail == gui_special_head) &&
+        if ((mouse_qtail == mouse_qhead) && (mouse_wheel_accum == 0) &&
+            (gui_special_tail == gui_special_head) &&
+            (kill_fg_tail == kill_fg_head) &&
             !gui_dirty_pending() && next_ready() < 0)
             __asm__ __volatile__("hlt");
     }

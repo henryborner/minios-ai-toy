@@ -29,6 +29,12 @@ tramp_start:
         mov     [rel gdt_ptr + 2], rax
         lgdt    [rel gdt_ptr]
 
+        ; Clear CR4.PCIDE (17) before clearing CR0.PG (avoids #GP), and clear
+        ; CR4.SMEP (20) / CR4.SMAP (21) since Ring-0 directly accesses user VA.
+        mov     rax, cr4
+        and     eax, ~((1 << 17) | (1 << 20) | (1 << 21))
+        mov     cr4, rax
+
         ; Far return to 32-bit Compatibility Mode (CS = 0x08: L=0, D=1).
         lea     rax, [rel compat32]
         push    qword 0x08

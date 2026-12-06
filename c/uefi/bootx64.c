@@ -275,8 +275,13 @@ static u32 uefi_type_to_e820(u32 t) {
 }
 
 static u32 build_e820_from_uefi(const u8 *mmap_buf, u64 mmap_size, u64 desc_size,
-                                struct e820_entry *out, u32 max_entries) {
+                                struct e820_entry *out, u32 max_entries,
+                                int *out_truncated) {
     u32 count = 0;
+    if (out_truncated)
+        *out_truncated = 0;
+    if (desc_size < sizeof(EFI_MEMORY_DESCRIPTOR))
+        return 0;
     for (u64 off = 0; off + desc_size <= mmap_size; off += desc_size) {
         const EFI_MEMORY_DESCRIPTOR *d = (const EFI_MEMORY_DESCRIPTOR *)(mmap_buf + off);
         if (d->NumberOfPages == 0)
@@ -296,6 +301,8 @@ static u32 build_e820_from_uefi(const u8 *mmap_buf, u64 mmap_size, u64 desc_size
             out[count].type = type;
             out[count].ext = 0u;
             count++;
+        } else if (out_truncated) {
+            *out_truncated = 1;
         }
         /* If the table is full the entry is dropped.  Overwriting a
          * non-usable entry to keep the RAM (which this used to do) is worse:
@@ -316,26 +323,26 @@ struct avoid_range {
     u32 len;
 };
 
-static int overlaps_avoid(u64 start, u64 len, const struct avoid_range *av, int n) {
-    u64 end = start + len;
-    for (int i = 0; i < n; i++) {
-        u64 a = av[i].base;
-        u64 b = a + av[i].len;
-        if (av[i].len && start < b && a < end)
-            return 1;
-    }
-    return 0;
-}
-
 static u32 choose_mram_dst(const struct e820_entry *e820, u32 count,
                            u32 minifs_src, u32 minifs_len,
                            const struct avoid_range *av, int nav) {
     /* Fast path: if UEFI already placed MINIFS.BIN in safe RAM >= 16 MiB & < 1 GiB,
-     * use it in-place with zero copy! */
-    if (minifs_src >= 0x01000000u &&
+     * use it in-place with zero copy. Exclude minifs_src itself (the last avoid
+     * entry when present) so the in-place check can actually succeed. */
+    int inplace_ok = 1;
+    for (int k = 0; k < nav; k++) {
+        if (av[k].base == minifs_src && av[k].len == minifs_len)
+            continue;
+        u64 a = av[k].base;
+        u64 b = a + av[k].len;
+        if (av[k].len && (u64)minifs_src < b && a < (u64)minifs_src + (u64)minifs_len) {
+            inplace_ok = 0;
+            break;
+        }
+    }
+    if (inplace_ok && minifs_src >= 0x01000000u &&
         (u64)minifs_src + (u64)minifs_len <= 0x40000000ULL &&
-        (minifs_src & 0xFFFu) == 0u &&
-        !overlaps_avoid(minifs_src, minifs_len, av, nav))
+        (minifs_src & 0xFFFu) == 0u)
         return minifs_src;
 
     u32 need = (minifs_len + 4095u) & ~4095u;
@@ -351,9 +358,23 @@ static u32 choose_mram_dst(const struct e820_entry *e820, u32 count,
             if (start < min_base)
                 start = min_base;
             start = (start + 4095ULL) & ~4095ULL;
-            if (start < end && end - start >= (u64)need &&
-                !overlaps_avoid(start, need, av, nav))
-                return (u32)start;
+            /* Advance past any overlapping avoid range rather than abandoning
+             * the entire coalesced E820 RAM region. */
+            while (start < end && end - start >= (u64)need) {
+                u64 next_start = start;
+                for (int k = 0; k < nav; k++) {
+                    u64 a = av[k].base;
+                    u64 b = a + av[k].len;
+                    if (av[k].len && start < b && a < start + (u64)need) {
+                        u64 cand = (b + 4095ULL) & ~4095ULL;
+                        if (cand > next_start)
+                            next_start = cand;
+                    }
+                }
+                if (next_start == start)
+                    return (u32)start;
+                start = next_start;
+            }
         }
     }
     return minifs_src;
@@ -426,8 +447,9 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
         tramp_addr < 0x00008000ULL) {
         tramp_addr = 0x002FE000ULL;
         if (bs->AllocatePages(AllocateMaxAddress, EfiLoaderCode, 1, &tramp_addr) != EFI_SUCCESS ||
-            tramp_addr < 0x00008000ULL) {
-            con_puts(SystemTable, "ERR: cannot allocate low trampoline page\n");
+            tramp_addr < 0x00008000ULL ||
+            (tramp_addr >= 0x00070000ULL && tramp_addr < 0x00090000ULL)) {
+            con_puts(SystemTable, "ERR: cannot allocate safe low trampoline page\n");
             for (;;) __asm__ __volatile__("hlt");
         }
     }
@@ -471,13 +493,14 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
 
     /* 6. Build normalized E820 table at 0x5000 and "MEMA" header at 0x1800. */
     struct e820_entry *e820_dst = (struct e820_entry *)0x00005000ULL;
+    int e820_trunc = 0;
     u32 e820_n = build_e820_from_uefi((const u8 *)(u64)mmap_addr, mmap_size, desc_size,
-                                      e820_dst, MAX_E820_ENTRIES);
+                                      e820_dst, MAX_E820_ENTRIES, &e820_trunc);
 
     volatile struct mema_handoff *mema = (volatile struct mema_handoff *)0x00001800ULL;
     mema->magic   = 0x414D454Du; /* "MEMA" */
     mema->version = 1u;
-    mema->status  = (e820_n > 0) ? 1u : 3u;
+    mema->status  = (e820_n == 0) ? 3u : (e820_trunc ? 2u : 1u);
     mema->count   = (u16)e820_n;
     mema->stride  = 24u;
     mema->buf_end = 0x5000u + e820_n * 24u;

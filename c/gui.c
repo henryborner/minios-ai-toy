@@ -166,8 +166,16 @@ static struct window *wins;
 static int *zorder;
 static int win_cap, win_live;
 
+static int console_index_for_window(int wid);
+static int canvas_slot_for_window(int id);
+
 static int list_show(int id) {
-    return id >= 0 && id < win_live && !(wins[id].flags & GUI_CANVAS_DESKTOP);
+    if (id < 0 || id >= win_live || (wins[id].flags & GUI_CANVAS_DESKTOP))
+        return 0;
+    if (console_index_for_window(id) >= 0)
+        return 1;
+    int cs = canvas_slot_for_window(id);
+    return cs >= 0 && canvases[cs].open;
 }
 
 static int list_count(void) {
@@ -951,12 +959,12 @@ int gui_focused_console(void) {
 }
 
 int gui_runtime_keyboard_wanted(void) {
-    if (canvas_slot_for_window(focus_win) >= 0) {
-        int ci = canvas_slot_for_window(focus_win);
-        if (ci >= 0)
-            return canvases[ci].open && canvases[ci].key_capture;
-    }
-    return menu_open || list_open || vol_open;
+    if (ctx_open || menu_open || list_open || vol_open)
+        return 1;
+    int ci = canvas_slot_for_window(focus_win);
+    if (ci >= 0)
+        return canvases[ci].open && canvases[ci].key_capture;
+    return 0;
 }
 
 extern u32 kernel_current_pid(void);
@@ -1044,21 +1052,39 @@ static void focus_fallback(void) {
 }
 
 static void hide_window(int id) {
+    mark_window(id);
     wins[id].visible = 0;
     wins[id].minimized = 0;
+    if (drag_win == id) drag_win = -1;
+    if (resize_win == id) resize_win = -1;
     if (focus_win == id)
         focus_fallback();
+    mark_taskbar();
 }
 
 static void minimize_window(int id) {
+    mark_window(id);
     wins[id].visible = 0;
     wins[id].minimized = 1;
+    if (drag_win == id) drag_win = -1;
+    if (resize_win == id) resize_win = -1;
     if (focus_win == id)
         focus_fallback();
+    mark_taskbar();
 }
 
 extern void *kernel_alloc_pages_zero(u32 pages);
 extern void kernel_free_pages_ptr(void *p, u32 pages);
+
+static u32 gui_irq_save(void) {
+    u32 flags;
+    __asm__ __volatile__("pushfl; popl %0; cli" : "=r"(flags) : : "memory");
+    return flags;
+}
+
+static void gui_irq_restore(u32 flags) {
+    __asm__ __volatile__("pushl %0; popfl" : : "r"(flags) : "memory");
+}
 
 static void win_tables_grow(void) {
     int ncap = win_cap ? win_cap * 2 : 16;
@@ -1073,21 +1099,26 @@ static void win_tables_grow(void) {
         if (nz) kernel_free_pages_ptr(nz, zp);
         return;
     }
+    u32 flags = gui_irq_save();
+    struct window *old_w = wins;
+    int *old_z = zorder;
+    int old_cap = win_cap;
     for (int i = 0; i < win_live; i++) {
         nw[i] = wins[i];
         nz[i] = zorder[i];
     }
-    if (wins) {
-        u32 oldp = ((u32)(win_cap * sizeof(struct window)) + 4095u) / 4096u;
-        kernel_free_pages_ptr(wins, oldp);
-    }
-    if (zorder) {
-        u32 oldp = ((u32)(win_cap * sizeof(int)) + 4095u) / 4096u;
-        kernel_free_pages_ptr(zorder, oldp);
-    }
     wins = nw;
     zorder = nz;
     win_cap = ncap;
+    gui_irq_restore(flags);
+    if (old_w) {
+        u32 oldp = ((u32)(old_cap * sizeof(struct window)) + 4095u) / 4096u;
+        kernel_free_pages_ptr(old_w, oldp);
+    }
+    if (old_z) {
+        u32 oldp = ((u32)(old_cap * sizeof(int)) + 4095u) / 4096u;
+        kernel_free_pages_ptr(old_z, oldp);
+    }
 }
 
 static int win_add(void) {
@@ -1112,19 +1143,23 @@ static void canvas_tables_grow(void) {
         (struct canvas_state *)kernel_alloc_pages_zero(pages);
     if (!nc)
         return;
+    u32 flags = gui_irq_save();
+    struct canvas_state *old_c = canvases;
+    int old_cap = canvas_cap;
     int active_idx = (canvas_active && canvases) ? (int)(canvas_active - canvases) : -1;
     for (int i = 0; i < canvas_live; i++)
         nc[i] = canvases[i];
-    if (canvases) {
-        u32 oldp = ((u32)(canvas_cap * sizeof(struct canvas_state)) + 4095u) / 4096u;
-        kernel_free_pages_ptr(canvases, oldp);
-    }
     canvases = nc;
     canvas_cap = ncap;
     for (int i = 0; i < canvas_live; i++)
         if (nc[i].win_id >= 0)
             wins[nc[i].win_id].title = nc[i].title;
     canvas_active = (active_idx >= 0) ? &canvases[active_idx] : &canvases[0];
+    gui_irq_restore(flags);
+    if (old_c) {
+        u32 oldp = ((u32)(old_cap * sizeof(struct canvas_state)) + 4095u) / 4096u;
+        kernel_free_pages_ptr(old_c, oldp);
+    }
 }
 
 static void init_windows(void) {
@@ -1870,16 +1905,20 @@ static int term_attrs_grow(int need) {
         return 0;
     for (u32 i = 0; i < bytes; i++)
         na[i] = term_default_attr;
-    if (term_attrs) {
-        u32 old = (u32)term_attrs_cap * TERM_ROWS * TERM_COLS;
-        for (u32 i = 0; i < old; i++)
-            na[i] = term_attrs[i];
-        kernel_free_pages_ptr(term_attrs, (old + 4095u) / 4096u);
+    u32 flags = gui_irq_save();
+    u8 *old_a = term_attrs;
+    u32 old_bytes = (u32)term_attrs_cap * TERM_ROWS * TERM_COLS;
+    if (old_a) {
+        for (u32 i = 0; i < old_bytes; i++)
+            na[i] = old_a[i];
     }
     term_attrs = na;
     term_attrs_cap = ncap;
     for (int i = 0; i < console_count; i++)
         consoles[i].attrs = term_attrs + i * TERM_ROWS * TERM_COLS;
+    gui_irq_restore(flags);
+    if (old_a)
+        kernel_free_pages_ptr(old_a, (old_bytes + 4095u) / 4096u);
     return 1;
 }
 
@@ -1892,12 +1931,12 @@ static void console_tables_grow(void) {
         (bytes + 4095u) / 4096u);
     if (!nc)
         return;
+    u32 flags = gui_irq_save();
+    struct console *old_c = consoles;
+    int old_cap = console_cap;
     int sys_idx = (sys_output && consoles) ? (int)(sys_output - consoles) : -1;
     for (int i = 0; i < console_count; i++)
         nc[i] = consoles[i];
-    if (consoles)
-        kernel_free_pages_ptr(consoles,
-            ((u32)(console_cap * sizeof(struct console)) + 4095u) / 4096u);
     consoles = nc;
     console_cap = ncap;
     for (int i = 0; i < console_count; i++)
@@ -1905,6 +1944,10 @@ static void console_tables_grow(void) {
             wins[consoles[i].win_id].title = consoles[i].title;
     if (sys_idx >= 0 && sys_idx < console_count)
         sys_output = &consoles[sys_idx];
+    gui_irq_restore(flags);
+    if (old_c)
+        kernel_free_pages_ptr(old_c,
+            ((u32)(old_cap * sizeof(struct console)) + 4095u) / 4096u);
 }
 
 static int console_index_for_window(int wid) {
@@ -1922,6 +1965,8 @@ static struct console *console_for_window(int wid) {
 }
 
 static int gui_new_console(void) {
+    if (console_count >= 32)
+        return 0;
     if (console_count >= console_cap)
         console_tables_grow();
     if (console_count >= console_cap)
@@ -3722,11 +3767,13 @@ static void canvas_circle(int cx, int cy, int r, u32 color, int fill) {
             } else {
                 canvas_pixel(cx - x, py, color);
                 canvas_pixel(cx + x, py, color);
-                canvas_pixel(cx - yy, cy + x, color);
-                canvas_pixel(cx + yy, cy + x, color);
-                canvas_pixel(cx - yy, cy - x, color);
-                canvas_pixel(cx + yy, cy - x, color);
             }
+        }
+        if (!fill) {
+            canvas_pixel(cx - yy, cy + x, color);
+            canvas_pixel(cx + yy, cy + x, color);
+            canvas_pixel(cx - yy, cy - x, color);
+            canvas_pixel(cx + yy, cy - x, color);
         }
     }
 }
@@ -3805,11 +3852,11 @@ static void canvas_rect(int x, int y, int w, int h, u32 color) {
  * INT_MIN over a divisor of -1).  Here the multiply is a plain u64 product
  * (no helper), and the division is restoring division done on 32-bit halves
  * of the remainder and divisor, so every shift is a 32-bit shift. */
-static int muldiv_s64(long long a, long long b, long long d) {
+static long long muldiv_s64(long long a, long long b, long long d) {
     union u64_split {
         unsigned long long u;
         struct { unsigned int lo, hi; } w; /* i386 is little-endian */
-    } num_s, den_s;
+    } num_s, den_s, q_s;
     int neg = 0;
     unsigned long long ua, ub, ud, num;
     unsigned int n_hi, n_lo, d_hi, d_lo;
@@ -3841,64 +3888,59 @@ static int muldiv_s64(long long a, long long b, long long d) {
             else         q_lo |= (1u << (unsigned int)i);
         }
     }
-    (void)q_hi;
-    if (q_lo > 0x7FFFFFFFu)
-        q_lo = 0x7FFFFFFFu;
-    return neg ? -(int)q_lo : (int)q_lo;
+    q_s.w.lo = q_lo;
+    q_s.w.hi = q_hi;
+    if (q_s.u > 0x7FFFFFFFFFFFFFFFULL)
+        q_s.u = 0x7FFFFFFFFFFFFFFFULL;
+    return neg ? -(long long)q_s.u : (long long)q_s.u;
 }
 
-static int canvas_line_clip(int *x0, int *y0, int *x1, int *y1) {
+static int canvas_line_clip(int *px0, int *py0, int *px1, int *py1) {
     enum { L = 1, R = 2, T = 4, B = 8 };
-    int maxx = canvas_w - 1;
-    int maxy = canvas_h - 1;
+    long long maxx = (long long)canvas_w - 1;
+    long long maxy = (long long)canvas_h - 1;
     if (maxx < 0 || maxy < 0)
         return 0;
 
+    long long x0 = *px0, y0 = *py0, x1 = *px1, y1 = *py1;
     #define OUTCODE(px, py) \
         (((px) < 0) ? L : (((px) > maxx) ? R : 0)) | \
         (((py) < 0) ? T : (((py) > maxy) ? B : 0))
-    int c0 = OUTCODE(*x0, *y0);
-    int c1 = OUTCODE(*x1, *y1);
+    int c0 = OUTCODE(x0, y0);
+    int c1 = OUTCODE(x1, y1);
     for (int guard = 0; guard < 16; guard++) {
-        if (!(c0 | c1))
+        if (!(c0 | c1)) {
+            *px0 = (int)x0;
+            *py0 = (int)y0;
+            *px1 = (int)x1;
+            *py1 = (int)y1;
             return 1;
+        }
         if (c0 & c1)
             return 0;
         int c = c0 ? c0 : c1;
-        int nx, ny;
+        long long nx, ny;
         if (c & T) {
             ny = 0;
-            nx = *x0 + muldiv_s64((long long)*x1 - (long long)*x0,
-                                  -(long long)*y0,
-                                  (long long)*y1 - (long long)*y0);
+            nx = x0 + muldiv_s64(x1 - x0, -y0, y1 - y0);
         } else if (c & B) {
             ny = maxy;
-            nx = *x0 + muldiv_s64((long long)*x1 - (long long)*x0,
-                                  (long long)maxy - (long long)*y0,
-                                  (long long)*y1 - (long long)*y0);
+            nx = x0 + muldiv_s64(x1 - x0, maxy - y0, y1 - y0);
         } else if (c & R) {
             nx = maxx;
-            ny = *y0 + muldiv_s64((long long)*y1 - (long long)*y0,
-                                  (long long)maxx - (long long)*x0,
-                                  (long long)*x1 - (long long)*x0);
+            ny = y0 + muldiv_s64(y1 - y0, maxx - x0, x1 - x0);
         } else {
             nx = 0;
-            ny = *y0 + muldiv_s64((long long)*y1 - (long long)*y0,
-                                  -(long long)*x0,
-                                  (long long)*x1 - (long long)*x0);
+            ny = y0 + muldiv_s64(y1 - y0, -x0, x1 - x0);
         }
-        if (nx < 0) nx = 0;
-        if (nx > maxx) nx = maxx;
-        if (ny < 0) ny = 0;
-        if (ny > maxy) ny = maxy;
         if (c == c0) {
-            *x0 = (int)nx;
-            *y0 = (int)ny;
-            c0 = OUTCODE(*x0, *y0);
+            x0 = nx;
+            y0 = ny;
+            c0 = OUTCODE(x0, y0);
         } else {
-            *x1 = (int)nx;
-            *y1 = (int)ny;
-            c1 = OUTCODE(*x1, *y1);
+            x1 = nx;
+            y1 = ny;
+            c1 = OUTCODE(x1, y1);
         }
     }
     return 0;
@@ -4259,10 +4301,12 @@ int gui_canvas_cmd(const struct gui_canvas_cmd *cmd) {
         canvas_damage_rect(cs, (int)cmd->x, (int)cmd->y,
                            (int)cmd->len * 8, 8);
     } else if (cmd->op == 5) {
-        canvas_rect((int)cmd->x, (int)cmd->y, (int)cmd->w, 1, cmd->color);
-        canvas_rect((int)cmd->x, (int)cmd->y + (int)cmd->h - 1, (int)cmd->w, 1, cmd->color);
-        canvas_rect((int)cmd->x, (int)cmd->y, 1, (int)cmd->h, cmd->color);
-        canvas_rect((int)cmd->x + (int)cmd->w - 1, (int)cmd->y, 1, (int)cmd->h, cmd->color);
+        if ((int)cmd->w > 0 && (int)cmd->h > 0) {
+            canvas_rect((int)cmd->x, (int)cmd->y, (int)cmd->w, 1, cmd->color);
+            canvas_rect((int)cmd->x, (int)cmd->y + (int)cmd->h - 1, (int)cmd->w, 1, cmd->color);
+            canvas_rect((int)cmd->x, (int)cmd->y, 1, (int)cmd->h, cmd->color);
+            canvas_rect((int)cmd->x + (int)cmd->w - 1, (int)cmd->y, 1, (int)cmd->h, cmd->color);
+        }
     } else if (cmd->op == 6) {
         /* Same bound the batched form applies: an unbounded radius spins the
          * kernel with interrupts off for as long as the caller asks. */
@@ -4275,14 +4319,21 @@ int gui_canvas_cmd(const struct gui_canvas_cmd *cmd) {
         if (!cmd->text || cmd->len > 10240u || (cmd->len % 20u) != 0u)
             return -1;
         const u8 *p = (const u8 *)cmd->text;
+        u32 budget = 2000000u;
         for (u32 i = 0; i < cmd->len; i += 20) {
             int cx = (int)(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
             int cy = (int)(p[4] | (p[5] << 8) | (p[6] << 16) | (p[7] << 24));
             int rr = (int)(p[8] | (p[9] << 8) | (p[10] << 16) | (p[11] << 24));
             u32 col = (u32)p[12] | ((u32)p[13] << 8) | ((u32)p[14] << 16) | ((u32)p[15] << 24);
             int fill = (int)(p[16] | (p[17] << 8) | (p[18] << 16) | (p[19] << 24));
-            if (rr >= 0 && rr <= 2048)
+            if (rr >= 0 && rr <= 2048) {
+                int eff = rr > canvas_w + canvas_h ? canvas_w + canvas_h : rr;
+                u32 cost = fill ? (u32)((eff * 2 + 1) * (eff * 2 + 1)) : (u32)(eff * 8 + 1);
+                if (cost > budget)
+                    break;
+                budget -= cost;
                 canvas_circle(cx, cy, rr, col, fill);
+            }
             p += 20;
         }
     } else if (cmd->op == 7) {
@@ -4499,10 +4550,14 @@ static void observe_memory(void) {
     int bar = ft ? (int)(((ft - ff) * (u32)(bw - 2)) / ft) : 0;
     if (bar != memory_bar) {
         memory_bar = bar;
-        if (UI_HI)
-            mark_rect(scr_w - 126, TASKBAR_Y + 16, 44, 6);
-        else
+        if (UI_HI) {
+            struct audio_info ai;
+            sb16_get_info(&ai);
+            int mx = ai.present ? (scr_w - 156) : (scr_w - 126);
+            mark_rect(mx, TASKBAR_Y + 16, 44, 6);
+        } else {
             mark_rect(scr_w - bw - 4, 4, bw, 7);
+        }
     }
 }
 
@@ -5113,6 +5168,9 @@ static void start_drag(int id, int x, int y) {
                 wins[id].x = scr_w - wins[id].w;
             wins[id].y = UI_TOP_Y;
         }
+        int ci = console_index_for_window(id);
+        if (ci >= 0)
+            sync_console_layout(ci);
     }
     drag_win = id;
     drag_dx = x - wins[id].x;
@@ -5120,7 +5178,7 @@ static void start_drag(int id, int x, int y) {
 }
 
 static void drag_move(int x, int y) {
-    if (drag_win < 0)
+    if (drag_win < 0 || drag_win >= win_live || !wins[drag_win].visible)
         return;
     struct window *w = &wins[drag_win];
     int nx = x - drag_dx;
@@ -5141,7 +5199,7 @@ static void drag_move(int x, int y) {
 }
 
 static void resize_move(int x, int y) {
-    if (resize_win < 0)
+    if (resize_win < 0 || resize_win >= win_live || !wins[resize_win].visible)
         return;
     struct window *w = &wins[resize_win];
     int left = resize_sx;
@@ -5194,7 +5252,10 @@ static void resize_move(int x, int y) {
         c->cols = cols;
         c->rows = rows;
     } else if (canvas_slot_for_window(resize_win) >= 0) {
-        canvas_active = &canvases[canvas_slot_for_window(resize_win)];
+        int cs = canvas_slot_for_window(resize_win);
+        if (!canvases[cs].open)
+            return;
+        canvas_active = &canvases[cs];
         canvas_w = w->w - 4;
         canvas_h = w->h - TITLE_H - 2;
         if (canvas_w < 160) canvas_w = 160;
@@ -5233,6 +5294,9 @@ static void sync_console_layout(int id) {
     if (rows > 46) rows = 46;
     c->cols = cols;
     c->rows = rows;
+    int max_scroll = c->n > c->rows ? c->n - c->rows : 0;
+    if (c->scroll > max_scroll)
+        c->scroll = max_scroll;
 }
 
 static void __attribute__((unused)) snap_window(int id, int mode) {
@@ -5391,6 +5455,7 @@ static void activate_hit(int hit) {
 void gui_mouse_wheel(int dz) {
     if (list_open) {
         list_sel = list_step(list_sel, -dz);
+        mark_list_area(list_y(), list_height());
         return;
     }
     for (int i = win_live - 1; i >= 0; i--) {

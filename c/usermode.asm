@@ -11,12 +11,16 @@ saved_kernel_esp:
 
         section .text
 run_user:
+        push    ebp
+        push    ebx
+        push    esi
+        push    edi
         mov     [saved_kernel_esp], esp
-        mov     eax, [esp + 4]      ; entry
-        mov     edx, [esp + 8]      ; user stack top
+        mov     eax, [esp + 20]     ; entry
+        mov     edx, [esp + 24]     ; user stack top
         cli
 
-        mov     cx, 0x23            ; user data selector (GDT index 4, RPL3)
+        mov     ecx, 0x23           ; user data selector (GDT index 4, RPL3)
         mov     ds, cx
         mov     es, cx
         mov     fs, cx
@@ -31,6 +35,10 @@ run_user:
         iretd
 
 user_resume_point:
+        pop     edi
+        pop     esi
+        pop     ebx
+        pop     ebp
         sti
         ret
 
