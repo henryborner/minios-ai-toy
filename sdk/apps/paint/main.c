@@ -20,16 +20,21 @@
 #define MAX_W       600
 #define MENU_H      22
 #define MAX_H       420
-#define FLOOD_STACK 16384
+#define FLOOD_SPANS 4096
 #define TOOL_W      38
 #define DOCK_H      52
 #define N_SWATCH    14
 
+typedef struct {
+    int y;
+    int xl;
+    int xr;
+} FloodSpan;
+
 static uint32_t *g_pix;
 static uint32_t *g_base;
 static uint32_t *g_spec;
-static int16_t  *g_fx;
-static int16_t  *g_fy;
+static FloodSpan *g_spans;
 
 static int g_w, g_h;
 static int g_cx, g_cy, g_cw, g_ch;       /* drawing canvas rect */
@@ -95,7 +100,9 @@ static void normalize_path(char *dst, int cap, const char *src) {
         return;
     }
     while (*src == ' ' || *src == '\t') src++;
-    int is_d = ((src[0] == 'D' || src[0] == 'd') && src[1] == ':');
+    char drv = src[0];
+    if (drv >= 'a' && drv <= 'z') drv = (char)(drv - 32);
+    int is_d = (drv >= 'D' && drv <= 'G' && src[1] == ':');
     while (*src && p < cap - 1) {
         char c = *src++;
         if (c == '\\') c = '/';
@@ -242,26 +249,52 @@ static void flood_fill(int sx, int sy, uint32_t col) {
     if ((unsigned)sx >= (unsigned)g_cw || (unsigned)sy >= (unsigned)g_ch)
         return;
     uint32_t old = g_pix[sy * g_cw + sx];
-    if (old == col)
+    if (old == col || !g_spans)
         return;
+
     int top = 0;
-    g_fx[top] = (int16_t)sx;
-    g_fy[top] = (int16_t)sy;
+    g_spans[top].y = sy;
+    g_spans[top].xl = sx;
+    g_spans[top].xr = sx;
     top++;
+
     while (top > 0) {
         top--;
-        int cx = g_fx[top], cy = g_fy[top];
-        if ((unsigned)cx >= (unsigned)g_cw || (unsigned)cy >= (unsigned)g_ch)
+        int y = g_spans[top].y;
+        int x = g_spans[top].xl;
+        if ((unsigned)y >= (unsigned)g_ch)
             continue;
-        int idx = cy * g_cw + cx;
-        if (g_pix[idx] != old)
+        int row = y * g_cw;
+        if ((unsigned)x >= (unsigned)g_cw || g_pix[row + x] != old)
             continue;
-        g_pix[idx] = col;
-        if (top + 4 < FLOOD_STACK) {
-            g_fx[top] = (int16_t)(cx + 1); g_fy[top++] = (int16_t)cy;
-            g_fx[top] = (int16_t)(cx - 1); g_fy[top++] = (int16_t)cy;
-            g_fx[top] = (int16_t)cx;       g_fy[top++] = (int16_t)(cy + 1);
-            g_fx[top] = (int16_t)cx;       g_fy[top++] = (int16_t)(cy - 1);
+
+        /* Expand the seed into the full horizontal run on this row. */
+        int xl = x, xr = x;
+        while (xl > 0 && g_pix[row + xl - 1] == old) xl--;
+        while (xr + 1 < g_cw && g_pix[row + xr + 1] == old) xr++;
+        for (int i = xl; i <= xr; i++)
+            g_pix[row + i] = col;
+
+        /* Push one seed per contiguous run on the rows above and below. */
+        for (int d = 0; d < 2; d++) {
+            int yy = (d == 0) ? (y - 1) : (y + 1);
+            if ((unsigned)yy >= (unsigned)g_ch)
+                continue;
+            int nrow = yy * g_cw;
+            int i = xl;
+            while (i <= xr) {
+                while (i <= xr && g_pix[nrow + i] != old) i++;
+                if (i > xr)
+                    break;
+                int run = i;
+                while (i <= xr && g_pix[nrow + i] == old) i++;
+                if (top < FLOOD_SPANS) {
+                    g_spans[top].y = yy;
+                    g_spans[top].xl = run;
+                    g_spans[top].xr = run;
+                    top++;
+                }
+            }
         }
     }
 }
@@ -295,7 +328,7 @@ static void start_save_ppm(int from_prompt) {
     if (!fp) {
         strcpy(g_status, "Save err");
         if (from_prompt) g_prompt_mode = 0;
-        redraw_all();
+        g_ui.dirty = 1;
         return;
     }
     char hdr[32];
@@ -304,7 +337,7 @@ static void start_save_ppm(int from_prompt) {
         fclose(fp);
         strcpy(g_status, "Save err");
         if (from_prompt) g_prompt_mode = 0;
-        redraw_all();
+        g_ui.dirty = 1;
         return;
     }
     g_save_fp = fp;
@@ -313,7 +346,7 @@ static void start_save_ppm(int from_prompt) {
     g_save_from_prompt = from_prompt;
     strcpy(g_status, "Saving 0%");
     if (from_prompt) g_prompt_mode = 3;
-    redraw_all();
+    g_ui.dirty = 1;
 }
 
 static void step_save_ppm(void) {
@@ -360,8 +393,9 @@ static int ppm_getc(FILE *fp) {
     return (int)ch;
 }
 
-/* Read one whitespace-delimited PPM header token, skipping # comments. */
-static int ppm_read_tok(FILE *fp, char *buf, int cap) {
+/* Read one whitespace-delimited PPM header token, skipping # comments.
+ * If term_out is non-NULL, stores the whitespace byte that terminated the token. */
+static int ppm_read_tok(FILE *fp, char *buf, int cap, int *term_out) {
     int c;
     for (;;) {
         c = ppm_getc(fp);
@@ -383,6 +417,7 @@ static int ppm_read_tok(FILE *fp, char *buf, int cap) {
         c = ppm_getc(fp);
     }
     buf[n] = '\0';
+    if (term_out) *term_out = c;
     return n > 0;
 }
 
@@ -393,22 +428,44 @@ static int load_ppm(int report_err) {
         return 0;
     }
     char tok[32];
-    if (!ppm_read_tok(fp, tok, sizeof(tok)) || strcmp(tok, "P6") != 0) {
+    int mv_term = 0;
+    if (!ppm_read_tok(fp, tok, sizeof(tok), NULL) || strcmp(tok, "P6") != 0) {
         fclose(fp);
         if (report_err) strcpy(g_status, "Not P6 PPM");
         return 0;
     }
-    if (!ppm_read_tok(fp, tok, sizeof(tok))) { fclose(fp); return 0; }
+    if (!ppm_read_tok(fp, tok, sizeof(tok), NULL)) { fclose(fp); return 0; }
     int w = atoi(tok);
-    if (!ppm_read_tok(fp, tok, sizeof(tok))) { fclose(fp); return 0; }
+    if (!ppm_read_tok(fp, tok, sizeof(tok), NULL)) { fclose(fp); return 0; }
     int h = atoi(tok);
-    if (!ppm_read_tok(fp, tok, sizeof(tok))) { fclose(fp); return 0; }
+    if (!ppm_read_tok(fp, tok, sizeof(tok), &mv_term)) { fclose(fp); return 0; }
     int mv = atoi(tok);
     if (w <= 0 || h <= 0 || w > 4096 || h > 4096 || mv <= 0 || mv > 255) {
         fclose(fp);
         if (report_err) strcpy(g_status, "Bad PPM");
         return 0;
     }
+    /* Tolerate CRLF after maxval without shifting RGB pixel bytes by 1. */
+    if (mv_term == '\r') {
+        long after_cr = ftell(fp);
+        int next_c = ppm_getc(fp);
+        if (next_c != '\n' && after_cr >= 0)
+            fseek(fp, after_cr, SEEK_SET);
+    }
+    /* Pre-check payload size so a truncated file never wipes the canvas. */
+    long data_off = ftell(fp);
+    if (data_off >= 0 && fseek(fp, 0, SEEK_END) == 0) {
+        long end_off = ftell(fp);
+        fseek(fp, data_off, SEEK_SET);
+        long need = (long)w * (long)h * 3L;
+        if (end_off >= data_off && (end_off - data_off) < need) {
+            fclose(fp);
+            if (report_err) strcpy(g_status, "Truncated PPM");
+            return 0;
+        }
+    }
+    if (report_err)
+        save_undo();
     clear_canvas_buf();
     int copy_w = (w < g_cw) ? w : g_cw;
     int copy_h = (h < g_ch) ? h : g_ch;
@@ -439,8 +496,12 @@ static int load_ppm(int report_err) {
     }
     fclose(fp);
     if (rows_ok == 0) {
-        clear_canvas_buf();
-        if (report_err) strcpy(g_status, "Truncated PPM");
+        if (report_err) {
+            do_undo();
+            strcpy(g_status, "Truncated PPM");
+        } else {
+            clear_canvas_buf();
+        }
         return 0;
     }
     snprintf(g_status, sizeof(g_status), "Loaded %dx%d", w, h);
@@ -694,10 +755,12 @@ static void redraw_all(void) {
                 if (mode == 1) load_ppm(1);
                 else start_save_ppm(0);
             }
+            g_ui.dirty = 1;
         } else if (mres == -1) {
             g_fdlg_mode = 0;
             g_ui.modal_active = 0;
             g_ui.focus_id = 0;
+            g_ui.dirty = 1;
         }
     }
     ui_ctx_end_frame(&g_ui);
@@ -770,13 +833,12 @@ int main(int argc, char **argv) {
     if (g_sw_step > 30) g_sw_step = 30;
 
     size_t npix = (size_t)g_cw * (size_t)g_ch;
-    g_pix  = (uint32_t *)malloc(npix * sizeof(uint32_t));
-    g_base = (uint32_t *)malloc(npix * sizeof(uint32_t));
-    g_spec = (uint32_t *)malloc((size_t)(g_spec_w * g_spec_h) * sizeof(uint32_t));
-    g_fx   = (int16_t *)malloc(FLOOD_STACK * sizeof(int16_t));
-    g_fy   = (int16_t *)malloc(FLOOD_STACK * sizeof(int16_t));
-    if (!g_pix || !g_base || !g_spec || !g_fx || !g_fy) {
-        free(g_pix); free(g_base); free(g_spec); free(g_fx); free(g_fy);
+    g_pix   = (uint32_t *)malloc(npix * sizeof(uint32_t));
+    g_base  = (uint32_t *)malloc(npix * sizeof(uint32_t));
+    g_spec  = (uint32_t *)malloc((size_t)(g_spec_w * g_spec_h) * sizeof(uint32_t));
+    g_spans = (FloodSpan *)malloc(FLOOD_SPANS * sizeof(FloodSpan));
+    if (!g_pix || !g_base || !g_spec || !g_spans) {
+        free(g_pix); free(g_base); free(g_spec); free(g_spans);
         minios_canvas_close();
         printf("paint: out of memory\n");
         return 1;
@@ -802,7 +864,7 @@ int main(int argc, char **argv) {
         minios_canvas_capture(0);
         minios_canvas_batch(0);
         minios_canvas_close();
-        free(g_pix); free(g_base); free(g_spec); free(g_fx); free(g_fy);
+        free(g_pix); free(g_base); free(g_spec); free(g_spans);
         printf("[paint-mex] PASS\n");
         fflush(stdout);
         return 0;
@@ -850,7 +912,6 @@ int main(int argc, char **argv) {
                             strcpy(g_path, clean);
                             if (mode == 1) {
                                 g_prompt_mode = 0;
-                                save_undo();
                                 load_ppm(1);
                             } else {
                                 if (strncmp(g_path, "D:/DESKTOP/", 11) == 0)
@@ -1029,6 +1090,6 @@ int main(int argc, char **argv) {
     minios_canvas_capture(0);
     minios_canvas_batch(0);
     minios_canvas_close();
-    free(g_pix); free(g_base); free(g_spec); free(g_fx); free(g_fy);
+    free(g_pix); free(g_base); free(g_spec); free(g_spans);
     return 0;
 }

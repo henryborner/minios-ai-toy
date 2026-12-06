@@ -364,6 +364,52 @@ static int find_header_end(const char *buf, int len)
     return -1;
 }
 
+/* Parse a Content-Length header from a complete (not NUL-terminated) header
+ * block.  Returns 1 and stores the value when the header is present. */
+static int header_content_length(const char *hdr, int len, uint32_t *out)
+{
+    const char *lit = "content-length:";
+    int i, k;
+    for (i = 0; i < len; i++) {
+        int match = 1;
+        uint32_t v = 0u;
+        int digits = 0;
+        const char *p;
+        if (i > 0 && hdr[i - 1] != '\n')
+            continue;   /* headers always start right after a line break */
+        for (k = 0; lit[k]; k++) {
+            char a, b;
+            if (i + k >= len) { match = 0; break; }
+            a = hdr[i + k];
+            b = lit[k];
+            if (a >= 'A' && a <= 'Z') a = (char)(a + 32);
+            if (b >= 'A' && b <= 'Z') b = (char)(b + 32);
+            if (a != b) { match = 0; break; }
+        }
+        if (!match)
+            continue;
+        p = hdr + i + k;
+        while (p < hdr + len && (*p == ' ' || *p == '\t'))
+            p++;
+        while (p < hdr + len && *p >= '0' && *p <= '9') {
+            if (v > 200000000u)
+                return 0;   /* nonsense length: ignore rather than overflow */
+            v = v * 10u + (uint32_t)(*p - '0');
+            digits++;
+            p++;
+        }
+        if (digits > 0) {
+            while (p < hdr + len && (*p == ' ' || *p == '\t'))
+                p++;
+            if (p >= hdr + len || *p == '\r' || *p == '\n') {
+                *out = v;
+                return 1;
+            }
+        }
+    }
+    return 0;
+}
+
 static int cmd_get(const char *url, const char *out_path)
 {
     char host[128];
@@ -377,6 +423,9 @@ static int cmd_get(const char *url, const char *out_path)
     int hdr_done = 0;
     uint32_t body_bytes = 0u;
     uint32_t printed = 0u;
+    uint32_t content_len = 0u;
+    int have_content_len = 0;
+    int incomplete = 0;   /* body ended on a timeout/error or short of Content-Length */
     FILE *fp = (FILE *)0;
 
     if (parse_http_url(url, host, sizeof(host), &port, path, sizeof(path)) != 0) {
@@ -398,9 +447,15 @@ static int cmd_get(const char *url, const char *out_path)
         return 1;
     }
 
-    req_len = snprintf(g_http_req, sizeof(g_http_req),
-                       "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nUser-Agent: MiniOS/2.0\r\n\r\n",
-                       path, host);
+    if (port != 80u) {
+        req_len = snprintf(g_http_req, sizeof(g_http_req),
+                           "GET %s HTTP/1.1\r\nHost: %s:%u\r\nConnection: close\r\nUser-Agent: MiniOS/2.0\r\n\r\n",
+                           path, host, (unsigned)port);
+    } else {
+        req_len = snprintf(g_http_req, sizeof(g_http_req),
+                           "GET %s HTTP/1.1\r\nHost: %s\r\nConnection: close\r\nUser-Agent: MiniOS/2.0\r\n\r\n",
+                           path, host);
+    }
     if (req_len <= 0 || req_len >= (int)sizeof(g_http_req)) {
         (void)sys_net3(MINIOS_NET_OP_TCP_CLOSE, h, 0u);
         return 1;
@@ -445,6 +500,9 @@ static int cmd_get(const char *url, const char *out_path)
                 (void)sys_net3(MINIOS_NET_OP_TCP_CLOSE, h, 0u);
                 return 1;
             }
+            /* Timeout/error after the headers is NOT a clean EOF: the body on
+             * disk stops wherever the last packet ended. */
+            incomplete = 1;
             break;
         }
         if (!hdr_done) {
@@ -480,6 +538,8 @@ static int cmd_get(const char *url, const char *out_path)
                     break;
                 }
                 hdr_done = 1;
+                if (header_content_length(g_http_hdr, hend, &content_len))
+                    have_content_len = 1;
                 extra = hdr_len - hend;
                 if (extra > 0) {
                     if (fp) {
@@ -516,12 +576,23 @@ static int cmd_get(const char *url, const char *out_path)
             }
             body_bytes += n;
         }
+        if (have_content_len && body_bytes >= content_len)
+            break;   /* full Content-Length body received */
     }
 
     (void)sys_net3(MINIOS_NET_OP_TCP_CLOSE, h, 0u);
+    if (hdr_done && have_content_len && body_bytes < content_len)
+        incomplete = 1;
     if (fp) {
         fclose(fp);
-        if (fatal) {
+        if (incomplete) {
+            if (have_content_len)
+                printf("net get: download timed out / incomplete (%u of %u bytes) -> %s\n",
+                       (unsigned)body_bytes, (unsigned)content_len, out_path);
+            else
+                printf("net get: download timed out / incomplete after %u bytes -> %s\n",
+                       (unsigned)body_bytes, out_path);
+        } else if (fatal) {
             printf("net get: aborted, %u bytes written to %s are incomplete\n",
                    (unsigned)body_bytes, out_path);
         } else if (werr) {
@@ -531,9 +602,18 @@ static int cmd_get(const char *url, const char *out_path)
             printf("Saved %u bytes -> %s\n", (unsigned)body_bytes, out_path);
         }
     } else {
-        printf("\n[%u bytes received]\n", (unsigned)body_bytes);
+        if (incomplete) {
+            if (have_content_len)
+                printf("\nnet get: download timed out / incomplete (%u of %u bytes)\n",
+                       (unsigned)body_bytes, (unsigned)content_len);
+            else
+                printf("\nnet get: download timed out / incomplete after %u bytes\n",
+                       (unsigned)body_bytes);
+        } else {
+            printf("\n[%u bytes received]\n", (unsigned)body_bytes);
+        }
     }
-    if (fatal || werr)
+    if (fatal || werr || incomplete)
         return 1;
     return hdr_done ? 0 : 1;
 }

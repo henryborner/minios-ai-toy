@@ -155,6 +155,21 @@ static int ci_eq_str(const char *a, const char *b) {
     return *a == '\0' && *b == '\0';
 }
 
+/* Case-insensitive full-path equality that treats '\\' and '/' as the same
+ * separator, matching the FAT/MiniFS lookup semantics. */
+static int ci_path_eq(const char *a, const char *b) {
+    while (*a && *b) {
+        char ca = *a++;
+        char cb = *b++;
+        if (ca == '\\') ca = '/';
+        if (cb == '\\') cb = '/';
+        if (ca >= 'a' && ca <= 'z') ca = (char)(ca - 32);
+        if (cb >= 'a' && cb <= 'z') cb = (char)(cb - 32);
+        if (ca != cb) return 0;
+    }
+    return *a == '\0' && *b == '\0';
+}
+
 static void normalize_name_ex(char *dst, int cap, const char *src, int allow_lfn) {
     int p = 0;
     if (!src || cap <= 0) { if (cap > 0) dst[0] = '\0'; return; }
@@ -187,10 +202,6 @@ static void normalize_name_ex(char *dst, int cap, const char *src, int allow_lfn
     while (p > 0 && dst[p - 1] == '.') p--;
     while (p > 0 && dst[p - 1] == ' ') p--;
     dst[p] = '\0';
-}
-
-static void normalize_name(char *dst, int cap, const char *src) {
-    normalize_name_ex(dst, cap, src, 0);
 }
 
 static int is_text_file(const char *name) {
@@ -989,7 +1000,7 @@ static void paste_clipboard(void) {
         }
         copy_str_bounded(dst_name, (int)sizeof(dst_name), g_clip_name);
         make_full_path(dst_full, (int)sizeof(dst_full), dst_name);
-        if (strcmp(g_clip_path, dst_full) == 0) {
+        if (ci_path_eq(g_clip_path, dst_full)) {
             g_clip_mode = CLIP_NONE;
             strcpy(g_status, "Same location");
             return;
@@ -1014,7 +1025,7 @@ static void paste_clipboard(void) {
     make_full_path(dst_full, (int)sizeof(dst_full), dst_name);
 
     if (g_clip_mode == CLIP_CUT && src_drv == dst_drv) {
-        if (strcmp(g_clip_path, dst_full) == 0) {
+        if (ci_path_eq(g_clip_path, dst_full)) {
             g_clip_mode = CLIP_NONE;
             strcpy(g_status, "Same location");
             return;
@@ -1033,15 +1044,19 @@ static void paste_clipboard(void) {
         return;
     }
 
-    if (strcmp(g_clip_path, dst_full) == 0 || minios_stat(dst_full, &st) == 0) {
-        if (g_clip_mode == CLIP_COPY) {
+    if (g_clip_mode == CLIP_COPY) {
+        if (ci_path_eq(g_clip_path, dst_full) || minios_stat(dst_full, &st) == 0) {
             make_copy_dest_name(dst_name, (int)sizeof(dst_name), g_clip_name, dst_drv);
             if (!dst_name[0]) { strcpy(g_status, "Cannot create copy name"); return; }
             make_full_path(dst_full, (int)sizeof(dst_full), dst_name);
-        } else {
-            strcpy(g_status, "Target already exists");
-            return;
         }
+    } else if (minios_stat(dst_full, &st) == 0) {
+        strcpy(g_status, "Target already exists");
+        return;
+    }
+    if (ci_path_eq(g_clip_path, dst_full)) {
+        strcpy(g_status, "Source and destination are the same");
+        return;
     }
     if (!copy_file_stream(g_clip_path, dst_full)) {
         strcpy(g_status, "Paste failed");
@@ -1075,7 +1090,7 @@ static void copy_selected_to_desktop(void) {
     char src[256], dst[256];
     make_full_path(src, (int)sizeof(src), it->name);
     snprintf(dst, sizeof(dst), "D:/DESKTOP/%s", it->name);
-    if (strcmp(src, dst) == 0) {
+    if (ci_path_eq(src, dst)) {
         strcpy(g_status, "File is already on Desktop");
         return;
     }
@@ -1128,6 +1143,35 @@ static int g_item_col[DESK_SYS_COUNT + DESK_MAX_ITEMS];
 static int g_item_row[DESK_SYS_COUNT + DESK_MAX_ITEMS];
 static int g_grid_cols = 10;
 static int g_grid_rows = 8;
+
+/* Snapshot of the item targeted by a Delete/Rename modal, captured when the
+ * modal opens so confirm never re-indexes g_desk[]/g_item_* after a poll. */
+static char g_modal_path[256];
+static char g_modal_name[128];
+static int  g_modal_is_dir;
+static int  g_modal_is_desk;
+static int  g_modal_col;
+static int  g_modal_row;
+
+static void desk_modal_snapshot(int idx) {
+    int di = idx - DESK_SYS_COUNT;
+    g_modal_path[0] = '\0';
+    g_modal_name[0] = '\0';
+    g_modal_is_dir = 0;
+    g_modal_is_desk = 0;
+    g_modal_col = 0;
+    g_modal_row = 0;
+    if (di >= 0 && di < g_desk_n) {
+        snprintf(g_modal_path, sizeof(g_modal_path), "D:/DESKTOP/%s", g_desk[di].name);
+        copy_str_bounded(g_modal_name, (int)sizeof(g_modal_name), g_desk[di].name);
+        g_modal_is_dir = (g_desk[di].kind == 4u) ? 1 : 0;
+        g_modal_is_desk = 1;
+    }
+    if (idx >= 0 && idx < DESK_SYS_COUNT + DESK_MAX_ITEMS) {
+        g_modal_col = g_item_col[idx];
+        g_modal_row = g_item_row[idx];
+    }
+}
 
 static const char *const k_sys_names[DESK_SYS_COUNT] = {
     "Terminal", "Python", "Files", "Editor", "Paint", "Clock", "System"
@@ -1590,11 +1634,9 @@ static int run_desktop(void) {
     int cap_on = 0;
 
     while (!ui.closed) {
-        int had_ev = 0;
         int need_draw = 0;
         struct minios_canvas_event ev;
         while (minios_canvas_event(&ev) > 0) {
-            had_ev = 1;
             int prev_dirty = ui.dirty;
             ui_ctx_event(&ui, &ev);
             if (ev.type == MINIOS_EV_RESIZE) {
@@ -1646,7 +1688,8 @@ static int run_desktop(void) {
         }
 
         uint32_t now_ms = minios_ticks_ms();
-        if (!d_drag_active && (uint32_t)(now_ms - last_poll_ms) >= 2000u) {
+        if (d_modal == MODAL_NONE && !d_drag_active &&
+            (uint32_t)(now_ms - last_poll_ms) >= 2000u) {
             last_poll_ms = now_ms;
             uint32_t nsig = desk_scan_dir();
             if (nsig != g_desk_sig) {
@@ -1881,9 +1924,11 @@ static int run_desktop(void) {
                 else if (ci == 1) desk_launch_tile(d_ctx_idx, 1);
                 else if (ci == 3) d_modal = MODAL_PROPS;
                 else if (ci == 4) {
-                    strcpy(g_prompt_buf, g_desk[di].name);
+                    desk_modal_snapshot(d_ctx_idx);
+                    copy_str_bounded(g_prompt_buf, (int)sizeof(g_prompt_buf), g_modal_name);
                     d_modal = MODAL_RENAME;
                 } else if (ci == 5) {
+                    desk_modal_snapshot(d_ctx_idx);
                     d_modal = MODAL_DELETE;
                 }
             }
@@ -1945,22 +1990,18 @@ static int run_desktop(void) {
                 ui.dirty = 1;
             }
         } else if (d_modal == MODAL_RENAME) {
-            int di = d_ctx_idx - DESK_SYS_COUNT;
             int mres = ui_modal_prompt(&ui, 622, "Rename Desktop Item",
                                        "New name in D:/DESKTOP:",
                                        g_prompt_buf, sizeof(g_prompt_buf),
                                        "Rename", "Cancel");
-            if (mres == 1 && di >= 0 && di < g_desk_n) {
-                char clean[128], src[256], dst[256];
+            if (mres == 1 && g_modal_is_desk) {
+                char clean[128], dst[256];
                 normalize_name_ex(clean, sizeof(clean), g_prompt_buf, 1);
-                if (clean[0] && strcmp(clean, g_desk[di].name) != 0 &&
+                if (clean[0] && strcmp(clean, g_modal_name) != 0 &&
                     !ci_eq_str(clean, "LAYOUT.CFG")) {
-                    int oc = g_item_col[d_ctx_idx];
-                    int orow = g_item_row[d_ctx_idx];
-                    snprintf(src, sizeof(src), "D:/DESKTOP/%s", g_desk[di].name);
                     snprintf(dst, sizeof(dst), "D:/DESKTOP/%s", clean);
-                    if (rename(src, dst) == 0) {
-                        desk_set_slot(clean, oc, orow);
+                    if (rename(g_modal_path, dst) == 0) {
+                        desk_set_slot(clean, g_modal_col, g_modal_row);
                         g_desk_sig = desk_scan_dir();
                         desk_assign_slots(w, h);
                         desk_save_layout(cur_theme);
@@ -1975,19 +2016,16 @@ static int run_desktop(void) {
                 ui.dirty = 1;
             }
         } else if (d_modal == MODAL_DELETE) {
-            int di = d_ctx_idx - DESK_SYS_COUNT;
             char l1[192];
             strcpy(l1, "Delete ");
-            strcat(l1, (di >= 0 && di < g_desk_n) ? g_desk[di].name : "item");
+            strcat(l1, (g_modal_is_desk && g_modal_name[0]) ? g_modal_name : "item");
             strcat(l1, " from D:/DESKTOP?");
             int mres = ui_modal_confirm(&ui, 623, "Confirm Delete",
                                         l1, "This action cannot be undone.",
                                         "Delete", "Cancel");
-            if (mres == 1 && di >= 0 && di < g_desk_n) {
-                char full[256];
-                snprintf(full, sizeof(full), "D:/DESKTOP/%s", g_desk[di].name);
-                if (g_desk[di].kind == 4u) (void)minios_rmdir(full);
-                else (void)remove(full);
+            if (mres == 1 && g_modal_is_desk) {
+                if (g_modal_is_dir) (void)minios_rmdir(g_modal_path);
+                else (void)remove(g_modal_path);
                 g_desk_sig = desk_scan_dir();
                 desk_assign_slots(w, h);
                 d_sel = -1;

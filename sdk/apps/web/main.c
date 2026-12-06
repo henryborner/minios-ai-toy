@@ -239,6 +239,12 @@ static int resolve_host(const char *host, uint32_t *out_ip)
 
 static void resolve_href(const char *href, char *out, size_t cap)
 {
+    char ref[192];
+    char dir[192];
+    size_t rl = 0u;
+    const char *p;
+    char *cut;
+
     if (!href || !href[0]) {
         out[0] = '\0';
         return;
@@ -251,19 +257,56 @@ static void resolve_href(const char *href, char *out, size_t cap)
         snprintf(out, cap, "%s", href);
         return;
     }
+    if (href[0] == '/' && href[1] == '/') {
+        /* Protocol-relative reference: keep the current scheme, which for
+         * this build is always plain http, and strip any #fragment. */
+        size_t fl = 0u;
+        for (p = href; *p && *p != '#'; p++) {
+            if (fl + 1u < sizeof(ref))
+                ref[fl++] = *p;
+        }
+        ref[fl] = '\0';
+        snprintf(out, cap, "http:%s", ref);
+        return;
+    }
+    /* Strip #fragment always; preserve ?query for HTTP links, and strip ?query
+     * for local-file paths where query strings are not part of filenames. */
+    for (p = href; *p && *p != '#' && (g_cur_host[0] || *p != '?'); p++) {
+        if (rl + 1u < sizeof(ref))
+            ref[rl++] = *p;
+    }
+    ref[rl] = '\0';
+
     if (!g_cur_host[0]) {
-        snprintf(out, cap, "%s", href);
+        /* Local-file page: keep the link relative, stripped of ?query/#frag. */
+        snprintf(out, cap, "%s", ref);
         return;
     }
-    if (href[0] == '/') {
+    if (rl == 0u || ref[0] == '?') {
+        /* Query/fragment-only reference: stay on the current document path. */
+        snprintf(dir, sizeof(dir), "%s", g_cur_path);
+        cut = dir;
+        while (*cut && *cut != '?' && *cut != '#')
+            cut++;
+        *cut = '\0';
         if (g_cur_port != 80u)
-            snprintf(out, cap, "http://%s:%u%s", g_cur_host, (unsigned)g_cur_port, href);
+            snprintf(out, cap, "http://%s:%u%s%s", g_cur_host, (unsigned)g_cur_port, dir, ref);
         else
-            snprintf(out, cap, "http://%s%s", g_cur_host, href);
+            snprintf(out, cap, "http://%s%s%s", g_cur_host, dir, ref);
         return;
     }
-    char dir[192];
+    if (ref[0] == '/') {
+        if (g_cur_port != 80u)
+            snprintf(out, cap, "http://%s:%u%s", g_cur_host, (unsigned)g_cur_port, ref);
+        else
+            snprintf(out, cap, "http://%s%s", g_cur_host, ref);
+        return;
+    }
     snprintf(dir, sizeof(dir), "%s", g_cur_path);
+    cut = dir;
+    while (*cut && *cut != '?' && *cut != '#')
+        cut++;
+    *cut = '\0';
     char *slash = strrchr(dir, '/');
     if (slash)
         slash[1] = '\0';
@@ -272,9 +315,9 @@ static void resolve_href(const char *href, char *out, size_t cap)
         dir[1] = '\0';
     }
     if (g_cur_port != 80u)
-        snprintf(out, cap, "http://%s:%u%s%s", g_cur_host, (unsigned)g_cur_port, dir, href);
+        snprintf(out, cap, "http://%s:%u%s%s", g_cur_host, (unsigned)g_cur_port, dir, ref);
     else
-        snprintf(out, cap, "http://%s%s%s", g_cur_host, dir, href);
+        snprintf(out, cap, "http://%s%s%s", g_cur_host, dir, ref);
 }
 
 /* ---- HTML parser & line layout ---- */
@@ -584,8 +627,12 @@ static int decode_chunked_inplace(char *buf, int len)
             else if (c >= 'a' && c <= 'f') d = 10 + (c - 'a');
             else if (c >= 'A' && c <= 'F') d = 10 + (c - 'A');
             else break;
-            if (++digits > 8)
-                return w; /* not a chunk size we will ever accept */
+            if (++digits > 8) {
+                /* Reject an oversized chunk header but never leave the
+                 * caller's buffer without its NUL terminator. */
+                buf[w] = '\0';
+                return w;
+            }
             csz = (csz << 4) | (unsigned int)d;
             any = 1;
             r++;
@@ -812,6 +859,7 @@ static void load_url(const char *url, int view_w, int push_hist)
         char redir[256];
         snprintf(cur, sizeof(cur), "%s", url);
         int ok = -1;
+        int redirects = 0;
         for (int hops = 0; hops < 3; hops++) {
             int rc = fetch_http_once(cur, redir, sizeof(redir));
             if (rc == 0) {
@@ -819,6 +867,7 @@ static void load_url(const char *url, int view_w, int push_hist)
                 break;
             }
             if (rc == 1 && redir[0]) {
+                redirects++;
                 resolve_href(redir, cur, sizeof(cur));
                 if (ci_starts(cur, "https://")) {
                     /* This build speaks plain HTTP only.  Say so, instead of
@@ -834,6 +883,11 @@ static void load_url(const char *url, int view_w, int push_hist)
                 continue;
             }
             break;
+        }
+        if (ok != 0 && redirects >= 3) {
+            /* The loop ran out of hops while still being redirected; do not
+             * leave the previous page's status text in the status bar. */
+            snprintf(g_status, sizeof(g_status), "Too many redirects");
         }
         if (ok != 0) {
             snprintf(g_raw, sizeof(g_raw),

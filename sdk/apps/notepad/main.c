@@ -72,6 +72,7 @@ static char g_repl_buf[64] = "";
 static int g_auto_indent = 1;
 static int g_syntax = 1;
 static char g_status[256] = "Ready";
+static int g_truncated = 0;
 
 #define UNDO_MAX 16
 #define UNDO_MEM_CAP (256 * 1024)
@@ -83,6 +84,7 @@ static struct undo_snap g_redo[UNDO_MAX];
 static int g_redo_cnt = 0;
 static int g_redo_bytes = 0;
 static int g_undo_typing = 0;
+static int g_pasting = 0;
 
 static void ed_undo_clear(void);
 
@@ -319,7 +321,8 @@ static int detect_lang(const char *name) {
 }
 
 static int is_d_path(const char *s) {
-    return s && (s[0] == 'D' || s[0] == 'd') && s[1] == ':';
+    if (!s || s[1] != ':') return 0;
+    return (s[0] >= 'D' && s[0] <= 'G') || (s[0] >= 'd' && s[0] <= 'g');
 }
 
 static void normalize_name(char *dst, int cap, const char *src) {
@@ -331,9 +334,11 @@ static void normalize_name(char *dst, int cap, const char *src) {
     while (*src == ' ') src++;
     if (is_d_path(src)) {
         if (cap < 4) { dst[0] = '\0'; return; }
+        char drive = src[0];
+        if (drive >= 'a' && drive <= 'z') drive = (char)(drive - 32);
         src += 2;
         while (*src == '/' || *src == '\\') src++;
-        dst[p++] = 'D';
+        dst[p++] = drive;
         dst[p++] = ':';
         dst[p++] = '/';
         while (*src && p < cap - 1) {
@@ -386,6 +391,7 @@ static void reset_buffer(const char *name) {
     g_top = 0;
     g_left = 0;
     g_mod = 0;
+    g_truncated = 0;
     ed_undo_clear();
     normalize_name(g_name, sizeof(g_name), name);
     if (g_name[0] == '\0')
@@ -407,6 +413,7 @@ static void load_file(const char *raw_name) {
     g_top = 0;
     g_left = 0;
     g_mod = 0;
+    g_truncated = 0;
     ed_undo_clear();
 
     FILE *fp = fopen(g_name, "rb");
@@ -433,15 +440,21 @@ static void load_file(const char *raw_name) {
                     cur++;
                     col = 0;
                     g_lines[cur][0] = '\0';
+                } else {
+                    g_truncated = 1;
                 }
             } else if (ch == '\t') {
-                for (int s = 0; s < 4 && col < LINE_CAP - 1; s++)
+                for (int s = 0; s < 4; s++) {
+                    if (col >= LINE_CAP - 1) { g_truncated = 1; break; }
                     g_lines[cur][col++] = ' ';
+                }
                 g_lines[cur][col] = '\0';
             } else if ((unsigned char)ch >= 32 && (unsigned char)ch < 127) {
                 if (col < LINE_CAP - 1) {
                     g_lines[cur][col++] = ch;
                     g_lines[cur][col] = '\0';
+                } else {
+                    g_truncated = 1;
                 }
             }
         }
@@ -454,7 +467,10 @@ static void load_file(const char *raw_name) {
         g_nlines = 1;
         g_lines[0][0] = '\0';
     }
-    snprintf(g_status, sizeof(g_status), "Opened %s (%d lines)", g_name, g_nlines);
+    if (g_truncated)
+        snprintf(g_status, sizeof(g_status), "Opened %s (%d lines) [TRUNCATED]", g_name, g_nlines);
+    else
+        snprintf(g_status, sizeof(g_status), "Opened %s (%d lines)", g_name, g_nlines);
 }
 
 static int save_file(const char *path) {
@@ -475,8 +491,16 @@ static int save_file(const char *path) {
     return 1;
 }
 
+static int save_current(void) {
+    if (g_truncated) {
+        strcpy(g_status, "Truncated file: use Save As to avoid data loss");
+        return 0;
+    }
+    return save_file(g_name);
+}
+
 static void save_and_sync(void) {
-    if (!save_file(g_name))
+    if (!save_current())
         return;
     if (is_d_path(g_name)) {
         snprintf(g_status, sizeof(g_status), "Saved to FAT32 %s", g_name);
@@ -494,7 +518,7 @@ static void run_current_file(void) {
         strcpy(g_status, "Run supports .C, .PY, or .SH files");
         return;
     }
-    if (!save_file(g_name))
+    if (!save_current())
         return;
 
     struct minios_spawn_req req;
@@ -734,7 +758,7 @@ static void ed_insert_char(char ch) {
     if (g_col > len) g_col = len;
     if (len >= LINE_CAP - 1)
         return;
-    if (!g_undo_typing || ch == ' ') {
+    if (!g_pasting && (!g_undo_typing || ch == ' ')) {
         ed_undo_push();
         g_undo_typing = (ch != ' ');
     }
@@ -745,9 +769,10 @@ static void ed_insert_char(char ch) {
 
 static void ed_enter(void) {
     g_undo_typing = 0;
-    ed_undo_push();
+    if (!g_pasting)
+        ed_undo_push();
     int indent = 0;
-    if (g_auto_indent) {
+    if (g_auto_indent && !g_pasting) {
         char *cur = g_lines[g_row];
         int len0 = (int)strlen(cur);
         while (indent < len0 && indent < LINE_CAP - 1 && cur[indent] == ' ')
@@ -902,7 +927,8 @@ static void ed_delete_sel(void) {
     if (!ed_has_sel())
         return;
     g_undo_typing = 0;
-    ed_undo_push();
+    if (!g_pasting)
+        ed_undo_push();
     int r0, c0, r1, c1;
     ed_sel_bounds(&r0, &c0, &r1, &c1);
     if (r0 == r1) {
@@ -978,12 +1004,18 @@ static void ed_cut_line(void) {
 }
 
 static void ed_paste(int vis_rows, int vis_cols) {
-    static char cbuf[1024];
+    static char cbuf[4096];
     int n = minios_clip_get(cbuf, sizeof(cbuf));
     if (n <= 0) {
         strcpy(g_status, "Clipboard is empty");
         return;
     }
+    if (n > (int)sizeof(cbuf)) n = (int)sizeof(cbuf);
+    int saved_indent = g_auto_indent;
+    g_undo_typing = 0;
+    ed_undo_push();
+    g_pasting = 1;
+    g_auto_indent = 0;
     if (ed_has_sel()) ed_delete_sel();
     for (int i = 0; i < n; i++) {
         char ch = cbuf[i];
@@ -992,6 +1024,9 @@ static void ed_paste(int vis_rows, int vis_cols) {
         else if (ch == '\t') { for (int s = 0; s < 4; s++) ed_insert_char(' '); }
         else if ((unsigned char)ch >= 32 && (unsigned char)ch < 127) ed_insert_char(ch);
     }
+    g_pasting = 0;
+    g_auto_indent = saved_indent;
+    g_undo_typing = 0;
     ensure_cursor_visible(vis_rows, vis_cols);
     strcpy(g_status, "Pasted from clipboard");
 }
@@ -1218,7 +1253,7 @@ static void handle_editor_key(UiCtx *u, int k, int vis_rows, int vis_cols) {
         return;
     }
     if (k == 19) { /* Ctrl+S */
-        save_file(g_name);
+        save_current();
         return;
     }
     if (k == 23) { /* Ctrl+W */
@@ -1503,7 +1538,7 @@ int main(int argc, char **argv) {
             request_action(&ui, PEND_OPEN);
         bx += 52;
         if (ui_tool_btn(&ui, 12, bx, ty, 48, 22, "Save", 0))
-            save_file(g_name);
+            save_current();
         bx += 52;
         if (ui_tool_btn(&ui, 13, bx, ty, 44, 22, "Run", is_runnable(g_name)))
             run_current_file();
@@ -1754,7 +1789,7 @@ int main(int argc, char **argv) {
             int mi = ui_menu_popup(&ui, 500, menu_xs[0], MENU_H, 186, k_menu_file, 9);
             if (mi == 0) request_action(&ui, PEND_NEW);
             else if (mi == 1) request_action(&ui, PEND_OPEN);
-            else if (mi == 2) save_file(g_name);
+            else if (mi == 2) save_current();
             else if (mi == 3) {
                 ui_file_dlg_open(&g_fdlg, 1, g_name);
                 g_modal = MODAL_SAVE_AS;
@@ -1845,7 +1880,7 @@ int main(int argc, char **argv) {
             else if (ci == 2) ed_paste(vis_rows, vis_cols);
             else if (ci == 3) { ed_select_all(); ensure_cursor_visible(vis_rows, vis_cols); }
             else if (ci == 5) { ed_delete_line(); ensure_cursor_visible(vis_rows, vis_cols); strcpy(g_status, "Deleted line"); }
-            else if (ci == 6) save_file(g_name);
+            else if (ci == 6) save_current();
             if (ci >= 0) ui.dirty = 1;
         }
 
@@ -1873,8 +1908,12 @@ int main(int argc, char **argv) {
                 g_modal = MODAL_NONE;
                 ui.focus_id = 0;
                 if (clean[0]) {
-                    strcpy(g_name, clean);
-                    save_file(g_name);
+                    if (g_truncated && strcmp(clean, g_name) == 0) {
+                        strcpy(g_status, "Truncated file: use Save As to avoid data loss");
+                    } else if (save_file(clean)) {
+                        strcpy(g_name, clean);
+                        g_truncated = 0;
+                    }
                 } else {
                     strcpy(g_status, "Invalid filename");
                 }

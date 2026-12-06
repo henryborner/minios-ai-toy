@@ -26,6 +26,7 @@
 #define ARGV_MAX        32
 #define STAGE_MAX       4
 #define MEM_PIPE_CAP    8192
+#define PIPE_DEPTH_MAX  6
 
 struct bg_job {
     int pid;
@@ -88,10 +89,10 @@ static int g_should_exit;
 static int g_exit_code;
 static char g_cwd[256] = "C:/";
 
-static char g_mem_pipe_a[MEM_PIPE_CAP];
-static char g_mem_pipe_b[MEM_PIPE_CAP];
+static char g_mem_pipe_a[PIPE_DEPTH_MAX][MEM_PIPE_CAP];
+static char g_mem_pipe_b[PIPE_DEPTH_MAX][MEM_PIPE_CAP];
 static char g_io_buf[512];
-static struct stage g_stages[STAGE_MAX];
+static struct stage g_stages[PIPE_DEPTH_MAX][STAGE_MAX];
 
 /* Forward declarations */
 static int run_line(const char *raw_line, int depth);
@@ -616,7 +617,7 @@ static void tab_complete(char *buf, int *len_p, int *pos_p) {
     }
 
     struct minios_dirent de;
-    for (uint32_t idx = 0; minios_readdir_path(g_cwd, idx, &de) && nmatch < 24; idx++) {
+    for (uint32_t idx = 0; minios_readdir_path(g_cwd, idx, &de) > 0 && nmatch < 24; idx++) {
         if (ci_prefix(de.name, prefix)) {
             int dup = 0;
             for (int j = 0; j < nmatch; j++) {
@@ -1167,14 +1168,14 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
         }
         uint32_t count = 0;
         if (!out->is_tty) {
-            for (uint32_t i = 0; minios_readdir_path(target, i, &de); i++) {
+            for (uint32_t i = 0; minios_readdir_path(target, i, &de) > 0; i++) {
                 sink_puts(out, de.name);
                 sink_puts(out, "\n");
             }
             return 0;
         }
         uint32_t ram_n = 0, rom_n = 0, fat_n = 0, dir_n = 0;
-        for (uint32_t i = 0; minios_readdir_path(target, i, &de); i++) {
+        for (uint32_t i = 0; minios_readdir_path(target, i, &de) > 0; i++) {
             const char *tag = "\x1b[32mROM\x1b[0m";
             const char *col = ci_has_ext(de.name, ".MEX") ? "\x1b[93m" : "\x1b[37m";
             if (de.kind == MINIOS_FS_RAMFS) {
@@ -1199,7 +1200,7 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
                             tag, col, de.name, (unsigned)de.size);
             count++;
         }
-        if (target[0] == 'D')
+        if (is_hd_resolved(target))
             sink_printf(out, "\x1b[90mTotal: %u entries (%u dirs, %u files)\x1b[0m\n",
                         (unsigned)count, (unsigned)dir_n, (unsigned)fat_n);
         else
@@ -1330,6 +1331,10 @@ static int run_builtin(struct stage *st, struct in_src *in, struct out_sink *out
                 return 1;
             }
             strcpy(dpath, joined);
+        }
+        if (ci_eq(spath, dpath)) {
+            sink_puts(out, "cp: source and destination are the same file\n");
+            return 1;
         }
         FILE *src = fopen(spath, "rb");
         if (!src) {
@@ -1894,7 +1899,7 @@ static int resolve_external(struct stage *st, struct resolved_exec *rx) {
             return 0;
         }
         shell_resolve_path(argv[1], rx->bin_name);
-        if (g_cwd[0] == 'D' && !strchr(argv[1], ':') && !strchr(argv[1], '/') &&
+        if (is_hd_drv_letter(g_cwd[0]) && !strchr(argv[1], ':') && !strchr(argv[1], '/') &&
             !strchr(argv[1], '\\')) {
             struct minios_stat est;
             if (minios_stat(rx->bin_name, &est) != 0)
@@ -2267,6 +2272,10 @@ static int run_single_external(struct stage *st, int bg) {
 }
 
 static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
+    int d = (depth < 0) ? 0 : (depth >= PIPE_DEPTH_MAX ? PIPE_DEPTH_MAX - 1 : depth);
+    struct stage *stages = g_stages[d];
+    char *pipe_a = g_mem_pipe_a[d];
+    char *pipe_b = g_mem_pipe_b[d];
     char *s = trim_inplace(seg);
     if (!*s || *s == '#')
         return 0;
@@ -2323,7 +2332,7 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
 
     for (int i = 0; i < nstages; i++) {
         char *pt = trim_inplace(parts[i]);
-        int n = parse_stage(pt, &g_stages[i]);
+        int n = parse_stage(pt, &stages[i]);
         if (n <= 0) {
             if (n == 0)
                 printf("shell: empty command in pipeline\n");
@@ -2333,7 +2342,7 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
 
     /* Fast path: single stage (no '|'). */
     if (nstages == 1) {
-        struct stage *st = &g_stages[0];
+        struct stage *st = &stages[0];
         if (is_builtin_cmd(st->argv[0])) {
             struct in_src isrc;
             struct out_sink osink;
@@ -2376,7 +2385,7 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
      * Case A: all stages are built-ins -> zero-deadlock in-memory staging! */
     int all_builtin = 1;
     for (int i = 0; i < nstages; i++) {
-        if (!is_builtin_cmd(g_stages[i].argv[0])) {
+        if (!is_builtin_cmd(stages[i].argv[0])) {
             all_builtin = 0;
             break;
         }
@@ -2386,7 +2395,7 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
         int cur_in_len = 0;
         int rc = 0;
         for (int i = 0; i < nstages; i++) {
-            struct stage *st = &g_stages[i];
+            struct stage *st = &stages[i];
             struct in_src isrc;
             struct out_sink osink;
             memset(&isrc, 0, sizeof(isrc));
@@ -2407,7 +2416,7 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
 
             if (i < nstages - 1) {
                 osink.kind = SINK_MEM;
-                osink.mem = (i & 1) ? g_mem_pipe_b : g_mem_pipe_a;
+                osink.mem = (i & 1) ? pipe_b : pipe_a;
                 osink.mem_cap = MEM_PIPE_CAP;
                 osink.is_tty = 0;
             } else if (st->out_file) {
@@ -2440,11 +2449,11 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
 
     /* Case B: 2-stage mixed built-in <-> external (e.g. `echo ... | py` or
      * `cliinfo | grep ABI`) or N-stage external pipeline (`A.MEX | B.MEX`)! */
-    if (nstages == 2 && is_builtin_cmd(g_stages[0].argv[0]) &&
-        !is_builtin_cmd(g_stages[1].argv[0])) {
+    if (nstages == 2 && is_builtin_cmd(stages[0].argv[0]) &&
+        !is_builtin_cmd(stages[1].argv[0])) {
         struct resolved_exec rx;
-        if (resolve_external(&g_stages[1], &rx) <= 0 || rx.is_script) {
-            printf("pipeline: cannot resolve %s\n", g_stages[1].argv[0]);
+        if (resolve_external(&stages[1], &rx) <= 0 || rx.is_script) {
+            printf("pipeline: cannot resolve %s\n", stages[1].argv[0]);
             return 127;
         }
         int used_p[2] = { -1, -1 };
@@ -2457,11 +2466,11 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
         used_p[nused_p++] = pin;
         int pout = -1;
         FILE *fout = NULL;
-        if (g_stages[1].out_file) {
-            fout = shell_fopen(g_stages[1].out_file, g_stages[1].out_append ? "ab" : "wb");
+        if (stages[1].out_file) {
+            fout = shell_fopen(stages[1].out_file, stages[1].out_append ? "ab" : "wb");
             if (!fout) {
                 shell_close_pipe_both(pin);
-                printf("shell: cannot write %s\n", g_stages[1].out_file);
+                printf("shell: cannot write %s\n", stages[1].out_file);
                 return 1;
             }
             pout = shell_alloc_pipe(used_p, nused_p);
@@ -2485,14 +2494,14 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
         struct out_sink osink;
         memset(&isrc, 0, sizeof(isrc));
         memset(&osink, 0, sizeof(osink));
-        if (g_stages[0].in_file) {
-            isrc.fp = shell_fopen(g_stages[0].in_file, "rb");
+        if (stages[0].in_file) {
+            isrc.fp = shell_fopen(stages[0].in_file, "rb");
             if (isrc.fp) isrc.kind = SRC_FILE;
         }
         osink.kind = SINK_KPIPE;
         osink.pipe_id = pin;
         osink.is_tty = 0;
-        (void)run_builtin(&g_stages[0], &isrc, &osink, depth);
+        (void)run_builtin(&stages[0], &isrc, &osink, depth);
         if (isrc.fp) fclose(isrc.fp);
         minios_pipe(MINIOS_PIPE_CLOSE_WRITE, pin, NULL, 0);
 
@@ -2510,11 +2519,11 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
         return st_code < 0 ? 0 : st_code;
     }
 
-    if (nstages == 2 && !is_builtin_cmd(g_stages[0].argv[0]) &&
-        is_builtin_cmd(g_stages[1].argv[0])) {
+    if (nstages == 2 && !is_builtin_cmd(stages[0].argv[0]) &&
+        is_builtin_cmd(stages[1].argv[0])) {
         struct resolved_exec rx;
-        if (resolve_external(&g_stages[0], &rx) <= 0 || rx.is_script) {
-            printf("pipeline: cannot resolve %s\n", g_stages[0].argv[0]);
+        if (resolve_external(&stages[0], &rx) <= 0 || rx.is_script) {
+            printf("pipeline: cannot resolve %s\n", stages[0].argv[0]);
             return 127;
         }
         int pout = shell_alloc_pipe(NULL, 0);
@@ -2534,12 +2543,12 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
         memset(&osink, 0, sizeof(osink));
         isrc.kind = SRC_KPIPE;
         isrc.pipe_id = pout;
-        if (g_stages[1].out_file) {
-            osink.fp = shell_fopen(g_stages[1].out_file, g_stages[1].out_append ? "ab" : "wb");
+        if (stages[1].out_file) {
+            osink.fp = shell_fopen(stages[1].out_file, stages[1].out_append ? "ab" : "wb");
             if (!osink.fp) {
                 minios_pipe(MINIOS_PIPE_CLOSE_READ, pout, NULL, 0);
                 (void)minios_wait(pid, 0);
-                printf("shell: cannot write %s\n", g_stages[1].out_file);
+                printf("shell: cannot write %s\n", stages[1].out_file);
                 return 1;
             }
             osink.kind = SINK_FILE;
@@ -2550,7 +2559,7 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
             osink.kind = SINK_STDOUT;
             osink.is_tty = 1;
         }
-        int rc = run_builtin(&g_stages[1], &isrc, &osink, depth);
+        int rc = run_builtin(&stages[1], &isrc, &osink, depth);
         sink_flush(&osink);
         if (osink.kind == SINK_FILE && osink.fp)
             fclose(osink.fp);
@@ -2562,9 +2571,9 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
     /* General N-stage external pipeline (up to 3 kernel pipes / 4 stages). */
     struct resolved_exec rxs[STAGE_MAX];
     for (int i = 0; i < nstages; i++) {
-        if (is_builtin_cmd(g_stages[i].argv[0]) ||
-            resolve_external(&g_stages[i], &rxs[i]) <= 0 || rxs[i].is_script) {
-            printf("pipeline: unsupported stage %s\n", g_stages[i].argv[0]);
+        if (is_builtin_cmd(stages[i].argv[0]) ||
+            resolve_external(&stages[i], &rxs[i]) <= 0 || rxs[i].is_script) {
+            printf("pipeline: unsupported stage %s\n", stages[i].argv[0]);
             return 127;
         }
     }
@@ -2583,12 +2592,12 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
 
     int out_pipe = -1;
     FILE *fout = NULL;
-    if (g_stages[nstages - 1].out_file && nalloc < 4) {
-        fout = shell_fopen(g_stages[nstages - 1].out_file,
-                           g_stages[nstages - 1].out_append ? "ab" : "wb");
+    if (stages[nstages - 1].out_file && nalloc < 4) {
+        fout = shell_fopen(stages[nstages - 1].out_file,
+                           stages[nstages - 1].out_append ? "ab" : "wb");
         if (!fout) {
             for (int k = 0; k < nalloc; k++) shell_close_pipe_both(pipe_ids[k]);
-            printf("shell: cannot write %s\n", g_stages[nstages - 1].out_file);
+            printf("shell: cannot write %s\n", stages[nstages - 1].out_file);
             return 1;
         }
         out_pipe = shell_alloc_pipe(pipe_ids, nalloc);
@@ -2644,9 +2653,11 @@ static int run_line_sink(const char *raw_line, int depth, struct out_sink *out) 
         return 1;
     }
     char work[LINE_MAX];
-    expand_vars(raw_line, work, (int)sizeof(work));
+    strncpy(work, raw_line, sizeof(work) - 1);
+    work[sizeof(work) - 1] = 0;
 
-    /* Split by unquoted ';' into sequential commands. */
+    /* Split by unquoted ';' into sequential commands and expand $? per segment
+     * so later segments observe the status of earlier commands. */
     char *p = work;
     while (*p && !g_should_exit) {
         char *start = p;
@@ -2665,7 +2676,9 @@ static int run_line_sink(const char *raw_line, int depth, struct out_sink *out) 
             }
             p++;
         }
-        g_last_status = run_pipeline(start, depth, out);
+        char expanded[LINE_MAX];
+        expand_vars(start, expanded, (int)sizeof(expanded));
+        g_last_status = run_pipeline(expanded, depth, out);
     }
     return g_last_status;
 }
@@ -2675,6 +2688,10 @@ static int run_line(const char *raw_line, int depth) {
 }
 
 static int run_script(const char *path, int depth, struct out_sink *out) {
+    if (depth >= PIPE_DEPTH_MAX - 1) {
+        sink_printf(out, "sh: script nesting too deep\n");
+        return 1;
+    }
     FILE *fp = fopen(path, "rb");
     if (!fp) {
         sink_printf(out, "sh: cannot open %s\n", path);
