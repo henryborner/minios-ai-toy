@@ -1407,7 +1407,9 @@ def wait_serial(log: Path, token: bytes, offset: int = 0,
                 timeout: float = 60.0) -> None:
     deadline = time.time() + timeout
     while time.time() < deadline:
-        if token in log_bytes(log)[offset:]:
+        data = log_bytes(log)[offset:]
+        idx = data.find(token)
+        if idx >= 0 and b"\n" in data[idx:]:
             return
         time.sleep(0.15)
     tail = log_bytes(log)[-2500:].decode("ascii", "replace")

@@ -1122,7 +1122,9 @@ def guest_run(td: Path, images: list[tuple[str, int]]) -> dict[str, dict[str, tu
                 token = f"MDONE {done_id}".encode()
                 deadline = time.time() + 180.0
                 while time.time() < deadline:
-                    if token in log_bytes(log)[offset:]:
+                    data = log_bytes(log)[offset:]
+                    idx = data.find(token)
+                    if idx >= 0 and b"\n" in data[idx:]:
                         break
                     time.sleep(0.15)
                 else:

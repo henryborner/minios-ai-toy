@@ -108,7 +108,8 @@ def wait_for(p: Path, token: bytes, offset: int, timeout: float = 20.0) -> bytes
     deadline = time.time() + timeout
     while time.time() < deadline:
         data = log_bytes(p)[offset:]
-        if token in data:
+        idx = data.find(token)
+        if idx >= 0 and b"\n" in data[idx:]:
             return data
         time.sleep(0.1)
     tail = log_bytes(p)[offset:][-1200:]
