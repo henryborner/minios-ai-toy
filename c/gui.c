@@ -4189,7 +4189,12 @@ int gui_canvas_cmd(const struct gui_canvas_cmd *cmd) {
         canvas_rect((int)cmd->x, (int)cmd->y, 1, (int)cmd->h, cmd->color);
         canvas_rect((int)cmd->x + (int)cmd->w - 1, (int)cmd->y, 1, (int)cmd->h, cmd->color);
     } else if (cmd->op == 6) {
-        canvas_circle((int)cmd->x, (int)cmd->y, (int)cmd->w,
+        /* Same bound the batched form applies: an unbounded radius spins the
+         * kernel with interrupts off for as long as the caller asks. */
+        int rr = (int)cmd->w;
+        if (rr < 0 || rr > 2048)
+            return -1;
+        canvas_circle((int)cmd->x, (int)cmd->y, rr,
                       cmd->color, (int)cmd->h);
     } else if (cmd->op == 9) {
         if (!cmd->text || cmd->len > 10240u || (cmd->len % 20u) != 0u)
@@ -4213,6 +4218,12 @@ int gui_canvas_cmd(const struct gui_canvas_cmd *cmd) {
             cmd->len < cmd->w * cmd->h)
             return -1;
         int bx = (int)cmd->x, by = (int)cmd->y;
+        /* Clamp first: -INT_MIN and canvas_w - INT_MIN are signed overflows,
+         * and a hostile origin hits both. */
+        if (bx < -(int)CANVAS_MAX_W) bx = -(int)CANVAS_MAX_W;
+        if (by < -(int)CANVAS_MAX_H) by = -(int)CANVAS_MAX_H;
+        if (bx > canvas_w) bx = canvas_w;
+        if (by > canvas_h) by = canvas_h;
         int sx0 = bx < 0 ? -bx : 0;
         int sy0 = by < 0 ? -by : 0;
         int sx1 = (int)cmd->w;
@@ -4243,6 +4254,10 @@ int gui_canvas_cmd(const struct gui_canvas_cmd *cmd) {
             cmd->len < cmd->w * cmd->h * 4u)
             return -1;
         int bx = (int)cmd->x, by = (int)cmd->y;
+        if (bx < -(int)CANVAS_MAX_W) bx = -(int)CANVAS_MAX_W;
+        if (by < -(int)CANVAS_MAX_H) by = -(int)CANVAS_MAX_H;
+        if (bx > canvas_w) bx = canvas_w;
+        if (by > canvas_h) by = canvas_h;
         int sx0 = bx < 0 ? -bx : 0, sy0 = by < 0 ? -by : 0;
         int sx1 = (int)cmd->w, sy1 = (int)cmd->h;
         if (sx1 > canvas_w - bx) sx1 = canvas_w - bx;

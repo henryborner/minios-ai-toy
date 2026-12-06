@@ -2296,6 +2296,10 @@ struct shared_ro_slot {
     u32 pages;
     u32 image;
     u32 refs;
+    /* Fingerprint of the cached bytes: name+image alone let a same-sized
+     * C:/APP.MEX share the pages of a running D:/APP.MEX, or of a rebuilt
+     * file that happens to have the same name and sizes. */
+    u32 hash;
 };
 static struct shared_ro_slot shared_ro_slots[SHARED_RO_SLOTS];
 static int name16_eq(const char *a, const char *b);
@@ -2579,6 +2583,7 @@ _Static_assert(sizeof(struct fd_entry) * MAX_FDS <= 4096,
 #define NPIPES 4
 struct kpipe {
     u32 phys;
+    u32 owner_pid;   /* who may destroy or close it; 0 = unowned */
     u16 head, tail, count;
     u8 open_w, open_r;
     u8 used;
@@ -3611,12 +3616,22 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
     u32 data_pages = code_pages - ro_pages;
     int use_shared = ro_pages > 0;
     int sro = -1;
+    u32 ro_hash = 0u;
     if (use_shared) {
-        /* 1. Reuse an identical live slot (same module name + layout). */
+        u32 hn = (ro_size < image) ? ro_size : image;
+        ro_hash = 2166136261u;
+        for (u32 i = 0; i < hn; i++) {
+            ro_hash ^= src[i];
+            ro_hash *= 16777619u;
+        }
+    }
+    if (use_shared) {
+        /* 1. Reuse an identical live slot (same name, layout and bytes). */
         for (int s = 0; s < SHARED_RO_SLOTS; s++) {
             if (shared_ro_slots[s].phys &&
                 shared_ro_slots[s].pages == ro_pages &&
                 shared_ro_slots[s].image == image &&
+                shared_ro_slots[s].hash == ro_hash &&
                 name16_eq(shared_ro_slots[s].name, name)) {
                 sro = s;
                 break;
@@ -3674,8 +3689,19 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
             tasks[slot].state = TASK_FREE;
             return -1;
         }
-        for (u32 i = 0; i < ro_pages * 0x1000u; i++)
-            ((u8 *)direct_ptr(shared_ro_slots[sro].phys))[i] = src[i];
+        {
+            /* Copy only what the image holds.  ro_size is rounded up to a page
+             * boundary, so looping to ro_pages*4096 pulled stale bytes from
+             * whatever was staged before into the new task's read-only pages;
+             * the tail is zeroed instead. */
+            u8 *dst = (u8 *)direct_ptr(shared_ro_slots[sro].phys);
+            u32 total = ro_pages * 0x1000u;
+            u32 copy = (image < total) ? image : total;
+            for (u32 i = 0; i < copy; i++)
+                dst[i] = src[i];
+            for (u32 i = copy; i < total; i++)
+                dst[i] = 0;
+        }
         int ni = 0;
         while (ni < 15 && name[ni]) {
             shared_ro_slots[sro].name[ni] = name[ni];
@@ -3684,6 +3710,7 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
         shared_ro_slots[sro].name[ni] = 0;
         shared_ro_slots[sro].pages = ro_pages;
         shared_ro_slots[sro].image = image;
+        shared_ro_slots[sro].hash = ro_hash;
         shared_ro_slots[sro].refs = 0;
     }
     if (data_pages) {
@@ -5800,6 +5827,29 @@ static int pipe_reset(int id) {
     pipes[id].used = 1;
     pipes[id].open_w = 1;
     pipes[id].open_r = 1;
+    pipes[id].owner_pid = (current_task > 0 && current_task < task_cap)
+                              ? tasks[current_task].pid : 0u;
+    return 0;
+}
+
+/* A pipe is legitimately shared by the task that created it and by the
+ * children it was handed to through spawn.  Everything else - any other
+ * process picking an id out of the air - is refused, which is what stops one
+ * Ring-3 task from freeing another's pipe page with op 0. */
+static int pipe_may_use(int id) {
+    if (id < 0 || id >= NPIPES)
+        return 0;
+    if (current_task <= 0 || current_task >= task_cap)
+        return 1; /* kernel context */
+    if (!pipes[id].used)
+        return 1; /* a free slot: creating it is what op 0 is for */
+    if (pipes[id].owner_pid == 0u)
+        return 1; /* unowned: nothing to protect */
+    if (pipes[id].owner_pid == tasks[current_task].pid)
+        return 1;
+    if (tasks[current_task].pipe_w_id == (u8)(id + 1) ||
+        tasks[current_task].pipe_r_id == (u8)(id + 1))
+        return 1;
     return 0;
 }
 
@@ -8614,6 +8664,11 @@ static void sys_pipe_call(u32 arg, u32 frame) {
     int id = (int)(a1 >> 8);
     int op = (int)(a1 & 0xFF);
     int r = -1;
+    if (op <= 4 && !pipe_may_use(id)) {
+        task_set_errno(K_EBADF);
+        SYS_RET(frame) = 0xFFFFFFFFu;
+        return;
+    }
     if (op == 0) {
         r = pipe_reset(id);
     } else if (op == 1) {
@@ -8827,12 +8882,11 @@ static void sys_spawn_ex(u32 arg, u32 frame) {
         if (valid) {
             int child = -1;
             if (name_is_py((const char *)req.name)) {
-                u32 size = 0;
-                if (stage_module_for_spawn("MPY.BIN", &size) && size > 0) {
+                {
                     int big;
                     u32 sb = BIG_USER_STACK;
                     u32 st = BIG_USER_STACK + BIG_STACK_SIZE;
-                    child = task_create_staged("MPY.BIN", size, &big, &sb, &st);
+                    child = stage_and_create("MPY.BIN", &big, &sb, &st);
                     if (child >= 0) {
                         const char *av[34];
                         av[0] = "py";
@@ -8866,12 +8920,12 @@ static void sys_spawn_ex(u32 arg, u32 frame) {
                         (tasks[cur].console_id < kbd_console_count)
                             ? tasks[cur].console_id : 0u;
                 if (req.pipe_in >= 0 && req.pipe_in < NPIPES &&
-                    pipes[req.pipe_in].used) {
+                    pipes[req.pipe_in].used && pipe_may_use(req.pipe_in)) {
                     tasks[child].pipe_r_id = (u8)(req.pipe_in + 1);
                     tasks[child].stdio_in_pipe = (u8)(req.pipe_in + 1);
                 }
                 if (req.pipe_out >= 0 && req.pipe_out < NPIPES &&
-                    pipes[req.pipe_out].used) {
+                    pipes[req.pipe_out].used && pipe_may_use(req.pipe_out)) {
                     tasks[child].pipe_w_id = (u8)(req.pipe_out + 1);
                     tasks[child].stdio_out_pipe = (u8)(req.pipe_out + 1);
                 }
