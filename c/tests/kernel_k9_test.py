@@ -168,6 +168,24 @@ int main(void) {
         errs++;
     }
 
+    /* 9c. spawn() must reject an unmapped name pointer without touching it.
+     * The kernel used to test the string's contents (name_is_py) before
+     * user_str_ok(), so a bad pointer became a Ring-0 page fault. */
+    {
+        struct minios_spawn_req sreq;
+        sreq.name = (const char *)0xDEADB000u;
+        sreq.argv = (const char **)0;
+        sreq.argc = 0;
+        sreq.console_id = -1;
+        sreq.pipe_in = -1;
+        sreq.pipe_out = -1;
+        sreq.flags = 0;
+        if (minios_spawn_ex(&sreq) != 0) {
+            fail("spawn_bad_name_ptr", 1, 0);
+            errs++;
+        }
+    }
+
     if (errs == 0) {
         log_str("K9PROBE_ALL_PASS\r\n");
         printf("K9PROBE_ALL_PASS\n");

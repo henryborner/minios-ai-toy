@@ -5955,11 +5955,28 @@ static void pipe_release_task(int slot) {
     tasks[slot].pipe_r_id = 0;
     tasks[slot].stdio_in_pipe = 0;
     tasks[slot].stdio_out_pipe = 0;
-    /* A task that created a pipe but died before binding it to a child left
-     * the slot and its 4 KiB page allocated for the rest of the boot. */
+    /* Reap pipes this task created and never handed on - otherwise the slot
+     * and its 4 KiB page leak for the rest of the boot.  A background
+     * pipeline's children may still be using one, though, so only free it
+     * when no live task holds either end; otherwise just forget the owner. */
     for (int id = 0; id < NPIPES; id++) {
-        if (pipes[id].used && pipes[id].owner_pid != 0u &&
-            pipes[id].owner_pid == tasks[slot].pid)
+        if (!pipes[id].used || pipes[id].owner_pid == 0u ||
+            pipes[id].owner_pid != tasks[slot].pid)
+            continue;
+        int held = 0;
+        for (int t = 1; t < task_cap; t++) {
+            if (t == slot || tasks[t].state == TASK_FREE ||
+                tasks[t].state == TASK_DONE)
+                continue;
+            if (tasks[t].pipe_r_id == (u8)(id + 1) ||
+                tasks[t].pipe_w_id == (u8)(id + 1)) {
+                held = 1;
+                break;
+            }
+        }
+        if (held)
+            pipes[id].owner_pid = 0u;
+        else
             pipe_free(id);
     }
 }
@@ -8947,9 +8964,13 @@ static void sys_spawn_ex(u32 arg, u32 frame) {
     int pid = 0;
     struct minios_spawn_req req;
     if (copy_from_user(&req, reqp, sizeof(req))) {
+        /* Every check on req.name's *contents* has to come after user_str_ok():
+         * name_is_py() reads the string, so testing it first let a Ring-3
+         * caller pass an unmapped name pointer straight into a kernel
+         * dereference - a Ring-0 page fault. */
         int valid = req.name && (req.flags & ~1u) == 0 && req.argc <= 32 &&
-                    (!name_is_py((const char *)req.name) || req.argc <= 30) &&
                     user_str_ok((u32)req.name, 256) &&
+                    (!name_is_py((const char *)req.name) || req.argc <= 30) &&
                     (req.argc == 0 ||
                      user_ptr_ok((u32)req.argv, req.argc * 4));
         for (u32 i = 0; valid && i < req.argc; i++) {
