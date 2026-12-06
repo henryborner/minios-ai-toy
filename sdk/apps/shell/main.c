@@ -2098,6 +2098,29 @@ static int parse_stage(const char *text, struct stage *st) {
 /* Single command & pipeline execution                                       */
 /* ------------------------------------------------------------------------- */
 
+#define SHELL_PIPE_WRITE_NB 5
+#define SHELL_PIPE_READ_NB  6
+
+static int shell_alloc_pipe(const int *used, int nused) {
+    for (int id = 0; id < 4; id++) {
+        int skip = 0;
+        for (int k = 0; k < nused; k++) {
+            if (used[k] == id) { skip = 1; break; }
+        }
+        if (skip) continue;
+        if (minios_pipe(MINIOS_PIPE_RESET, id, NULL, 0) == 0)
+            return id;
+    }
+    return -1;
+}
+
+static void shell_close_pipe_both(int id) {
+    if (id >= 0) {
+        (void)minios_pipe(MINIOS_PIPE_CLOSE_WRITE, id, NULL, 0);
+        (void)minios_pipe(MINIOS_PIPE_CLOSE_READ, id, NULL, 0);
+    }
+}
+
 static int run_single_external(struct stage *st, int bg) {
     struct resolved_exec rx;
     int r = resolve_external(st, &rx);
@@ -2120,6 +2143,8 @@ static int run_single_external(struct stage *st, int bg) {
     }
 
     int pin = -1, pout = -1;
+    int used_p[2] = { -1, -1 };
+    int nused_p = 0;
     FILE *fin = NULL, *fout = NULL;
     if (st->in_file) {
         fin = shell_fopen(st->in_file, "rb");
@@ -2127,30 +2152,88 @@ static int run_single_external(struct stage *st, int bg) {
             printf("shell: cannot open %s\n", st->in_file);
             return 1;
         }
-        pin = 0;
-        minios_pipe(MINIOS_PIPE_RESET, pin, NULL, 0);
+        pin = shell_alloc_pipe(used_p, nused_p);
+        if (pin < 0) {
+            fclose(fin);
+            printf("shell: no free kernel pipes\n");
+            return 1;
+        }
+        used_p[nused_p++] = pin;
     }
     if (st->out_file) {
         fout = shell_fopen(st->out_file, st->out_append ? "ab" : "wb");
         if (!fout) {
-            if (fin) fclose(fin);
+            if (fin) { fclose(fin); shell_close_pipe_both(pin); }
             printf("shell: cannot write %s\n", st->out_file);
             return 1;
         }
-        pout = (pin == 0) ? 1 : 0;
-        minios_pipe(MINIOS_PIPE_RESET, pout, NULL, 0);
+        pout = shell_alloc_pipe(used_p, nused_p);
+        if (pout < 0) {
+            fclose(fout);
+            if (fin) { fclose(fin); shell_close_pipe_both(pin); }
+            printf("shell: no free kernel pipes\n");
+            return 1;
+        }
+        used_p[nused_p++] = pout;
     }
 
     int pid = spawn_resolved(&rx, pin, pout, bg);
     if (pid <= 0) {
-        if (fin) { fclose(fin); minios_pipe(MINIOS_PIPE_CLOSE_WRITE, pin, NULL, 0); }
-        if (fout) { fclose(fout); minios_pipe(MINIOS_PIPE_CLOSE_READ, pout, NULL, 0); }
+        if (fin) { fclose(fin); shell_close_pipe_both(pin); }
+        if (fout) { fclose(fout); shell_close_pipe_both(pout); }
         printf("Exec failed: %s\n", rx.bin_name);
         fflush(stdout);
         return 126;
     }
 
-    if (fin) {
+    if (fin && fout) {
+        /* Interleave non-blocking writes to pin and reads from pout so
+         * simultaneous `< in > out` > 4 KiB never deadlocks. */
+        static uint8_t in_buf[512];
+        size_t in_off = 0, in_len = 0;
+        int in_done = 0, out_done = 0;
+        while (!in_done || !out_done) {
+            int progress = 0;
+            if (!in_done) {
+                if (in_off >= in_len) {
+                    in_len = fread(in_buf, 1, sizeof(in_buf), fin);
+                    in_off = 0;
+                    if (in_len == 0) {
+                        in_done = 1;
+                        (void)minios_pipe(MINIOS_PIPE_CLOSE_WRITE, pin, NULL, 0);
+                        progress = 1;
+                    }
+                }
+                if (!in_done && in_off < in_len) {
+                    int w = minios_pipe(SHELL_PIPE_WRITE_NB, pin, in_buf + in_off,
+                                        (uint32_t)(in_len - in_off));
+                    if (w < 0) {
+                        in_done = 1;
+                        (void)minios_pipe(MINIOS_PIPE_CLOSE_WRITE, pin, NULL, 0);
+                        progress = 1;
+                    } else if (w > 0) {
+                        in_off += (size_t)w;
+                        progress = 1;
+                    }
+                }
+            }
+            if (!out_done) {
+                int n = minios_pipe(SHELL_PIPE_READ_NB, pout, g_io_buf, sizeof(g_io_buf));
+                if (n < 0) {
+                    out_done = 1;
+                    progress = 1;
+                } else if (n > 0) {
+                    (void)fwrite(g_io_buf, 1, (size_t)n, fout);
+                    progress = 1;
+                }
+            }
+            if (!progress)
+                minios_sleep_ms(5u);
+        }
+        fclose(fin);
+        fclose(fout);
+        (void)minios_pipe(MINIOS_PIPE_CLOSE_READ, pout, NULL, 0);
+    } else if (fin) {
         size_t n;
         while ((n = fread(g_io_buf, 1, sizeof(g_io_buf), fin)) > 0) {
             size_t sent = 0;
@@ -2164,9 +2247,7 @@ static int run_single_external(struct stage *st, int bg) {
         }
         fclose(fin);
         minios_pipe(MINIOS_PIPE_CLOSE_WRITE, pin, NULL, 0);
-    }
-
-    if (fout) {
+    } else if (fout) {
         for (;;) {
             int n = minios_pipe(MINIOS_PIPE_READ, pout, g_io_buf, sizeof(g_io_buf));
             if (n <= 0)
@@ -2366,22 +2447,37 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
             printf("pipeline: cannot resolve %s\n", g_stages[1].argv[0]);
             return 127;
         }
-        minios_pipe(MINIOS_PIPE_RESET, 0, NULL, 0);
+        int used_p[2] = { -1, -1 };
+        int nused_p = 0;
+        int pin = shell_alloc_pipe(used_p, nused_p);
+        if (pin < 0) {
+            printf("pipeline: no free kernel pipes\n");
+            return 1;
+        }
+        used_p[nused_p++] = pin;
         int pout = -1;
         FILE *fout = NULL;
         if (g_stages[1].out_file) {
             fout = shell_fopen(g_stages[1].out_file, g_stages[1].out_append ? "ab" : "wb");
             if (!fout) {
+                shell_close_pipe_both(pin);
                 printf("shell: cannot write %s\n", g_stages[1].out_file);
                 return 1;
             }
-            pout = 1;
-            minios_pipe(MINIOS_PIPE_RESET, 1, NULL, 0);
+            pout = shell_alloc_pipe(used_p, nused_p);
+            if (pout < 0) {
+                fclose(fout);
+                shell_close_pipe_both(pin);
+                printf("pipeline: no free kernel pipes\n");
+                return 1;
+            }
+            used_p[nused_p++] = pout;
         }
         /* Spawn consumer FIRST so producer built-in never blocks on a full pipe. */
-        int pid = spawn_resolved(&rx, 0, pout, 0);
+        int pid = spawn_resolved(&rx, pin, pout, 0);
         if (pid <= 0) {
-            if (fout) fclose(fout);
+            shell_close_pipe_both(pin);
+            if (fout) { fclose(fout); shell_close_pipe_both(pout); }
             printf("pipeline: spawn failed for %s\n", rx.bin_name);
             return 126;
         }
@@ -2394,11 +2490,11 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
             if (isrc.fp) isrc.kind = SRC_FILE;
         }
         osink.kind = SINK_KPIPE;
-        osink.pipe_id = 0;
+        osink.pipe_id = pin;
         osink.is_tty = 0;
         (void)run_builtin(&g_stages[0], &isrc, &osink, depth);
         if (isrc.fp) fclose(isrc.fp);
-        minios_pipe(MINIOS_PIPE_CLOSE_WRITE, 0, NULL, 0);
+        minios_pipe(MINIOS_PIPE_CLOSE_WRITE, pin, NULL, 0);
 
         if (fout) {
             for (;;) {
@@ -2421,9 +2517,14 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
             printf("pipeline: cannot resolve %s\n", g_stages[0].argv[0]);
             return 127;
         }
-        minios_pipe(MINIOS_PIPE_RESET, 0, NULL, 0);
-        int pid = spawn_resolved(&rx, -1, 0, 0);
+        int pout = shell_alloc_pipe(NULL, 0);
+        if (pout < 0) {
+            printf("pipeline: no free kernel pipes\n");
+            return 1;
+        }
+        int pid = spawn_resolved(&rx, -1, pout, 0);
         if (pid <= 0) {
+            shell_close_pipe_both(pout);
             printf("pipeline: spawn failed for %s\n", rx.bin_name);
             return 126;
         }
@@ -2432,11 +2533,11 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
         memset(&isrc, 0, sizeof(isrc));
         memset(&osink, 0, sizeof(osink));
         isrc.kind = SRC_KPIPE;
-        isrc.pipe_id = 0;
+        isrc.pipe_id = pout;
         if (g_stages[1].out_file) {
             osink.fp = shell_fopen(g_stages[1].out_file, g_stages[1].out_append ? "ab" : "wb");
             if (!osink.fp) {
-                minios_pipe(MINIOS_PIPE_CLOSE_READ, 0, NULL, 0);
+                minios_pipe(MINIOS_PIPE_CLOSE_READ, pout, NULL, 0);
                 (void)minios_wait(pid, 0);
                 printf("shell: cannot write %s\n", g_stages[1].out_file);
                 return 1;
@@ -2453,7 +2554,7 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
         sink_flush(&osink);
         if (osink.kind == SINK_FILE && osink.fp)
             fclose(osink.fp);
-        minios_pipe(MINIOS_PIPE_CLOSE_READ, 0, NULL, 0);
+        minios_pipe(MINIOS_PIPE_CLOSE_READ, pout, NULL, 0);
         (void)minios_wait(pid, 0);
         return rc;
     }
@@ -2468,32 +2569,50 @@ static int run_pipeline(char *seg, int depth, struct out_sink *script_out) {
         }
     }
     int npipes = nstages - 1;
-    for (int i = 0; i < npipes; i++)
-        minios_pipe(MINIOS_PIPE_RESET, i, NULL, 0);
+    int pipe_ids[4] = { -1, -1, -1, -1 };
+    int nalloc = 0;
+    for (int i = 0; i < npipes; i++) {
+        int id = shell_alloc_pipe(pipe_ids, nalloc);
+        if (id < 0) {
+            for (int k = 0; k < nalloc; k++) shell_close_pipe_both(pipe_ids[k]);
+            printf("pipeline: no free kernel pipes\n");
+            return 1;
+        }
+        pipe_ids[nalloc++] = id;
+    }
 
     int out_pipe = -1;
     FILE *fout = NULL;
-    if (g_stages[nstages - 1].out_file && npipes < 4) {
+    if (g_stages[nstages - 1].out_file && nalloc < 4) {
         fout = shell_fopen(g_stages[nstages - 1].out_file,
                            g_stages[nstages - 1].out_append ? "ab" : "wb");
         if (!fout) {
+            for (int k = 0; k < nalloc; k++) shell_close_pipe_both(pipe_ids[k]);
             printf("shell: cannot write %s\n", g_stages[nstages - 1].out_file);
             return 1;
         }
-        out_pipe = npipes;
-        minios_pipe(MINIOS_PIPE_RESET, out_pipe, NULL, 0);
+        out_pipe = shell_alloc_pipe(pipe_ids, nalloc);
+        if (out_pipe < 0) {
+            fclose(fout);
+            for (int k = 0; k < nalloc; k++) shell_close_pipe_both(pipe_ids[k]);
+            printf("pipeline: no free kernel pipes\n");
+            return 1;
+        }
+        pipe_ids[nalloc++] = out_pipe;
     }
 
     int pids[STAGE_MAX];
     for (int i = 0; i < nstages; i++) {
-        int pin = (i > 0) ? (i - 1) : -1;
-        int pout = (i < nstages - 1) ? i : out_pipe;
+        int pin = (i > 0) ? pipe_ids[i - 1] : -1;
+        int pout = (i < nstages - 1) ? pipe_ids[i] : out_pipe;
         pids[i] = spawn_resolved(&rxs[i], pin, pout, 0);
         if (pids[i] <= 0) {
             printf("pipeline: spawn failed for %s\n", rxs[i].bin_name);
             for (int k = 0; k < i; k++)
                 if (pids[k] > 0)
                     (void)minios_kill(pids[k]);
+            for (int k = 0; k < nalloc; k++)
+                shell_close_pipe_both(pipe_ids[k]);
             if (fout) fclose(fout);
             return 126;
         }

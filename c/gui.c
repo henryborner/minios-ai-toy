@@ -3980,7 +3980,19 @@ int gui_canvas_config(const struct gui_canvas_cfg *cfg) {
     int id = canvas_active->win_id;
     struct window *w = &wins[id];
     mark_window(id);
-    w->flags = cfg->flags;
+    /* A Ring-3 app could otherwise pass GUI_CANVAS_DESKTOP and paint over the
+     * desktop layer; only the canvas that legitimately owns it may set it. */
+    u32 new_flags = cfg->flags;
+    if (new_flags & GUI_CANVAS_DESKTOP) {
+        for (int ci = 0; ci < canvas_live; ci++) {
+            if (ci != slot && canvases[ci].open &&
+                (wins[canvases[ci].win_id].flags & GUI_CANVAS_DESKTOP)) {
+                new_flags &= ~GUI_CANVAS_DESKTOP;
+                break;
+            }
+        }
+    }
+    w->flags = new_flags;
     w->min_w = (int)cfg->min_w;
     w->min_h = (int)cfg->min_h;
     if (w->flags & GUI_CANVAS_DESKTOP) {

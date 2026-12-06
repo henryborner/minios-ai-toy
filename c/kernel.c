@@ -4195,21 +4195,22 @@ static void task_yield(u32 frame) {
         sched_yield();
 }
 
+/* Sending a TCP RST writes the shared transmit buffer, so only do it when the
+ * net lock is ours; the connection slots are released either way. */
+static void task_release_io_owners(u32 pid) {
+    int net_locked = kernel_net_trylock();
+    net_tcp_release_owner(pid, net_locked);
+    if (net_locked)
+        kernel_net_unlock();
+    sb16_release_owner(pid);
+}
+
 static void task_exit(u32 status) {
     int me = current_task;
     int cid = tasks[me].console_id;
     adopt_children(me);
     pipe_release_task(me);
-    {
-        /* Sending the RST writes the shared transmit buffer, so only do it
-         * when this task can take the net lock; the slots are released
-         * either way. */
-        int net_locked = kernel_net_trylock();
-        net_tcp_release_owner(tasks[me].pid, net_locked);
-        if (net_locked)
-            kernel_net_unlock();
-    }
-    sb16_release_owner(tasks[me].pid);
+    task_release_io_owners(tasks[me].pid);
     tasks[me].exit_code = status;
     tasks[me].state = TASK_DONE;
     tasks[me].reap_pending = 1;
@@ -4724,6 +4725,9 @@ int task_kill_pid(u32 pid) {
     tasks[target].state = TASK_DONE;
     tasks[target].reap_pending = tasks[target].parent_pid != 0;
     tasks[target].frames_freed = 0;
+    /* The kill path used to skip this: a killed network task leaked its TCP
+     * slots and a killed audio task left SB16 DMA running. */
+    task_release_io_owners(tpid);
     wake_parent(target);
     task_free_frames(target);
     tasks[target].frames_freed = 1;
@@ -8689,7 +8693,7 @@ static void sys_pipe_call(u32 arg, u32 frame) {
     int id = (int)(a1 >> 8);
     int op = (int)(a1 & 0xFF);
     int r = -1;
-    if (op <= 4 && !pipe_may_use(id)) {
+    if (op >= 1 && op <= 6 && !pipe_may_use(id)) {
         task_set_errno(K_EBADF);
         SYS_RET(frame) = 0xFFFFFFFFu;
         return;
@@ -8737,6 +8741,25 @@ static void sys_pipe_call(u32 arg, u32 frame) {
             pipe_close_read(id);
         }
         r = 0;
+    } else if (op == 5) {
+        /* Non-blocking write for the shell's redirection pump: 0 when the
+         * pipe is full, -1 when the reader is gone.  Without this the pump
+         * treated the unsupported op as a broken pipe and closed the write
+         * end before writing anything. */
+        if (a3 <= 4096 && (!a3 || user_ptr_ok(a2, a3))) {
+            if (current_task > 0 && current_task < task_cap &&
+                id >= 0 && id < NPIPES)
+                tasks[current_task].pipe_w_id = (u8)(id + 1);
+            r = pipe_write(id, (const u8 *)a2, a3);
+        }
+    } else if (op == 6) {
+        /* Non-blocking read: 0 when empty, -1 at end of file. */
+        if (a3 <= 4096 && (!a3 || user_ptr_writable(a2, a3))) {
+            if (current_task > 0 && current_task < task_cap &&
+                id >= 0 && id < NPIPES)
+                tasks[current_task].pipe_r_id = (u8)(id + 1);
+            r = pipe_read(id, (u8 *)a2, a3);
+        }
     }
     SYS_RET(frame) = (u32)r;
 }
