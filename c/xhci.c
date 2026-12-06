@@ -521,7 +521,11 @@ static int xhci_msc_probe_scsi(void) {
         u32 blk_len = xhci_be32(p + 4u);
         if (blk_len != 512u)
             return 0;
-        xhci_msc.sectors = last_lba + 1u;
+        /* 0xFFFFFFFF + 1 wraps to zero, which would report a 0-sector disk as
+     * present.  Refuse capacities this 32-bit driver cannot address. */
+    if (last_lba >= 0xFFFFFFFFu)
+        return 0;
+    xhci_msc.sectors = last_lba + 1u;
     }
 
     /* Reject hybrid bootable ISO images (PVD "CD001" at byte offset 32768). */

@@ -3793,12 +3793,64 @@ static void canvas_rect(int x, int y, int w, int h, u32 color) {
     canvas_damage_rect(canvas_active, x0, y0, (int)(x1 - x0), (int)(y1 - y0));
 }
 
+/* (a * b) / d, exact, computed without any 64-bit compile-time helper.
+ *
+ * A freestanding kernel linked straight with lld has no libgcc/compiler-rt,
+ * so `long long` division becomes __divdi3 and `long long` shifts by a
+ * variable become __lshrdi3/__ashldi3 - all three fail to link.  The classic
+ * 32-bit form this replaced could also raise #DE from Ring 3 (numerator
+ * INT_MIN over a divisor of -1).  Here the multiply is a plain u64 product
+ * (no helper), and the division is restoring division done on 32-bit halves
+ * of the remainder and divisor, so every shift is a 32-bit shift. */
+static int muldiv_s64(long long a, long long b, long long d) {
+    union u64_split {
+        unsigned long long u;
+        struct { unsigned int lo, hi; } w; /* i386 is little-endian */
+    } num_s, den_s;
+    int neg = 0;
+    unsigned long long ua, ub, ud, num;
+    unsigned int n_hi, n_lo, d_hi, d_lo;
+    unsigned int r_hi = 0u, r_lo = 0u;
+    unsigned int q_hi = 0u, q_lo = 0u;
+
+    if (d == 0)
+        return 0;
+    ua = (a < 0) ? (neg ^= 1, (unsigned long long)(-a)) : (unsigned long long)a;
+    ub = (b < 0) ? (neg ^= 1, (unsigned long long)(-b)) : (unsigned long long)b;
+    ud = (d < 0) ? (neg ^= 1, (unsigned long long)(-d)) : (unsigned long long)d;
+
+    num = ua * ub;
+    num_s.u = num;
+    den_s.u = ud;
+    n_lo = num_s.w.lo; n_hi = num_s.w.hi;
+    d_lo = den_s.w.lo; d_hi = den_s.w.hi;
+
+    for (int i = 63; i >= 0; i--) {
+        unsigned int bit = (i >= 32) ? ((n_hi >> (unsigned int)(i - 32)) & 1u)
+                                     : ((n_lo >> (unsigned int)i) & 1u);
+        r_hi = (r_hi << 1) | (r_lo >> 31);
+        r_lo = (r_lo << 1) | bit;
+        if (r_hi > d_hi || (r_hi == d_hi && r_lo >= d_lo)) {
+            unsigned int borrow = (r_lo < d_lo) ? 1u : 0u;
+            r_lo = r_lo - d_lo;
+            r_hi = r_hi - d_hi - borrow;
+            if (i >= 32) q_hi |= (1u << (unsigned int)(i - 32));
+            else         q_lo |= (1u << (unsigned int)i);
+        }
+    }
+    (void)q_hi;
+    if (q_lo > 0x7FFFFFFFu)
+        q_lo = 0x7FFFFFFFu;
+    return neg ? -(int)q_lo : (int)q_lo;
+}
+
 static int canvas_line_clip(int *x0, int *y0, int *x1, int *y1) {
     enum { L = 1, R = 2, T = 4, B = 8 };
     int maxx = canvas_w - 1;
     int maxy = canvas_h - 1;
     if (maxx < 0 || maxy < 0)
         return 0;
+
     #define OUTCODE(px, py) \
         (((px) < 0) ? L : (((px) > maxx) ? R : 0)) | \
         (((py) < 0) ? T : (((py) > maxy) ? B : 0))
@@ -3813,16 +3865,24 @@ static int canvas_line_clip(int *x0, int *y0, int *x1, int *y1) {
         int nx, ny;
         if (c & T) {
             ny = 0;
-            nx = *x0 + ((*x1 - *x0) * (0 - *y0)) / (*y1 - *y0);
+            nx = *x0 + muldiv_s64((long long)*x1 - (long long)*x0,
+                                  -(long long)*y0,
+                                  (long long)*y1 - (long long)*y0);
         } else if (c & B) {
             ny = maxy;
-            nx = *x0 + ((*x1 - *x0) * (maxy - *y0)) / (*y1 - *y0);
+            nx = *x0 + muldiv_s64((long long)*x1 - (long long)*x0,
+                                  (long long)maxy - (long long)*y0,
+                                  (long long)*y1 - (long long)*y0);
         } else if (c & R) {
             nx = maxx;
-            ny = *y0 + ((*y1 - *y0) * (maxx - *x0)) / (*x1 - *x0);
+            ny = *y0 + muldiv_s64((long long)*y1 - (long long)*y0,
+                                  (long long)maxx - (long long)*x0,
+                                  (long long)*x1 - (long long)*x0);
         } else {
             nx = 0;
-            ny = *y0 + ((*y1 - *y0) * (0 - *x0)) / (*x1 - *x0);
+            ny = *y0 + muldiv_s64((long long)*y1 - (long long)*y0,
+                                  -(long long)*x0,
+                                  (long long)*x1 - (long long)*x0);
         }
         if (nx < 0) nx = 0;
         if (nx > maxx) nx = maxx;

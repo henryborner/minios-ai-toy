@@ -1996,7 +1996,14 @@ static int fs_load_file_to_locked(const char *name, u8 *dst, u32 max, u32 *out_s
 }
 
 static int fs_load_file_to_raw(const char *name, u8 *dst, u32 max, u32 *out_size) {
-    if (is_hd_path(name)) {
+    /* Resolve through the mount table like every other path since K10.  The
+     * old is_hd_path() test sent an unmounted letter such as H: down the
+     * floppy branch, where it failed with a misleading ENOENT instead of
+     * ENODEV. */
+    int mi = vfs_resolve_mount_index(name);
+    if (mi < 0)
+        return 0; /* unmounted letter: report failure, do not try the floppy */
+    if (mi >= 1) {
         if (!kernel_ata_lock())
             return 0;
         int r = fat32_load_file_to(name, dst, max, out_size);
@@ -2321,11 +2328,17 @@ void kernel_fdc_wake(void) {
 static kmutex_t k_fdc_mtx = KMUTEX_INIT;
 static kmutex_t k_ata_mtx = KMUTEX_INIT;
 static kmutex_t k_net_mtx = KMUTEX_INIT;
+/* Serialises the BIG_CODE_PHYS staging window.  KMUTEX_INIT like the others: a
+ * zeroed kmutex has owner == 0, so task 0 would look like it already held it
+ * and any other task would wait forever; it is in k_all_mutexes[] so a task
+ * dying while staging does not leave it held. */
+static kmutex_t k_mod_mtx = KMUTEX_INIT;
 
-static kmutex_t *const k_all_mutexes[3] = {
+static kmutex_t *k_all_mutexes[4] = {
     &k_fdc_mtx,
     &k_ata_mtx,
-    &k_net_mtx
+    &k_net_mtx,
+    &k_mod_mtx
 };
 
 static void kmutex_wake_waiter(kmutex_t *m) {
@@ -2448,7 +2461,6 @@ void kernel_ata_unlock(void) { kmutex_unlock(&k_ata_mtx); }
  * enabled (the disk drivers need them), so two tasks spawning at once would
  * otherwise load their images into the same buffer and launch from whichever
  * wrote last. */
-static kmutex_t k_mod_mtx;
 static int kernel_mod_lock(void) { return kmutex_lock(&k_mod_mtx); }
 static void kernel_mod_unlock(void) { kmutex_unlock(&k_mod_mtx); }
 
@@ -3618,7 +3630,11 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
     int sro = -1;
     u32 ro_hash = 0u;
     if (use_shared) {
-        u32 hn = (ro_size < image) ? ro_size : image;
+        /* Fingerprint the same span the copy below writes, so two modules
+         * cannot hash equal and then load different bytes. */
+        u32 hn = ro_pages * 0x1000u;
+        if (hn > image)
+            hn = image;
         ro_hash = 2166136261u;
         for (u32 i = 0; i < hn; i++) {
             ro_hash ^= src[i];
@@ -3990,12 +4006,17 @@ static void task_free_frames(int slot) {
         fs_snapshot_busy = 0;
     }
     kmutex_release_task_all(slot);
-    if (k_ata_mtx.owner < 0 && fat32_mounted() && tasks[slot].fds) {
+    /* Flush the dying task's dirty FAT32 descriptors.  This used to run only
+     * when k_ata_mtx happened to be free, so a task that exited while another
+     * one held the disk lock had its directory entries and cluster chain
+     * updates dropped on the floor.  Wait for the lock instead. */
+    if (fat32_mounted() && tasks[slot].fds && kernel_ata_lock()) {
         for (int f = 0; f < MAX_FDS; f++) {
             if (tasks[slot].fds[f].used && tasks[slot].fds[f].kind == 2 &&
                 tasks[slot].fds[f].fat.dirty)
                 (void)fat32_close(&tasks[slot].fds[f].fat);
         }
+        kernel_ata_unlock();
     }
     pipe_release_task(slot);
     if (tasks[slot].shared_ro >= 1 &&
@@ -4593,7 +4614,11 @@ int task_signal_pid(u32 pid, u8 sig) {
         tasks[t].waiting_pid = WAIT_NONE;
         tasks[t].wait_pipe = 0;
         tasks[t].wait_pipe_write = 0;
-        tasks[t].state = TASK_READY;
+        /* A stopped process stays stopped: Ctrl+C must not quietly resume
+         * something the user suspended.  The signal stays pending and is
+         * delivered when SIGCONT brings it back. */
+        if (tasks[t].state != TASK_STOPPED)
+            tasks[t].state = TASK_READY;
     }
     irq_restore_flags(flags);
     return 1;
@@ -8670,6 +8695,17 @@ static void sys_pipe_call(u32 arg, u32 frame) {
         return;
     }
     if (op == 0) {
+        /* Destroying is the creator's call.  pipe_may_use() also admits a
+         * child that was merely handed the pipe, and such a child freeing the
+         * page out from under its sibling is exactly what op 0 used to allow
+         * for everyone. */
+        if (current_task > 0 && current_task < task_cap && pipes[id].used &&
+            pipes[id].owner_pid != 0u &&
+            pipes[id].owner_pid != tasks[current_task].pid) {
+            task_set_errno(K_EBADF);
+            SYS_RET(frame) = 0xFFFFFFFFu;
+            return;
+        }
         r = pipe_reset(id);
     } else if (op == 1) {
         if (a3 <= 4096 && user_ptr_ok(a2, a3)) {
