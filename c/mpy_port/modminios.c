@@ -101,8 +101,8 @@ static mp_obj_t canvas_m_circle(size_t n_args, const mp_obj_t *args) {
     cmd.x = mp_obj_get_int(args[1]);
     cmd.y = mp_obj_get_int(args[2]);
     cmd.w = mp_obj_get_int(args[3]);
-    cmd.h = n_args > 4 ? mp_obj_get_int(args[4]) : 0;
-    cmd.color = n_args > 5 ? mp_obj_get_int(args[5]) : 0;
+    cmd.color = n_args > 4 ? mp_obj_get_int(args[4]) : 0;
+    cmd.h = n_args > 5 ? mp_obj_get_int(args[5]) : 0;
     canvas_cmd(&cmd);
     return mp_const_none;
 }

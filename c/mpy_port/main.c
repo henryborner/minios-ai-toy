@@ -11,6 +11,7 @@
 #include "py/mperrno.h"
 #include "py/stackctrl.h"
 #include "py/nlr.h"
+#include "py/objexcept.h"
 #include "py/mphal.h"
 #include "shared/runtime/pyexec.h"
 #include "shared/runtime/interrupt_char.h"
@@ -72,6 +73,29 @@ void gc_collect(void) {
     gc_collect_end();
 }
 
+static int handle_nlr_exc(void *ret_val) {
+    mp_obj_t exc = MP_OBJ_FROM_PTR(ret_val);
+    if (mp_obj_is_subclass_fast(MP_OBJ_FROM_PTR(((mp_obj_base_t *)ret_val)->type), MP_OBJ_FROM_PTR(&mp_type_SystemExit))) {
+        mp_obj_exception_t *e = MP_OBJ_TO_PTR(exc);
+        if (e->args && e->args->len > 0) {
+            mp_obj_t code = e->args->items[0];
+            if (code == mp_const_none) {
+                return 0;
+            }
+            mp_int_t v = 0;
+            if (mp_obj_get_int_maybe(code, &v)) {
+                return (int)v;
+            }
+            mp_obj_print(code, PRINT_STR);
+            mp_printf(&mp_plat_print, "\n");
+            return 1;
+        }
+        return repl_exit_code;
+    }
+    mp_obj_print_exception(&mp_plat_print, exc);
+    return 1;
+}
+
 static int exec_str(const char *src, mp_parse_input_kind_t kind, bool print_expr) {
     nlr_buf_t nlr;
     if (nlr_push(&nlr) == 0) {
@@ -87,12 +111,22 @@ static int exec_str(const char *src, mp_parse_input_kind_t kind, bool print_expr
         }
         return 0;
     } else {
-        mp_obj_t exc = MP_OBJ_FROM_PTR(nlr.ret_val);
-        if (mp_obj_is_subclass_fast(MP_OBJ_FROM_PTR(((mp_obj_base_t *)nlr.ret_val)->type), MP_OBJ_FROM_PTR(&mp_type_SystemExit))) {
-            return 0;
-        }
-        mp_obj_print_exception(&mp_plat_print, exc);
-        return 1;
+        return handle_nlr_exc(nlr.ret_val);
+    }
+}
+
+static int exec_file(const char *path) {
+    nlr_buf_t nlr;
+    if (nlr_push(&nlr) == 0) {
+        mp_lexer_t *lex = mp_lexer_new_from_file(qstr_from_str(path));
+        qstr source_name = lex->source_name;
+        mp_parse_tree_t parse_tree = mp_parse(lex, MP_PARSE_FILE_INPUT);
+        mp_obj_t module_fun = mp_compile(&parse_tree, source_name, false);
+        (void)mp_call_function_0(module_fun);
+        nlr_pop();
+        return 0;
+    } else {
+        return handle_nlr_exc(nlr.ret_val);
     }
 }
 
@@ -146,8 +180,7 @@ int mpy_main(int argc, char **argv) {
         for (int i = 1; i < argc; i++) {
             mp_obj_list_append(mp_sys_argv, mp_obj_new_str(argv[i], strlen(argv[i])));
         }
-        int r = pyexec_file(argv[1]);
-        status = (r == 1) ? 0 : 1;
+        status = exec_file(argv[1]);
     } else {
         mp_hal_stdout_tx_str("MiniOS Python: type exit(), quit(), or Ctrl-D to return to shell.\r\n");
         pyexec_friendly_repl();

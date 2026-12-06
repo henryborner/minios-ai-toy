@@ -40,8 +40,12 @@ uint64_t mp_hal_time_ns(void) {
 
 void mp_hal_delay_ms(mp_uint_t ms) {
     mp_uint_t start = mp_hal_ticks_ms();
-    while ((mp_uint_t)(mp_hal_ticks_ms() - start) < ms) {
-        mp_uint_t rem = ms - (mp_uint_t)(mp_hal_ticks_ms() - start);
+    for (;;) {
+        mp_uint_t elapsed = (mp_uint_t)(mp_hal_ticks_ms() - start);
+        if (elapsed >= ms) {
+            break;
+        }
+        mp_uint_t rem = ms - elapsed;
         uint32_t step = rem > 20 ? 20 : (uint32_t)rem;
         if (step > 0) {
             sys_sleep_ms(step);

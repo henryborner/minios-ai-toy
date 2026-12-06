@@ -33,61 +33,90 @@ char *strrchr(const char *s, int c) {
     return (char *)last;
 }
 
-unsigned long strtoul(const char *nptr, char **endptr, int base) {
+static int digit_val(unsigned char c) {
+    if (c >= '0' && c <= '9') return c - '0';
+    if (c >= 'a' && c <= 'z') return c - 'a' + 10;
+    if (c >= 'A' && c <= 'Z') return c - 'A' + 10;
+    return -1;
+}
+
+static unsigned long parse_ulong(const char *nptr, char **endptr, int base,
+                                 int *out_neg, int *out_ovf) {
     const char *s = nptr;
+    *out_neg = 0;
+    *out_ovf = 0;
+    if (base != 0 && (base < 2 || base > 36)) {
+        errno = EINVAL;
+        if (endptr) *endptr = (char *)nptr;
+        return 0;
+    }
     while (isspace((unsigned char)*s)) {
         s++;
     }
-    int neg = 0;
     if (*s == '-') {
-        neg = 1;
+        *out_neg = 1;
         s++;
     } else if (*s == '+') {
         s++;
     }
-    if ((base == 0 || base == 16) && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+    if ((base == 0 || base == 16) && s[0] == '0' &&
+        (s[1] == 'x' || s[1] == 'X') &&
+        digit_val((unsigned char)s[2]) >= 0 &&
+        digit_val((unsigned char)s[2]) < 16) {
         s += 2;
         base = 16;
     } else if (base == 0) {
         base = (s[0] == '0') ? 8 : 10;
     }
 
+    unsigned long ubase = (unsigned long)base;
+    unsigned long cutoff = ~0UL / ubase;
+    unsigned long cutlim = ~0UL % ubase;
     unsigned long acc = 0;
     int any = 0;
     for (;; s++) {
-        unsigned char c = (unsigned char)*s;
-        int d;
-        if (isdigit(c)) d = c - '0';
-        else if (isalpha(c)) d = tolower(c) - 'a' + 10;
-        else break;
-        if (d >= base) break;
+        int d = digit_val((unsigned char)*s);
+        if (d < 0 || d >= base) break;
         any = 1;
-        acc = acc * (unsigned long)base + (unsigned long)d;
+        if (*out_ovf || acc > cutoff || (acc == cutoff && (unsigned long)d > cutlim)) {
+            *out_ovf = 1;
+        } else {
+            acc = acc * ubase + (unsigned long)d;
+        }
     }
     if (endptr) {
         *endptr = (char *)(any ? s : nptr);
     }
-    return neg ? (unsigned long)(-(long)acc) : acc;
+    return acc;
+}
+
+unsigned long strtoul(const char *nptr, char **endptr, int base) {
+    int neg = 0, ovf = 0;
+    unsigned long acc = parse_ulong(nptr, endptr, base, &neg, &ovf);
+    if (ovf) {
+        errno = ERANGE;
+        return ~0UL;
+    }
+    return neg ? (0UL - acc) : acc;
 }
 
 long strtol(const char *nptr, char **endptr, int base) {
-    const char *s = nptr;
-    while (isspace((unsigned char)*s)) {
-        s++;
+    int neg = 0, ovf = 0;
+    unsigned long acc = parse_ulong(nptr, endptr, base, &neg, &ovf);
+    unsigned long max_pos = (~0UL) >> 1;
+    unsigned long max_neg = max_pos + 1UL;
+    if (neg) {
+        if (ovf || acc > max_neg) {
+            errno = ERANGE;
+            return (long)max_neg;
+        }
+        return (long)(0UL - acc);
     }
-    int neg = 0;
-    if (*s == '-') {
-        neg = 1;
-        s++;
-    } else if (*s == '+') {
-        s++;
+    if (ovf || acc > max_pos) {
+        errno = ERANGE;
+        return (long)max_pos;
     }
-    char *ep = NULL;
-    unsigned long v = strtoul(s, &ep, base);
-    if (endptr) {
-        *endptr = (ep == s) ? (char *)nptr : ep;
-    }
-    return neg ? -(long)v : (long)v;
+    return (long)acc;
 }
 
 int atoi(const char *s) {
@@ -197,7 +226,7 @@ int64_t __divdi3(int64_t a, int64_t b) {
     if (a < 0) { ua = -ua; neg ^= 1; }
     if (b < 0) { ub = -ub; neg ^= 1; }
     uint64_t uq = __udivmoddi4(ua, ub, NULL);
-    return neg ? -(int64_t)uq : (int64_t)uq;
+    return neg ? (int64_t)(0ull - uq) : (int64_t)uq;
 }
 
 int64_t __moddi3(int64_t a, int64_t b) {
@@ -208,7 +237,7 @@ int64_t __moddi3(int64_t a, int64_t b) {
     if (b < 0) { ub = -ub; }
     uint64_t ur = 0;
     (void)__udivmoddi4(ua, ub, &ur);
-    return neg ? -(int64_t)ur : (int64_t)ur;
+    return neg ? (int64_t)(0ull - ur) : (int64_t)ur;
 }
 
 double __floatundidf(uint64_t a) {

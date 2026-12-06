@@ -13,7 +13,7 @@
 #include "py/objtuple.h"
 #include "syscall.h"
 
-/* Preserve D:/... paths up to cap-1 bytes; keep C:/ and bare paths flat 15-char names. */
+/* Preserve D:..G:/... paths up to cap-1 bytes; keep C:/ and bare paths flat 15-char names. */
 static void normalize_name(const char *src, char *out, size_t cap) {
     size_t i = 0;
     if (!src || cap == 0) {
@@ -21,7 +21,8 @@ static void normalize_name(const char *src, char *out, size_t cap) {
             out[0] = '\0';
         return;
     }
-    if ((src[0] == 'D' || src[0] == 'd') && src[1] == ':') {
+    char drv = (char)toupper((unsigned char)src[0]);
+    if (drv >= 'D' && drv <= 'G' && src[1] == ':') {
         const char *p = src + 2;
         while (*p == '/' || *p == '\\') {
             p++;
@@ -30,7 +31,7 @@ static void normalize_name(const char *src, char *out, size_t cap) {
             out[0] = '\0';
             return;
         }
-        out[i++] = 'D';
+        out[i++] = drv;
         out[i++] = ':';
         out[i++] = '/';
         while (*p && i + 1 < cap) {
@@ -112,12 +113,30 @@ static mp_uint_t minios_file_write(mp_obj_t o_in, const void *buf, mp_uint_t siz
         *errcode = MP_EBADF;
         return MP_STREAM_ERROR;
     }
-    int n = sys_write(self->fd, buf, (uint32_t)size);
-    if (n < 0) {
-        *errcode = MP_ENOSPC;
-        return MP_STREAM_ERROR;
+    const uint8_t *src = (const uint8_t *)buf;
+    mp_uint_t total = 0;
+    while (total < size) {
+        uint32_t chunk = (uint32_t)(size - total);
+        if (chunk > 32768u) {
+            chunk = 32768u;
+        }
+        int n = sys_write(self->fd, src + total, chunk);
+        if (n < 0) {
+            if (total > 0) {
+                return total;
+            }
+            *errcode = MP_ENOSPC;
+            return MP_STREAM_ERROR;
+        }
+        if (n == 0) {
+            break;
+        }
+        total += (mp_uint_t)n;
+        if ((uint32_t)n < chunk) {
+            break;
+        }
     }
-    return (mp_uint_t)n;
+    return total;
 }
 
 static mp_uint_t minios_file_ioctl(mp_obj_t o_in, mp_uint_t request, uintptr_t arg, int *errcode) {
@@ -320,10 +339,13 @@ static mp_obj_t os_listdir(size_t n_args, const mp_obj_t *args) {
     }
     mp_obj_t list = mp_obj_new_list(0, NULL);
     struct minios_dirent de;
-    for (uint32_t idx = 0; idx < 512; idx++) {
+    for (uint32_t idx = 0; ; idx++) {
         int ok = path ? sys_readdir_path(path, idx, &de)
                       : sys_readdir_idx(idx, &de);
-        if (ok <= 0) {
+        if (ok < 0) {
+            mp_raise_OSError(MP_ENOENT);
+        }
+        if (ok == 0) {
             break;
         }
         size_t len = strnlen(de.name, sizeof(de.name));
