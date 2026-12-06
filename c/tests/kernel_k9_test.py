@@ -158,6 +158,16 @@ int main(void) {
         errs++;
     }
 
+    /* 9b. An out-of-range pipe id must be refused, not indexed: op 0 used to
+     * read pipes[id] from Ring 3 with an id the caller chose. */
+    /* minios_pipe is an inline in minios.h: it does not run through the libc
+     * wrapper that copies the kernel errno into errno, so ask the kernel. */
+    if (minios_pipe(MINIOS_PIPE_RESET, 99, NULL, 0) != -1 ||
+        minios_last_errno() != EBADF) {
+        fail("pipe_id_range", minios_last_errno(), EBADF);
+        errs++;
+    }
+
     if (errs == 0) {
         log_str("K9PROBE_ALL_PASS\r\n");
         printf("K9PROBE_ALL_PASS\n");

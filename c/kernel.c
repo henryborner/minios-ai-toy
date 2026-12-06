@@ -5825,6 +5825,7 @@ static void pipe_free(int id) {
     }
     pipes[id].head = pipes[id].tail = pipes[id].count = 0;
     pipes[id].open_w = pipes[id].open_r = 0;
+    pipes[id].owner_pid = 0u;
     pipes[id].used = 0;
     wake_pipe_tasks(id);
 }
@@ -5954,6 +5955,13 @@ static void pipe_release_task(int slot) {
     tasks[slot].pipe_r_id = 0;
     tasks[slot].stdio_in_pipe = 0;
     tasks[slot].stdio_out_pipe = 0;
+    /* A task that created a pipe but died before binding it to a child left
+     * the slot and its 4 KiB page allocated for the rest of the boot. */
+    for (int id = 0; id < NPIPES; id++) {
+        if (pipes[id].used && pipes[id].owner_pid != 0u &&
+            pipes[id].owner_pid == tasks[slot].pid)
+            pipe_free(id);
+    }
 }
 
 static int pipe_block_op(int id, int write, u8 *buf, u32 len) {
@@ -8367,7 +8375,7 @@ static void sys_spawn_args(u32 arg, u32 frame) {
     u32 argc = SYS_ARG3(frame);
     int pid = 0;
     if (user_str_ok(name, 256) && argc <= 32 &&
-        user_ptr_ok(argv, argc * 4))
+        (argc == 0 || user_ptr_ok(argv, argc * 4)))
         pid = task_spawn_args((const char *)name, argv, argc);
     SYS_RET(frame) = (u32)pid;
 }
@@ -8693,6 +8701,15 @@ static void sys_pipe_call(u32 arg, u32 frame) {
     int id = (int)(a1 >> 8);
     int op = (int)(a1 & 0xFF);
     int r = -1;
+    /* A single bounds check for every op.  op 0 used to rely on
+     * pipe_may_use() for this, so once that test was narrowed to ops 1..6 the
+     * `pipes[id].used` below became a Ring-0 read at an offset the caller
+     * chooses (`id` is a1 >> 8). */
+    if (id < 0 || id >= NPIPES) {
+        task_set_errno(K_EBADF);
+        SYS_RET(frame) = 0xFFFFFFFFu;
+        return;
+    }
     if (op >= 1 && op <= 6 && !pipe_may_use(id)) {
         task_set_errno(K_EBADF);
         SYS_RET(frame) = 0xFFFFFFFFu;
@@ -8931,6 +8948,7 @@ static void sys_spawn_ex(u32 arg, u32 frame) {
     struct minios_spawn_req req;
     if (copy_from_user(&req, reqp, sizeof(req))) {
         int valid = req.name && (req.flags & ~1u) == 0 && req.argc <= 32 &&
+                    (!name_is_py((const char *)req.name) || req.argc <= 30) &&
                     user_str_ok((u32)req.name, 256) &&
                     (req.argc == 0 ||
                      user_ptr_ok((u32)req.argv, req.argc * 4));
