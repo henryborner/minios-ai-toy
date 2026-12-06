@@ -296,29 +296,46 @@ static u32 build_e820_from_uefi(const u8 *mmap_buf, u64 mmap_size, u64 desc_size
             out[count].type = type;
             out[count].ext = 0u;
             count++;
-        } else if (type == 1u) {
-            /* If table is full, replace a small non-usable entry so usable RAM is never lost. */
-            for (u32 k = 0; k < count; k++) {
-                if (out[k].type != 1u) {
-                    out[k].base = base;
-                    out[k].length = len;
-                    out[k].type = 1u;
-                    out[k].ext = 0u;
-                    break;
-                }
-            }
         }
+        /* If the table is full the entry is dropped.  Overwriting a
+         * non-usable entry to keep the RAM (which this used to do) is worse:
+         * the kernel then has no record of a Reserved/ACPI/MMIO range and may
+         * hand those pages to the frame allocator.  Losing some usable RAM
+         * only costs memory. */
     }
     return count;
 }
 
+/* Ranges the copy destination must never overlap: the kernel and package
+ * buffers, the MINIFS source itself (when it is not used in place) and the
+ * trampoline page.  Firmware usually reports them as loader/boot-services
+ * memory, which uefi_type_to_e820() does not call usable - but a firmware that
+ * does call them usable would otherwise let the copy land on its own source. */
+struct avoid_range {
+    u32 base;
+    u32 len;
+};
+
+static int overlaps_avoid(u64 start, u64 len, const struct avoid_range *av, int n) {
+    u64 end = start + len;
+    for (int i = 0; i < n; i++) {
+        u64 a = av[i].base;
+        u64 b = a + av[i].len;
+        if (av[i].len && start < b && a < end)
+            return 1;
+    }
+    return 0;
+}
+
 static u32 choose_mram_dst(const struct e820_entry *e820, u32 count,
-                           u32 minifs_src, u32 minifs_len) {
+                           u32 minifs_src, u32 minifs_len,
+                           const struct avoid_range *av, int nav) {
     /* Fast path: if UEFI already placed MINIFS.BIN in safe RAM >= 16 MiB & < 1 GiB,
      * use it in-place with zero copy! */
     if (minifs_src >= 0x01000000u &&
         (u64)minifs_src + (u64)minifs_len <= 0x40000000ULL &&
-        (minifs_src & 0xFFFu) == 0u)
+        (minifs_src & 0xFFFu) == 0u &&
+        !overlaps_avoid(minifs_src, minifs_len, av, nav))
         return minifs_src;
 
     u32 need = (minifs_len + 4095u) & ~4095u;
@@ -334,7 +351,8 @@ static u32 choose_mram_dst(const struct e820_entry *e820, u32 count,
             if (start < min_base)
                 start = min_base;
             start = (start + 4095ULL) & ~4095ULL;
-            if (start < end && end - start >= (u64)need)
+            if (start < end && end - start >= (u64)need &&
+                !overlaps_avoid(start, need, av, nav))
                 return (u32)start;
         }
     }
@@ -467,7 +485,14 @@ EFI_STATUS EFIAPI efi_main(EFI_HANDLE ImageHandle, EFI_SYSTEM_TABLE *SystemTable
     /* 7. Write "VBE2" handoff at 0x0500 and "MRAM" handoff at 0x1820. */
     byte_copy((void *)0x00000500ULL, &v2, sizeof(v2));
 
-    u32 minifs_dst = choose_mram_dst(e820_dst, e820_n, minifs_src, minifs_len);
+    struct avoid_range avoid[4];
+    int nav = 0;
+    avoid[nav].base = kernel_src; avoid[nav].len = kernel_len; nav++;
+    avoid[nav].base = pack_src;   avoid[nav].len = pack_len;   nav++;
+    avoid[nav].base = minifs_src; avoid[nav].len = minifs_len; nav++;
+    avoid[nav].base = (u32)tramp_addr; avoid[nav].len = 0x1000u; nav++;
+    u32 minifs_dst = choose_mram_dst(e820_dst, e820_n, minifs_src, minifs_len,
+                                     avoid, nav);
     volatile struct mram_handoff *mram = (volatile struct mram_handoff *)0x00001820ULL;
     mram->magic[0]  = 'M';
     mram->magic[1]  = 'R';
