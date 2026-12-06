@@ -51,6 +51,9 @@ typedef unsigned long long u64;
 
 #define PIS_TFES   (1u << 30)
 
+#define TFD_ERR    (1u << 0)
+#define TFD_BSY    (1u << 7)
+
 #define SATA_SIG_ATA 0x00000101u
 
 /* ATA commands issued via Register H2D FIS (0x27) */
@@ -122,8 +125,19 @@ static int ahci_start_port(volatile u32 *p) {
     return 1;
 }
 
+static void ahci_recover_port(volatile u32 *p) {
+    ahci_stop_port(p);
+    p[P_SERR] = p[P_SERR];
+    p[P_IS] = p[P_IS];
+    ahci_start_port(p);
+}
+
 static int ahci_exec_port(volatile u32 *p, u8 ata_cmd, u32 lba,
                           int is_write, u32 data_len) {
+    if ((p[P_CI] & 1u) != 0u) {
+        ahci_recover_port(p);
+        return 0;
+    }
     /* Wait for port Task File not busy (BSY=0x80, DRQ=0x08). */
     unsigned long long dl = kernel_uptime_us() + AHCI_WAIT_US;
     for (u32 i = 0; i < 400000000u; i++) {
@@ -180,25 +194,41 @@ static int ahci_exec_port(volatile u32 *p, u8 ata_cmd, u32 lba,
     unsigned long long t0 = kernel_uptime_us();
     for (u32 spin = 0; spin < 400000000u; spin++) {
         u32 is = p[P_IS];
-        if (is & PIS_TFES) {
+        if (is & 0x78000000u) {
             p[P_IS] = is;
+            ahci_recover_port(p);
             return 0;
         }
         if (!(p[P_CI] & 1u))
             break;
-        if ((spin & 0x3FFFu) == 0u && (kernel_uptime_us() - t0) > 3000000ull)
+        if ((spin & 0x3FFFu) == 0u && (kernel_uptime_us() - t0) > 3000000ull) {
+            ahci_recover_port(p);
             return 0;
+        }
     }
-    if (p[P_CI] & 1u)
+    if (p[P_CI] & 1u) {
+        ahci_recover_port(p);
         return 0;
-    if (p[P_IS] & PIS_TFES)
+    }
+    if (p[P_IS] & 0x78000000u) {
+        ahci_recover_port(p);
         return 0;
-    if (p[P_TFD] & 0x81u) /* BSY or ERR */
+    }
+    if (p[P_TFD] & (TFD_ERR | TFD_BSY)) {
+        ahci_recover_port(p);
+        return 0;
+    }
+    if (data_len > 0u && hdr[1] != data_len)
         return 0;
     return 1;
 }
 
-static void ahci_parse_identify(const u16 *id, u32 *out_sectors, char *out_model) {
+static int ahci_parse_identify(const u16 *id, u32 *out_sectors, char *out_model) {
+    if ((id[106] & 0xC000u) == 0x4000u && (id[106] & (1u << 12)) != 0u) {
+        u32 words_per_lsec = (u32)id[117] | ((u32)id[118] << 16);
+        if (words_per_lsec > 256u)
+            return 0;
+    }
     u64 lba48 = 0ULL;
     if (id[83] & (1u << 10)) {
         lba48 = (u64)id[100]
@@ -224,6 +254,7 @@ static void ahci_parse_identify(const u16 *id, u32 *out_sectors, char *out_model
     while (k > 0 && out_model[k - 1] == ' ')
         k--;
     out_model[k] = 0;
+    return 1;
 }
 
 static int ahci_looks_like_hybrid_iso(const u8 *mbr) {
@@ -270,17 +301,22 @@ static int ahci_probe_port(u32 port_idx, u32 *out_sectors, char *out_model, int 
     ahci_memcpy(id, ahci_dma_virt + OFF_DATA, 512u);
     u32 secs = 0;
     char model[44];
-    ahci_parse_identify(id, &secs, model);
+    if (!ahci_parse_identify(id, &secs, model)) {
+        (void)ahci_stop_port(p);
+        return 0;
+    }
     if (secs == 0u) {
         (void)ahci_stop_port(p);
         return 0;
     }
 
     *is_iso = 0;
-    if (ahci_exec_port(p, ATA_CMD_READ_DMA_EXT, 0u, 0, 512u)) {
-        if (ahci_looks_like_hybrid_iso(ahci_dma_virt + OFF_DATA))
-            *is_iso = 1;
+    if (!ahci_exec_port(p, ATA_CMD_READ_DMA_EXT, 0u, 0, 512u)) {
+        (void)ahci_stop_port(p);
+        return 0;
     }
+    if (ahci_looks_like_hybrid_iso(ahci_dma_virt + OFF_DATA))
+        *is_iso = 1;
 
     *out_sectors = secs;
     for (int i = 0; i < 44; i++)

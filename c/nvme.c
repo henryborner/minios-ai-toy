@@ -214,7 +214,7 @@ static int nvme_submit_wait(struct nvme_queue *q, u8 opcode, u32 nsid,
                 q->cq_phase ^= 1u;
             nvme_ring_cq_db(q->qid, q->cq_head);
 
-            if (status != 0u || done_cid != cid) {
+            if (status != 0u) {
                 /* Diagnostic only: an error completion is a different failure
                  * from the timeout below, and saying which one it was is the
                  * difference between a driver bug and a slow host. */
@@ -237,6 +237,13 @@ static int nvme_submit_wait(struct nvme_queue *q, u8 opcode, u32 nsid,
                 m[n++] = '\n';
                 m[n] = 0;
                 serial_puts(m);
+                return 0;
+            }
+            if (done_cid != cid) {
+                /* A CQE for another command means the queue is
+                 * desynchronized; fault the controller instead of
+                 * handing out bogus data to later I/O. */
+                (void)nvme_fault();
                 return 0;
             }
             return 1;
@@ -293,6 +300,9 @@ static int nvme_rw_block(u8 opcode, u32 lba_lo) {
 }
 
 static int nvme_probe_controller(const struct pci_dev *dev) {
+    /* A fault latch left over from a previous controller must not poison
+     * this probe. */
+    nvme_faulted = 0u;
     int is_io = 0;
     u64 bar0 = pci_read_bar(dev, 0, &is_io);
     if (is_io || bar0 == 0ULL)
@@ -365,19 +375,19 @@ static int nvme_probe_controller(const struct pci_dev *dev) {
                  NVME_CC_AMS_RR | NVME_CC_IOSQES_64 | NVME_CC_IOCQES_16;
     nvme_wr32(NVME_REG_CC, cc_new);
     if (!nvme_wait_rdy(1, rdy_ticks))
-        return 0;
+        goto fail_disable;
 
     /* 4. Admin Identify Controller (CNS = 1). */
     nvme_memzero(nvme_dma_virt + OFF_DATA, 4096u);
     if (!nvme_submit(&nvme_adm_q, NVME_ADM_IDENTIFY, 0u,
                      nvme_dma_phys + OFF_DATA, 1u /* CNS=1 */, 0u, 0u))
-        return 0;
+        goto fail_disable;
 
     char model[44];
     nvme_parse_model(nvme_dma_virt + OFF_DATA, model);
     u32 nn = *(const u32 *)(nvme_dma_virt + OFF_DATA + 516u);
     if (nn == 0u)
-        return 0;
+        goto fail_disable;
     if (nn > 8u)
         nn = 8u;
 
@@ -399,7 +409,12 @@ static int nvme_probe_controller(const struct pci_dev *dev) {
             continue;
 
         u8 flbas = nvme_dma_virt[OFF_DATA + 26u] & 0x0Fu;
+        u8 nlbaf = nvme_dma_virt[OFF_DATA + 25u];
+        if (flbas > nlbaf)
+            continue;
         u32 lbaf = *(const u32 *)(nvme_dma_virt + OFF_DATA + 128u + (u32)flbas * 4u);
+        if ((lbaf & 0xFFFFu) != 0u) /* non-zero metadata size unsupported */
+            continue;
         u32 lbads = (lbaf >> 16) & 0xFFu;
         if (lbads != 9u && lbads != 12u)
             continue;
@@ -423,7 +438,7 @@ static int nvme_probe_controller(const struct pci_dev *dev) {
     }
 
     if (found_nsid == 0u)
-        return 0;
+        goto fail_disable;
 
     /* 6. Set Features: Number of Queues (FID=0x07, request 1 SQ + 1 CQ). */
     (void)nvme_submit(&nvme_adm_q, NVME_ADM_SET_FEATURES, 0u,
@@ -433,10 +448,10 @@ static int nvme_probe_controller(const struct pci_dev *dev) {
     u32 q_cdw10 = ((NVME_Q_DEPTH - 1u) << 16) | 1u;
     if (!nvme_submit(&nvme_adm_q, NVME_ADM_CREATE_CQ, 0u,
                      nvme_io_q.cq_phys, q_cdw10, 1u /* PC=1 */, 0u))
-        return 0;
+        goto fail_disable;
     if (!nvme_submit(&nvme_adm_q, NVME_ADM_CREATE_SQ, 0u,
                      nvme_io_q.sq_phys, q_cdw10, (1u << 16) | 1u /* CQID=1, PC=1 */, 0u))
-        return 0;
+        goto fail_disable;
 
     nvme_dev.present = 1u;
     nvme_dev.sectors = found_sectors_512;
@@ -456,6 +471,13 @@ static int nvme_probe_controller(const struct pci_dev *dev) {
     serial_puts(nvme_dev.model);
     serial_puts("\r\n");
     return 1;
+
+fail_disable:
+    /* Leave no controller running with live ASQ/ACQ pointers into our DMA
+     * pages, so a later probe or reset starts from a clean state. */
+    nvme_wr32(NVME_REG_CC, 0u);
+    (void)nvme_wait_rdy(0u, rdy_ticks);
+    return 0;
 }
 
 int nvme_init(void) {

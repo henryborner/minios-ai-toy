@@ -49,6 +49,8 @@ static struct fat32_state *cur_vol = &f32_vols[0];
 #define F32_EINVAL  22
 #define F32_ENOSPC  28
 
+#define FAT_ERR 0xFFFFFFFFu
+
 static int f32_errno;
 
 int fat32_last_errno(void) {
@@ -232,18 +234,21 @@ static u32 clus_to_lba(u32 c) {
 static u32 fat_get(u32 clus) {
     if (!fat_valid_clus(clus))
         return 0x0FFFFFFFu;
-    u32 off = clus * 4u;
-    const u8 *s = sec_read(f32.fat_lba + (off >> 9));
-    if (!s)
-        return 0x0FFFFFFFu;
-    return rd32(s + (off & 511u)) & 0x0FFFFFFFu;
+    u32 sec_idx = clus >> 7;
+    u32 in_sec = (clus & 127u) << 2;
+    const u8 *s = sec_read(f32.fat_lba + sec_idx);
+    if (!s) {
+        f32_errno = F32_EIO;
+        return FAT_ERR;
+    }
+    return rd32(s + in_sec) & 0x0FFFFFFFu;
 }
 
 static int fat_set(u32 clus, u32 val) {
     if (!fat_valid_clus(clus))
         return 0;
-    u32 sec_idx = (clus * 4u) >> 9;
-    u32 in_sec = (clus * 4u) & 511u;
+    u32 sec_idx = clus >> 7;
+    u32 in_sec = (clus & 127u) << 2;
     for (u32 f = 0; f < f32.nfats; f++) {
         u8 *s = sec_read(f32.fat_lba + f * f32.fat_sz + sec_idx);
         if (!s)
@@ -260,7 +265,10 @@ static u32 fat_alloc(u32 prev_clus) {
     u32 hint = fat_valid_clus(f32.next_free) ? f32.next_free : 2u;
     for (u32 i = 0; i < f32.total_clus; i++) {
         u32 c = 2u + ((hint - 2u + i) % f32.total_clus);
-        if (fat_get(c) == 0u) {
+        u32 fe = fat_get(c);
+        if (fe == FAT_ERR)
+            return 0u;
+        if (fe == 0u) {
             if (!fat_set(c, 0x0FFFFFFFu))
                 return 0u;
             if (fat_valid_clus(prev_clus)) {
@@ -276,6 +284,8 @@ static u32 fat_alloc(u32 prev_clus) {
             return c;
         }
     }
+    if (f32.free_clus == 0u)
+        f32_errno = F32_ENOSPC;
     return 0u;
 }
 
@@ -284,6 +294,10 @@ static int fat_free_chain(u32 start) {
     u32 steps = 0u;
     while (fat_valid_clus(c) && steps < f32.total_clus) {
         u32 nxt = fat_get(c);
+        if (nxt == FAT_ERR)
+            return 0;
+        if (nxt == 0u)
+            break;
         if (!fat_set(c, 0u))
             return 0;
         if (f32.free_clus != 0xFFFFFFFFu && f32.free_clus < f32.total_clus)
@@ -292,7 +306,7 @@ static int fat_free_chain(u32 start) {
             f32.next_free = c;
         f32.fsinfo_dirty = 1u;
         steps++;
-        if (nxt >= 0x0FFFFFF8u || nxt == 0u)
+        if (nxt >= 0x0FFFFFF8u)
             break;
         c = nxt;
     }
@@ -374,7 +388,7 @@ static int valid_lfn_name(const char *comp) {
     int only_dots_spaces = 1;
     for (u32 i = 0u; i < n; i++) {
         u8 c = (u8)comp[i];
-        if (c < 0x20u || c == 0x7Fu)
+        if (c < 0x20u || c == 0x7Fu || c >= 0x80u)
             return 0;
         for (int j = 0; bad[j]; j++) {
             if ((char)c == bad[j])
@@ -480,6 +494,10 @@ static int dir_short83_exists(u32 dir_clus, const u8 name11[11]) {
             }
         }
         c = fat_get(c);
+        if (c == FAT_ERR) {
+            f32_errno = F32_EIO;
+            return 0;
+        }
         steps++;
     }
     return 0;
@@ -611,7 +629,8 @@ static int try_mount_vbr(u32 lba) {
     if (tot32 <= data_off || tot32 > f32.disk_secs || lba > f32.disk_secs - tot32)
         return 0;
     u32 total_clus = (tot32 - data_off) / (u32)spc;
-    if (total_clus < 16u || fat32 * 128u < total_clus + 2u)
+    if (total_clus < 16u || total_clus > 0x0FFFFFF5u ||
+        fat32 * 128u < total_clus + 2u)
         return 0;
     if (root_clus < 2u || root_clus >= total_clus + 2u)
         return 0;
@@ -651,7 +670,13 @@ static int try_mount_vbr(u32 lba) {
         u32 fc = 0u;
         u32 nf = 0u;
         for (u32 c = 2u; c < f32.total_clus + 2u; c++) {
-            if (fat_get(c) == 0u) {
+            u32 nxt = fat_get(c);
+            if (nxt == FAT_ERR) {
+                f32_errno = F32_EIO;
+                f32.mounted = 0u;
+                return 0;
+            }
+            if (nxt == 0u) {
                 fc++;
                 if (!nf)
                     nf = c;
@@ -1005,6 +1030,10 @@ static int dir_delete_slot(u32 dir_clus, u32 target_lba, u16 target_off,
             }
         }
         c = fat_get(c);
+        if (c == FAT_ERR) {
+            f32_errno = F32_EIO;
+            return 0;
+        }
         steps++;
     }
     if (!found)
@@ -1065,6 +1094,10 @@ static int dir_alloc_slots(u32 dir_clus, u32 count, u32 out_lba[21],
         }
         last = c;
         u32 nxt = fat_get(c);
+        if (nxt == FAT_ERR) {
+            f32_errno = F32_EIO;
+            return 0;
+        }
         steps++;
         if (!fat_valid_clus(nxt)) {
             if (steps * f32.clus_bytes >= 65536u * 32u)
@@ -1074,8 +1107,11 @@ static int dir_alloc_slots(u32 dir_clus, u32 count, u32 out_lba[21],
                 return 0;
             u32 nb = clus_to_lba(nc);
             for (u32 s = 0; s < f32.spc; s++) {
-                if (!sec_write_zero(nb + s))
+                if (!sec_write_zero(nb + s)) {
+                    (void)fat_set(last, 0x0FFFFFFFu);
+                    (void)fat_free_chain(nc);
                     return 0;
+                }
             }
             c = nc;
         } else {
@@ -1173,6 +1209,10 @@ static int dir_is_empty(u32 dir_clus) {
             }
         }
         c = fat_get(c);
+        if (c == FAT_ERR) {
+            f32_errno = F32_EIO;
+            return 0;
+        }
         steps++;
     }
     return 1;
@@ -1255,6 +1295,8 @@ static int resolve_path_ex(const char *path, struct dir_loc *out,
     int got;
     while ((got = next_comp(&p, s_comp)) > 0) {
         if (s_comp[0] == '.' && s_comp[1] == 0) {
+            if (!out->is_dir)
+                return 0;
             have_name = 0;
             continue;
         }
@@ -1409,8 +1451,13 @@ static u32 file_clus_at(struct fat32_file *f, u32 target_idx, int alloc_missing)
         c = f->cur_clus;
         idx = f->cur_clus_idx;
     }
-    while (idx < target_idx) {
+    u32 steps = 0u;
+    while (idx < target_idx && steps < f32.total_clus) {
         u32 nxt = fat_get(c);
+        if (nxt == FAT_ERR) {
+            f32_errno = F32_EIO;
+            return 0u;
+        }
         if (!fat_valid_clus(nxt)) {
             if (!alloc_missing)
                 return 0u;
@@ -1420,6 +1467,11 @@ static u32 file_clus_at(struct fat32_file *f, u32 target_idx, int alloc_missing)
         }
         c = nxt;
         idx++;
+        steps++;
+    }
+    if (idx < target_idx) {
+        f32_errno = F32_EIO;
+        return 0u;
     }
     f->cur_clus = c;
     f->cur_clus_idx = idx;
@@ -1469,15 +1521,18 @@ int fat32_open(const char *path, unsigned int flags, struct fat32_file *out) {
         out->append = (flags & FAT32_O_APPEND) ? 1u : 0u;
 
         if ((flags & FAT32_O_TRUNC) && out->writable) {
-            if (out->first_clus >= 2u)
-                (void)fat_free_chain(out->first_clus);
+            u32 old_clus = out->first_clus;
             out->first_clus = 0u;
             out->cur_clus = 0u;
             out->cur_clus_idx = 0u;
             out->size = 0u;
             out->dirty = 1u;
-            if (!sync_dirent(out))
+            if (!sync_dirent(out)) {
+                out->first_clus = old_clus;
                 return -1;
+            }
+            if (old_clus >= 2u)
+                (void)fat_free_chain(old_clus);
         }
         return 0;
     }
@@ -1534,8 +1589,11 @@ int fat32_read(struct fat32_file *f, unsigned char *buf, unsigned int len) {
     while (done < rem) {
         u32 clus_idx = f->offset / f32.clus_bytes;
         u32 clus = file_clus_at(f, clus_idx, 0);
-        if (!fat_valid_clus(clus))
+        if (!fat_valid_clus(clus)) {
+            if (f32_errno == F32_EIO)
+                return done ? (int)done : -1;
             break;
+        }
         u32 in_clus = f->offset % f32.clus_bytes;
         u32 sec_in_clus = in_clus >> 9;
         u32 in_sec = in_clus & 511u;
@@ -1583,6 +1641,10 @@ int fat32_write(struct fat32_file *f, const unsigned char *buf, unsigned int len
         f->offset = f->size;
     if (len == 0u)
         return 0;
+    if (len > 0xFFFFFFFFu - f->offset)
+        len = 0xFFFFFFFFu - f->offset;
+    if (len == 0u)
+        return 0;
 
     u32 prev_first = f->first_clus;
     u32 prev_size = f->size;
@@ -1602,9 +1664,11 @@ int fat32_write(struct fat32_file *f, const unsigned char *buf, unsigned int len
             u32 nsec = (rem_secs < left_in_clus) ? rem_secs : left_in_clus;
             if (nsec > 8u)
                 nsec = 8u;
-            (void)sec_sync_range(lba, nsec, 1);
+            if (!sec_sync_range(lba, nsec, 0))
+                break;
             if (!blk_dev_write_sectors(f32.blk_idx, lba, nsec, buf + done))
                 break;
+            (void)sec_sync_range(lba, nsec, 1);
             u32 bytes = nsec << 9;
             f->offset += bytes;
             done += bytes;
@@ -1639,14 +1703,19 @@ int fat32_write(struct fat32_file *f, const unsigned char *buf, unsigned int len
         }
         return (int)done;
     }
+    if (done == 0u && prev_first == 0u && f->first_clus != 0u) {
+        (void)fat_free_chain(f->first_clus);
+        f->first_clus = 0u;
+        f->cur_clus = 0u;
+        f->cur_clus_idx = 0u;
+    }
     return -1;
 }
 
 int fat32_seek(struct fat32_file *f, int offset, int whence) {
-    if (!f || f->vol >= FAT32_MAX_VOLS)
-        return -1;
-    cur_vol = &f32_vols[f->vol];
     if (!f)
+        return -1;
+    if (f->vol >= FAT32_MAX_VOLS)
         return -1;
     int base = 0;
     if (whence == 0)
@@ -1665,11 +1734,11 @@ int fat32_seek(struct fat32_file *f, int offset, int whence) {
 }
 
 int fat32_close(struct fat32_file *f) {
-    if (!f || f->vol >= FAT32_MAX_VOLS)
-        return 0;
-    cur_vol = &f32_vols[f->vol];
     if (!f)
         return -1;
+    if (f->vol >= FAT32_MAX_VOLS)
+        return 0;
+    cur_vol = &f32_vols[f->vol];
     if (f->dirty && f32.mounted) {
         if (!sync_dirent(f))
             return -1;
@@ -1689,10 +1758,13 @@ int fat32_unlink(const char *path) {
     if (select_vol_for_path(path) < 0)
         return -1;
     struct dir_loc loc;
-    if (!resolve_path(path, &loc) || loc.is_root || loc.is_dir ||
-        loc.dir_lba == 0u) {
+    if (!resolve_path(path, &loc) || loc.is_root || loc.dir_lba == 0u) {
         if (!f32_errno)
             f32_errno = F32_ENOENT;
+        return -1;
+    }
+    if (loc.is_dir) {
+        f32_errno = F32_EISDIR;
         return -1;
     }
 
@@ -1702,12 +1774,12 @@ int fat32_unlink(const char *path) {
     u8 name11[11];
     copy_bytes(name11, sec + loc.dir_off, 11u);
 
+    if (!dir_delete_slot(loc.parent_clus, loc.dir_lba, loc.dir_off, name11))
+        return -1;
     if (loc.first_clus >= 2u) {
         if (!fat_free_chain(loc.first_clus))
             return -1;
     }
-    if (!dir_delete_slot(loc.parent_clus, loc.dir_lba, loc.dir_off, name11))
-        return -1;
     return flush_cur_vol() ? 0 : -1;
 }
 
@@ -1807,12 +1879,12 @@ int fat32_rmdir(const char *path) {
     u8 name11[11];
     copy_bytes(name11, sec + loc.dir_off, 11u);
 
+    if (!dir_delete_slot(loc.parent_clus, loc.dir_lba, loc.dir_off, name11))
+        return -1;
     if (loc.first_clus >= 2u) {
         if (!fat_free_chain(loc.first_clus))
             return -1;
     }
-    if (!dir_delete_slot(loc.parent_clus, loc.dir_lba, loc.dir_off, name11))
-        return -1;
     return flush_cur_vol() ? 0 : -1;
 }
 
@@ -2002,6 +2074,10 @@ int fat32_readdir(const char *dir_path, unsigned int index,
             }
         }
         c = fat_get(c);
+        if (c == FAT_ERR) {
+            f32_errno = F32_EIO;
+            return 0;
+        }
         steps++;
     }
     return 0;

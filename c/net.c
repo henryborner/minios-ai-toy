@@ -195,7 +195,7 @@ static void net_arp_reply(const unsigned char *req, unsigned int sender_ip)
 {
     unsigned char *o = net_tx_buf;
     net_zero(o, 42u);
-    net_mac_copy(o, req + 6);
+    net_mac_copy(o, req + 22);
     net_mac_copy(o + 6, net_mac);
     net_wr16(o + 12, NET_ETH_ARP);
     net_wr16(o + 14, 1u);
@@ -205,7 +205,7 @@ static void net_arp_reply(const unsigned char *req, unsigned int sender_ip)
     net_wr16(o + 20, 2u);                         /* reply */
     net_mac_copy(o + 22, net_mac);
     net_wr32(o + 28, net_ip);
-    net_mac_copy(o + 32, req + 6);
+    net_mac_copy(o + 32, req + 22);
     net_wr32(o + 38, sender_ip);
     (void)e1000_send(o, 42u);
 }
@@ -279,14 +279,18 @@ static unsigned int net_next_hop(unsigned int dst_ip)
 static void net_dispatch(const unsigned char *f, unsigned int len)
 {
     unsigned int et;
+    unsigned int op;
     if (len < 14u) return;
     et = net_rd16(f + 12);
     if (et == NET_ETH_ARP) {
         if (len < 42u) return;
+        if (net_rd16(f + 14) != 1u) return;       /* htype Ethernet */
         if (net_rd16(f + 16) != NET_ETH_IP) return;
         if (f[18] != 6u || f[19] != 4u) return;
+        op = net_rd16(f + 20);
+        if (op != 1u && op != 2u) return;
         net_arp_store(net_rd32(f + 28), f + 22);
-        if (net_rd16(f + 20) == 1u && net_rd32(f + 38) == net_ip) {
+        if (op == 1u && net_rd32(f + 38) == net_ip) {
             net_arp_reply(f, net_rd32(f + 28));
         }
     } else if (et == NET_ETH_IP) {
@@ -300,7 +304,6 @@ static void net_handle_ip(const unsigned char *f, unsigned int len)
     unsigned int ihl;
     unsigned int tot;
     unsigned int avail;
-    unsigned int frag;
 
     if (len < 34u) return;
     if ((ip[0] >> 4) != 4u) return;
@@ -309,10 +312,10 @@ static void net_handle_ip(const unsigned char *f, unsigned int len)
     if (14u + ihl > len) return;
     tot = net_rd16(ip + 2);
     avail = len - 14u;
-    if (tot > avail) tot = avail;
+    if (tot > avail) return;
     if (tot < ihl) return;
-    frag = net_rd16(ip + 6) & 0x1FFFu;
-    if (frag != 0u) return;
+    if ((net_rd16(ip + 6) & 0x3FFFu) != 0u) return;
+    if (net_cksum(ip, ihl) != 0u) return;
     if (ip[9] == NET_IP_ICMP && net_rd32(ip + 16) == net_ip) {
         net_icmp_handle(f, net_rd32(ip + 12), ip, ihl, tot - ihl);
     } else if (ip[9] == NET_IP_TCP && net_rd32(ip + 16) == net_ip) {
@@ -372,6 +375,8 @@ static int net_check_ping_reply(const unsigned char *f, unsigned int len,
     tot = net_rd16(ip + 2);
     if (tot < ihl + 8u) return 0;
     if (14u + tot > len) return 0;
+    if ((net_rd16(ip + 6) & 0x3FFFu) != 0u) return 0;
+    if (net_cksum(ip, ihl) != 0u) return 0;
     if (ip[9] != NET_IP_ICMP) return 0;
     if (net_rd32(ip + 12) != src_ip) return 0;
     icmp = ip + ihl;
@@ -500,8 +505,10 @@ int net_udp_exchange(unsigned int dst_ip, unsigned short src_port, unsigned shor
         if (14u + ihl + 8u > len) continue;
         tot = net_rd16(ip + 2);
         avail = len - 14u;
-        if (tot > avail) tot = avail;
+        if (tot > avail) continue;
         if (tot < ihl + 8u) continue;
+        if ((net_rd16(ip + 6) & 0x3FFFu) != 0u) continue;
+        if (net_cksum(ip, ihl) != 0u) continue;
         if (ip[9] != NET_IP_UDP) continue;
         if (net_rd32(ip + 12) != dst_ip) continue;
         if (net_rd32(ip + 16) != net_ip) continue;
@@ -510,7 +517,7 @@ int net_udp_exchange(unsigned int dst_ip, unsigned short src_port, unsigned shor
         if (net_rd16(udp + 2) != (unsigned int)src_port) continue;
         rlen = net_rd16(udp + 4);
         if (rlen < 8u) continue;
-        if (rlen > tot - ihl) rlen = tot - ihl;
+        if (rlen > tot - ihl) continue;
         dlen = rlen - 8u;
         if (dlen > rx_cap) dlen = rx_cap;
         for (i = 0u; i < dlen; i++) rx[i] = udp[8u + i];
@@ -589,6 +596,7 @@ static void net_tcp_handle(unsigned int src_ip, const unsigned char *tcp, unsign
     if (tcp_len < 20u) return;
     doff = ((unsigned int)(tcp[12] >> 4)) * 4u;
     if (doff < 20u || doff > tcp_len) return;
+    if (net_tcp_cksum(src_ip, net_ip, tcp, tcp_len) != 0u) return;
     sport = net_rd16(tcp + 0);
     dport = net_rd16(tcp + 2);
     seq = net_rd32(tcp + 4);
@@ -609,8 +617,16 @@ static void net_tcp_handle(unsigned int src_ip, const unsigned char *tcp, unsign
     if (c == (struct net_tcp_conn *)0) return;
 
     if (flags & TCP_FL_RST) {
-        c->peer_rst = 1u;
-        c->state = TCP_ST_CLOSED;
+        if (c->state == TCP_ST_SYN_SENT) {
+            if ((flags & TCP_FL_ACK) && ack == c->snd_nxt) {
+                c->peer_rst = 1u;
+                c->state = TCP_ST_CLOSED;
+            }
+        } else if ((int)(seq - c->rcv_nxt) >= 0 &&
+                   (int)(seq - c->rcv_nxt) <= (int)NET_TCP_RX_CAP) {
+            c->peer_rst = 1u;
+            c->state = TCP_ST_CLOSED;
+        }
         return;
     }
 
@@ -629,10 +645,6 @@ static void net_tcp_handle(unsigned int src_ip, const unsigned char *tcp, unsign
         if ((int)(ack - c->snd_una) > 0 && (int)(c->snd_nxt - ack) >= 0) {
             c->snd_una = ack;
         }
-        /* Our FIN carries a sequence number like any other byte, so an ACK
-         * that reaches snd_nxt finishes the close. */
-        if (c->state == TCP_ST_FIN_WAIT && (int)(c->snd_una - c->snd_nxt) >= 0)
-            c->state = TCP_ST_CLOSED;
     }
 
     if (c->state == TCP_ST_ESTABLISHED || c->state == TCP_ST_FIN_WAIT) {
@@ -671,13 +683,18 @@ static void net_tcp_handle(unsigned int src_ip, const unsigned char *tcp, unsign
             c->peer_fin = 1u;
             if (c->state == TCP_ST_ESTABLISHED)
                 c->state = TCP_ST_CLOSE_WAIT;
-            else
-                c->state = TCP_ST_CLOSED;
             need_ack = 1;
         }
+        if (c->state == TCP_ST_ESTABLISHED &&
+            (flags & (TCP_FL_SYN | TCP_FL_ACK)) == (TCP_FL_SYN | TCP_FL_ACK))
+            need_ack = 1;
         if (need_ack) {
             (void)net_tcp_send_seg(c, TCP_FL_ACK, c->snd_nxt, (const unsigned char *)0, 0u);
         }
+        if (c->state == TCP_ST_FIN_WAIT && (int)(c->snd_una - c->snd_nxt) >= 0 && c->peer_fin)
+            c->state = TCP_ST_CLOSED;
+    } else if (c->state == TCP_ST_CLOSE_WAIT && (flags & TCP_FL_FIN)) {
+        (void)net_tcp_send_seg(c, TCP_FL_ACK, c->snd_nxt, (const unsigned char *)0, 0u);
     }
 }
 
@@ -731,7 +748,6 @@ int net_tcp_connect(unsigned int dst_ip, unsigned short dst_port, unsigned int t
                 c->in_use = 0u;
                 return -1;
             }
-            continue;
         }
         if ((kernel_ticks() - last_tx) >= 50u) {
             last_tx = kernel_ticks();
@@ -779,13 +795,12 @@ int net_tcp_send(int handle, const unsigned char *data, unsigned int len, unsign
                  * If the data did arrive and only the ACK was lost, resending
                  * it is exactly what TCP expects. */
                 c->snd_nxt = c->snd_una;
-                return -1;
+                return sent > 0u ? (int)sent : -1;
             }
             rlen = (unsigned int)e1000_recv(net_rx_buf, NET_FRAME_MAX);
             if (rlen > 0u) {
                 idle_spins = 0u;
                 net_dispatch(net_rx_buf, rlen);
-                continue;
             }
             if ((kernel_ticks() - last_tx) >= 40u) {
                 last_tx = kernel_ticks();
@@ -847,7 +862,7 @@ int net_tcp_recv(int handle, unsigned char *out, unsigned int max_len, unsigned 
      * application has drained some of it, tell the peer once the window has
      * opened by more than an MSS (the usual threshold, to avoid an ACK per
      * read()). */
-    if (!c->peer_rst && c->state != TCP_ST_CLOSED && c->state != TCP_ST_SYN_SENT) {
+    if (!c->peer_rst && !c->peer_fin && c->state != TCP_ST_CLOSED && c->state != TCP_ST_SYN_SENT) {
         unsigned int free_now = NET_TCP_RX_CAP - c->rx_cnt;
         if (free_now > c->last_win && (free_now - c->last_win) >= 1360u)
             (void)net_tcp_send_seg(c, TCP_FL_ACK, c->snd_nxt,
@@ -944,6 +959,7 @@ static int net_dns_skip_name(const unsigned char *buf, unsigned int len, unsigne
             if (off + 1u >= len) return -1;
             return (int)(off + 2u);
         }
+        if ((b & 0xC0u) != 0u) return -1;
         off += 1u + (unsigned int)b;
         steps++;
     }

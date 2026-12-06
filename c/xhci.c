@@ -129,6 +129,10 @@ static u32           xhci_core_phys;
 static u8           *xhci_devs_virt;  /* XHCI_MAX_DEVS * 2 pages */
 static u32           xhci_devs_phys;
 
+/* Scratchpad Buffer Array backing store (persists across controller retries). */
+static u32           xhci_sp_phys;
+static u32           xhci_sp_cap;
+
 static struct xhci_ring xhci_cmd_ring;
 static volatile u32 *xhci_ev_ring;
 static u32           xhci_ev_phys;
@@ -240,6 +244,26 @@ static void xhci_delay_ticks(u32 dt) {
         __asm__ __volatile__("pause");
 }
 
+/* Halt and reset the controller (USBCMD.RS=0 -> wait HCH -> HCRST). */
+static void xhci_halt_reset(void) {
+    if (!xhci_mmio)
+        return;
+    xhci_wr32(xhci_op_off + 0x00u, 0u);              /* Clear USBCMD.RS */
+    u32 start = kernel_ticks();
+    while (!(xhci_rd32(xhci_op_off + 0x04u) & 1u)) { /* Wait USBSTS.HCH == 1 */
+        if ((u32)(kernel_ticks() - start) >= 200u)
+            return;
+        __asm__ __volatile__("pause");
+    }
+    xhci_wr32(xhci_op_off + 0x00u, 2u);              /* USBCMD.HCRST = 1 */
+    start = kernel_ticks();
+    while (xhci_rd32(xhci_op_off + 0x00u) & 2u) {    /* Wait HCRST == 0 */
+        if ((u32)(kernel_ticks() - start) >= 500u)
+            return;
+        __asm__ __volatile__("pause");
+    }
+}
+
 static void xhci_ring_init(struct xhci_ring *r, u8 *virt, u32 phys) {
     xhci_memzero(virt, XHCI_RING_TRBS * 16u);
     r->trbs = (volatile u32 *)virt;
@@ -324,6 +348,8 @@ static int xhci_wait_cmd(u32 cmd_phys, u8 *out_slot, u8 *out_cc) {
                     *out_cc = (u8)((d2 >> 24) & 0xFFu);
                 return ((d2 >> 24) & 0xFFu) == CC_SUCCESS ? 1 : 0;
             }
+            if (type == TRB_TRANSFER_EVT)
+                xhci_dispatch_hid_event(d2, d3);
             continue;
         }
         if ((spin & 0x3FFu) == 0u) {
@@ -342,7 +368,21 @@ static int xhci_cmd(u32 dw0, u32 dw1, u32 dw2, u32 dw3, u8 *out_slot) {
     return xhci_wait_cmd(ptr, out_slot, &cc);
 }
 
-static int xhci_wait_xfer(u8 slot_id, u8 ep_id) {
+/* Disable an enabled slot and clear its DCBAA entry so dev_v can be reused. */
+static void xhci_disable_slot(u8 slot_id) {
+    if (slot_id == 0u)
+        return;
+    (void)xhci_cmd(0u, 0u, 0u,
+                   (TRB_DISABLE_SLOT << 10) | ((u32)slot_id << 24), 0);
+    if (xhci_core_virt && slot_id <= xhci_max_slots) {
+        volatile u32 *dcbaa = (volatile u32 *)(xhci_core_virt + CORE_OFF_DCBAA);
+        dcbaa[(u32)slot_id * 2u]      = 0u;
+        dcbaa[(u32)slot_id * 2u + 1u] = 0u;
+    }
+}
+
+static int xhci_wait_xfer(u8 slot_id, u8 ep_id, u32 expect_trb_phys,
+                          u32 *out_rem) {
     unsigned long long start = kernel_uptime_us();
     for (u32 spin = 0; spin < 400000000u; spin++) {
         u32 d0, d1, d2, d3;
@@ -352,8 +392,12 @@ static int xhci_wait_xfer(u8 slot_id, u8 ep_id) {
                 u8 eslot = (u8)((d3 >> 24) & 0xFFu);
                 u8 eep   = (u8)((d3 >> 16) & 0x1Fu);
                 u8 cc    = (u8)((d2 >> 24) & 0xFFu);
-                if (eslot == slot_id && eep == ep_id)
+                if (eslot == slot_id && eep == ep_id &&
+                    (expect_trb_phys == 0u || d0 == expect_trb_phys)) {
+                    if (out_rem)
+                        *out_rem = d2 & 0xFFFFFFu;
                     return (cc == CC_SUCCESS || cc == CC_SHORT_PACKET) ? 1 : 0;
+                }
                 /* Foreign (HID) completion while a bulk wait owns IRQ0 polling. */
                 xhci_dispatch_hid_event(d2, d3);
             }
@@ -391,20 +435,20 @@ static int xhci_ctrl_xfer(u8 slot_id, struct xhci_ring *ep0,
     /* 3. Status Stage TRB (IOC = 1; DIR=IN if no-data or OUT-data, else OUT) */
     u32 st_dir = (wLen == 0u || !is_in) ? (1u << 16) : 0u;
     u32 st_dw3 = (TRB_STATUS << 10) | (1u << 5) | st_dir;
-    (void)xhci_ring_push(ep0, 0u, 0u, 0u, st_dw3);
+    u32 st_phys = xhci_ring_push(ep0, 0u, 0u, 0u, st_dw3);
 
     xhci_ring_db(slot_id, 1u);
-    return xhci_wait_xfer(slot_id, 1u);
+    return xhci_wait_xfer(slot_id, 1u, st_phys, 0);
 }
 
 /* ---- USB Mass Storage: Bulk-Only Transport + SCSI block layer ---- */
 
 static int xhci_bulk_xfer(u8 slot_id, struct xhci_ring *ring, u8 dci,
-                          u32 buf_phys, u32 len) {
+                          u32 buf_phys, u32 len, u32 *out_rem) {
     u32 dw3 = (TRB_NORMAL << 10) | (1u << 5) | (1u << 2);
-    (void)xhci_ring_push(ring, buf_phys, 0u, len, dw3);
+    u32 trb_phys = xhci_ring_push(ring, buf_phys, 0u, len, dw3);
     xhci_ring_db(slot_id, dci);
-    return xhci_wait_xfer(slot_id, dci);
+    return xhci_wait_xfer(slot_id, dci, trb_phys, out_rem);
 }
 
 static u32 xhci_be32(const u8 *p) {
@@ -426,6 +470,10 @@ static int xhci_msc_bot(const u8 *cdb, u8 cdb_len, u32 data_len, int is_in) {
     u32 tag = ++xhci_msc.tag;
     int data_ok = 1;
     int ok = 0;
+    /* Block READ(10)/WRITE(10) must move exactly data_len bytes. */
+    int exact_data = (data_len > 0u && (cdb[0] == 0x28u || cdb[0] == 0x2Au));
+    u32 data_rem = 0u;
+    u32 csw_rem = 0u;
 
     xhci_busy = 1u;
 
@@ -449,24 +497,31 @@ static int xhci_msc_bot(const u8 *cdb, u8 cdb_len, u32 data_len, int is_in) {
         cbw[15u + i] = cdb[i];
 
     if (xhci_bulk_xfer(xhci_msc.slot_id, &xhci_msc_out_ring, xhci_msc.dci_out,
-                       cbw_phys, 31u)) {
+                       cbw_phys, 31u, 0)) {
         if (data_len > 0u) {
             if (is_in)
                 data_ok = xhci_bulk_xfer(xhci_msc.slot_id, &xhci_msc_in_ring,
-                                         xhci_msc.dci_in, data_phys, data_len);
+                                         xhci_msc.dci_in, data_phys, data_len,
+                                         &data_rem);
             else
                 data_ok = xhci_bulk_xfer(xhci_msc.slot_id, &xhci_msc_out_ring,
-                                         xhci_msc.dci_out, data_phys, data_len);
+                                         xhci_msc.dci_out, data_phys, data_len,
+                                         &data_rem);
         }
+        xhci_memzero(csw, 13u);
         if (data_ok && xhci_bulk_xfer(xhci_msc.slot_id, &xhci_msc_in_ring,
-                                      xhci_msc.dci_in, csw_phys, 13u)) {
-            if (csw[0] == 0x55u && csw[1] == 0x53u && csw[2] == 0x42u &&
+                                      xhci_msc.dci_in, csw_phys, 13u, &csw_rem)) {
+            if (csw_rem == 0u &&
+                csw[0] == 0x55u && csw[1] == 0x53u && csw[2] == 0x42u &&
                 csw[3] == 0x53u &&
                 csw[4] == (u8)(tag & 0xFFu) &&
                 csw[5] == (u8)((tag >> 8) & 0xFFu) &&
                 csw[6] == (u8)((tag >> 16) & 0xFFu) &&
                 csw[7] == (u8)((tag >> 24) & 0xFFu) &&
-                csw[12] == 0u)
+                csw[12] == 0u &&
+                (!exact_data ||
+                 (data_rem == 0u &&
+                  (csw[8] | csw[9] | csw[10] | csw[11]) == 0u)))
                 ok = 1;
         }
     }
@@ -533,7 +588,7 @@ static int xhci_msc_probe_scsi(void) {
     rd[0] = 0x28u;
     rd[5] = 64u;
     rd[8] = 1u;                      /* 1 block (bytes 7..8 = transfer length) */
-    if (xhci_msc_bot(rd, 10u, 512u, 1)) {
+    if (xhci_msc.sectors > 64u && xhci_msc_bot(rd, 10u, 512u, 1)) {
         const u8 *p = xhci_core_virt + CORE_OFF_MSC_DATA;
         if (p[1] == 'C' && p[2] == 'D' && p[3] == '0' &&
             p[4] == '0' && p[5] == '1') {
@@ -875,8 +930,10 @@ static int xhci_enumerate_port(u32 port, u32 dev_slot_idx) {
     u8 slot_id = 0;
     if (!xhci_cmd(0u, 0u, 0u, TRB_ENABLE_SLOT << 10, &slot_id))
         return 0;
-    if (slot_id == 0u || slot_id > xhci_max_slots)
+    if (slot_id == 0u || slot_id > xhci_max_slots) {
+        xhci_disable_slot(slot_id);
         return 0;
+    }
 
     u8 *dev_v = xhci_devs_virt + dev_slot_idx * 8192u;
     u32 dev_p = xhci_devs_phys + dev_slot_idx * 8192u;
@@ -909,8 +966,7 @@ static int xhci_enumerate_port(u32 port, u32 dev_slot_idx) {
 
     if (!xhci_cmd(inctx_p, 0u, 0u,
                   (TRB_ADDRESS_DEV << 10) | ((u32)slot_id << 24), 0)) {
-        (void)xhci_cmd(0u, 0u, 0u,
-                       (TRB_DISABLE_SLOT << 10) | ((u32)slot_id << 24), 0);
+        xhci_disable_slot(slot_id);
         return 0;
     }
 
@@ -920,8 +976,7 @@ static int xhci_enumerate_port(u32 port, u32 dev_slot_idx) {
     /* 3. Read first 8 bytes of Device Descriptor to verify bMaxPacketSize0. */
     xhci_memzero(cbuf, 64u);
     if (!xhci_ctrl_xfer(slot_id, &ep0_ring, 0x80u, 6u, 0x0100u, 0u, 8u, cbuf_p, 1)) {
-        (void)xhci_cmd(0u, 0u, 0u,
-                       (TRB_DISABLE_SLOT << 10) | ((u32)slot_id << 24), 0);
+        xhci_disable_slot(slot_id);
         return 0;
     }
 
@@ -939,8 +994,7 @@ static int xhci_enumerate_port(u32 port, u32 dev_slot_idx) {
     /* 4. Read Configuration Descriptor header (9 bytes), then full descriptor. */
     xhci_memzero(cbuf, 512u);
     if (!xhci_ctrl_xfer(slot_id, &ep0_ring, 0x80u, 6u, 0x0200u, 0u, 9u, cbuf_p, 1)) {
-        (void)xhci_cmd(0u, 0u, 0u,
-                       (TRB_DISABLE_SLOT << 10) | ((u32)slot_id << 24), 0);
+        xhci_disable_slot(slot_id);
         return 0;
     }
 
@@ -953,8 +1007,7 @@ static int xhci_enumerate_port(u32 port, u32 dev_slot_idx) {
 
     if (!xhci_ctrl_xfer(slot_id, &ep0_ring, 0x80u, 6u, 0x0200u, 0u,
                         total_len, cbuf_p, 1)) {
-        (void)xhci_cmd(0u, 0u, 0u,
-                       (TRB_DISABLE_SLOT << 10) | ((u32)slot_id << 24), 0);
+        xhci_disable_slot(slot_id);
         return 0;
     }
 
@@ -979,6 +1032,12 @@ static int xhci_enumerate_port(u32 port, u32 dev_slot_idx) {
             break;
 
         if (dtype == 4u && dlen >= 9u) {
+            if (cbuf[pos + 3u] != 0u) {
+                /* Skip alternate settings (bAlternateSetting != 0). */
+                cur_proto = 0u;
+                cur_captured = 0;
+                cur_msc = 0;
+            } else {
             /* Interface Descriptor */
             u8 cls = cbuf[pos + 5u];
             u8 sub = cbuf[pos + 6u];
@@ -995,6 +1054,7 @@ static int xhci_enumerate_port(u32 port, u32 dev_slot_idx) {
                 msc_seen = 1;
             } else {
                 cur_proto = 0u;
+            }
             }
         } else if (dtype == 5u && dlen >= 7u && cur_msc) {
             /* Endpoint Descriptor for Mass Storage BOT interface. */
@@ -1042,8 +1102,7 @@ static int xhci_enumerate_port(u32 port, u32 dev_slot_idx) {
             /* Mass Storage BOT: Set Configuration. */
             if (!xhci_ctrl_xfer(slot_id, &ep0_ring, 0x00u, 9u, (u16)cfg_val,
                                 0u, 0u, 0u, 0)) {
-                (void)xhci_cmd(0u, 0u, 0u,
-                               (TRB_DISABLE_SLOT << 10) | ((u32)slot_id << 24), 0);
+                xhci_disable_slot(slot_id);
                 return 0;
             }
 
@@ -1051,8 +1110,7 @@ static int xhci_enumerate_port(u32 port, u32 dev_slot_idx) {
             u32 dci_in = (u32)msc_bulk_in * 2u + 1u;
             u32 max_dci = dci_in > dci_out ? dci_in : dci_out;
             if (dci_in > 31u || dci_out > 31u) {
-                (void)xhci_cmd(0u, 0u, 0u,
-                               (TRB_DISABLE_SLOT << 10) | ((u32)slot_id << 24), 0);
+                xhci_disable_slot(slot_id);
                 return 0;
             }
 
@@ -1084,8 +1142,7 @@ static int xhci_enumerate_port(u32 port, u32 dev_slot_idx) {
 
             if (!xhci_cmd(inctx_p, 0u, 0u,
                           (TRB_CONFIG_EP << 10) | ((u32)slot_id << 24), 0)) {
-                (void)xhci_cmd(0u, 0u, 0u,
-                               (TRB_DISABLE_SLOT << 10) | ((u32)slot_id << 24), 0);
+                xhci_disable_slot(slot_id);
                 return 0;
             }
 
@@ -1096,22 +1153,19 @@ static int xhci_enumerate_port(u32 port, u32 dev_slot_idx) {
             xhci_msc.bulk_in = msc_bulk_in;
 
             if (!xhci_msc_probe_scsi()) {
-                (void)xhci_cmd(0u, 0u, 0u,
-                               (TRB_DISABLE_SLOT << 10) | ((u32)slot_id << 24), 0);
+                xhci_disable_slot(slot_id);
                 xhci_memzero(&xhci_msc, (u32)sizeof(xhci_msc));
                 return 0;
             }
             return 1;
         }
-        (void)xhci_cmd(0u, 0u, 0u,
-                       (TRB_DISABLE_SLOT << 10) | ((u32)slot_id << 24), 0);
+        xhci_disable_slot(slot_id);
         return 0;
     }
 
     /* 6. Set Configuration */
     if (!xhci_ctrl_xfer(slot_id, &ep0_ring, 0x00u, 9u, (u16)cfg_val, 0u, 0u, 0u, 0)) {
-        (void)xhci_cmd(0u, 0u, 0u,
-                       (TRB_DISABLE_SLOT << 10) | ((u32)slot_id << 24), 0);
+        xhci_disable_slot(slot_id);
         return 0;
     }
 
@@ -1157,12 +1211,15 @@ static int xhci_enumerate_port(u32 port, u32 dev_slot_idx) {
 
     if (!xhci_cmd(inctx_p, 0u, 0u,
                   (TRB_CONFIG_EP << 10) | ((u32)slot_id << 24), 0)) {
-        (void)xhci_cmd(0u, 0u, 0u,
-                       (TRB_DISABLE_SLOT << 10) | ((u32)slot_id << 24), 0);
+        xhci_disable_slot(slot_id);
         return 0;
     }
 
     /* 9. Register HID endpoint(s) and arm first Interrupt IN transfer. */
+    if (xhci_hid_count >= XHCI_MAX_HIDS) {
+        xhci_disable_slot(slot_id);
+        return 0;
+    }
     int added = 0;
     for (int i = 0; i < found_n; i++) {
         if (xhci_hid_count >= XHCI_MAX_HIDS)
@@ -1193,7 +1250,11 @@ static int xhci_enumerate_port(u32 port, u32 dev_slot_idx) {
         serial_u32(h->dci);
         serial_puts("\r\n");
     }
-    return added > 0 ? 1 : 0;
+    if (added == 0) {
+        xhci_disable_slot(slot_id);
+        return 0;
+    }
+    return 1;
 }
 
 static int xhci_probe_controller(const struct pci_dev *dev) {
@@ -1218,7 +1279,8 @@ static int xhci_probe_controller(const struct pci_dev *dev) {
     u32 rtsoff     = xhci_rd32(0x18u) & ~0x1Fu;
 
     if (caplength < 0x20u || caplength >= 0x1000u ||
-        dboff >= XHCI_MMIO_LEN || rtsoff + 0x40u >= XHCI_MMIO_LEN)
+        dboff > XHCI_MMIO_LEN - (XHCI_MAX_SLOTS + 1u) * 4u ||
+        rtsoff > XHCI_MMIO_LEN - 0x40u)
         return 0;
 
     xhci_op_off    = caplength;
@@ -1273,15 +1335,17 @@ static int xhci_probe_controller(const struct pci_dev *dev) {
 
     /* 4. Optional Scratchpad Buffers (required by real Intel/AMD xHCI). */
     u32 max_sp = (((hcsparams2 >> 21) & 0x1Fu) << 5) | ((hcsparams2 >> 27) & 0x1Fu);
+    if (max_sp > 128u)
+        return 0;
     if (max_sp > 0u) {
-        if (max_sp > 64u)
-            max_sp = 64u;
-        u32 sp_phys = 0;
-        if (!kernel_dma_alloc_low(max_sp, &sp_phys))
-            return 0;
+        if (max_sp > xhci_sp_cap) {
+            if (!kernel_dma_alloc_low(max_sp, &xhci_sp_phys))
+                return 0;
+            xhci_sp_cap = max_sp;
+        }
         volatile u32 *sp_arr = (volatile u32 *)(xhci_core_virt + CORE_OFF_SPARR);
         for (u32 i = 0; i < max_sp; i++) {
-            sp_arr[i * 2u]      = sp_phys + i * 4096u;
+            sp_arr[i * 2u]      = xhci_sp_phys + i * 4096u;
             sp_arr[i * 2u + 1u] = 0u;
         }
         volatile u32 *dcbaa = (volatile u32 *)(xhci_core_virt + CORE_OFF_DCBAA);
@@ -1321,8 +1385,10 @@ static int xhci_probe_controller(const struct pci_dev *dev) {
     xhci_wr32(xhci_op_off + 0x00u, 1u);
     start = kernel_ticks();
     while (xhci_rd32(xhci_op_off + 0x04u) & 1u) {   /* Wait HCH == 0 */
-        if ((u32)(kernel_ticks() - start) >= 50u)
+        if ((u32)(kernel_ticks() - start) >= 50u) {
+            xhci_halt_reset();
             return 0;
+        }
         __asm__ __volatile__("pause");
     }
 
@@ -1346,6 +1412,7 @@ static int xhci_probe_controller(const struct pci_dev *dev) {
         xhci_ready = 1u;
     if (xhci_hid_count > 0u || xhci_msc.present)
         return 1;
+    xhci_halt_reset();
     return 0;
 }
 

@@ -73,6 +73,8 @@ static u32           e1000_tx_cur;
 static u32           e1000_tx_pkts;
 static u32           e1000_rx_pkts;
 static u32           e1000_rx_dropped;
+static int           e1000_is_82574;
+static int           e1000_rx_drop_tail;
 
 static void e1000_wr(u32 off, u32 val)
 {
@@ -110,14 +112,18 @@ static int e1000_eeprom_read(u8 addr, u16 *out)
     u32 i;
     u32 v;
 
-    e1000_wr(E1000_EERD, ((u32)addr << 8) | 1u);
+    if (e1000_is_82574) {
+        e1000_wr(E1000_EERD, ((u32)addr << 2) | 1u);
+    } else {
+        e1000_wr(E1000_EERD, ((u32)addr << 8) | 1u);
+    }
     /* Wall clock, not a read count: MMIO reads are fast enough that 100000 of
      * them finish well inside the time an EEPROM word really needs, and the
      * cap then becomes the timeout instead of the budget. */
     unsigned long long dl = kernel_uptime_us() + 100000ull;
     for (i = 0u;; i++) {
         v = e1000_rd(E1000_EERD);
-        if ((v & 0x10u) != 0u || (v & 0x2u) != 0u) {
+        if (e1000_is_82574 ? ((v & 0x2u) != 0u) : ((v & 0x10u) != 0u)) {
             *out = (u16)(v >> 16);
             return 1;
         }
@@ -231,6 +237,8 @@ int e1000_init(void)
     if (!mmio)
         return 0;
 
+    e1000_is_82574 = (dev.device_id == 0x10D3u);
+    e1000_rx_drop_tail = 0;
     e1000_mmio = (volatile u32 *)mmio;
     e1000_tx_pkts = 0u;
     e1000_rx_pkts = 0u;
@@ -307,7 +315,7 @@ int e1000_init(void)
         d[0] = e1000_dma_phys + E1000_OFF_TX_BUF + i * E1000_BUF_SIZE;
         d[1] = 0u;
         d[2] = 0u;
-        d[3] = 0u;
+        d[3] = 1u;  /* DD set: initial slots appear free */
     }
     E1000_BARRIER();
 
@@ -361,8 +369,6 @@ int e1000_send(const unsigned char *frame, unsigned int len)
     u8 *buf;
     u32 i;
     u32 n;
-    u32 t0;
-    u32 spin;
 
     if (!e1000_ok || !frame)
         return 0;
@@ -372,6 +378,10 @@ int e1000_send(const unsigned char *frame, unsigned int len)
     i = e1000_tx_cur;
     d = e1000_tx_ring + (i << 2);
     buf = e1000_dma + E1000_OFF_TX_BUF + i * E1000_BUF_SIZE;
+    if ((d[3] & 1u) == 0u ||
+        ((i + 1u) & (E1000_TX_DESC - 1u)) ==
+            (e1000_rd(E1000_TDH) & (E1000_TX_DESC - 1u)))
+        return 0;
     for (n = 0u; n < len; n++)
         buf[n] = frame[n];
 
@@ -409,36 +419,56 @@ int e1000_recv(unsigned char *out, unsigned int max_len)
 
     i = e1000_rx_cur;
     d = e1000_rx_ring + (i << 2);
-    if ((d[3] & 1u) == 0u)      /* DD: this descriptor is done */
-        return 0;
 
-    len = d[2] & 0xFFFFu;
-    /* A descriptor without EOP holds only part of a frame, and the error bits
-     * (20..27) flag frames the hardware already knows are broken.  Both used
-     * to be passed up as if they were complete, and len was never clamped to
-     * the 2 KiB buffer.  Drop such descriptors, but retire them either way -
-     * not doing so would wedge RX on the first bad frame. */
-    if ((d[3] & 2u) == 0u || (d[3] & 0x0FF00000u) != 0u ||
-        len == 0u || len > E1000_BUF_SIZE) {
+    while ((d[3] & 1u) != 0u) {   /* DD: descriptor done */
+        len = d[2] & 0xFFFFu;
+        if ((d[3] & 2u) == 0u) {  /* EOP: not the end of a frame */
+            e1000_rx_drop_tail = 1;
+            d[3] = 0u;
+            E1000_BARRIER();
+            e1000_wr(E1000_RDT, i);
+            e1000_rx_cur = (i + 1u) & (E1000_RX_DESC - 1u);
+            e1000_rx_dropped++;
+            i = e1000_rx_cur;
+            d = e1000_rx_ring + (i << 2);
+            continue;
+        }
+        if (e1000_rx_drop_tail) {  /* matching EOP tail of a dropped frame */
+            e1000_rx_drop_tail = 0;
+            d[3] = 0u;
+            E1000_BARRIER();
+            e1000_wr(E1000_RDT, i);
+            e1000_rx_cur = (i + 1u) & (E1000_RX_DESC - 1u);
+            e1000_rx_dropped++;
+            i = e1000_rx_cur;
+            d = e1000_rx_ring + (i << 2);
+            continue;
+        }
+        /* Legacy RX Errors byte is bits 15:8. */
+        if ((d[3] & 0x0000FF00u) != 0u || len == 0u || len > E1000_BUF_SIZE) {
+            d[3] = 0u;
+            E1000_BARRIER();
+            e1000_wr(E1000_RDT, i);
+            e1000_rx_cur = (i + 1u) & (E1000_RX_DESC - 1u);
+            e1000_rx_dropped++;
+            i = e1000_rx_cur;
+            d = e1000_rx_ring + (i << 2);
+            continue;
+        }
+
+        buf = e1000_dma + E1000_OFF_RX_BUF + i * E1000_BUF_SIZE;
+        n = (len < max_len) ? len : max_len;
+        for (len = 0u; len < n; len++)
+            out[len] = buf[len];
+
         d[3] = 0u;
         E1000_BARRIER();
         e1000_wr(E1000_RDT, i);
         e1000_rx_cur = (i + 1u) & (E1000_RX_DESC - 1u);
-        e1000_rx_dropped++;
-        return 0;
+        e1000_rx_pkts++;
+        return (int)n;
     }
-
-    buf = e1000_dma + E1000_OFF_RX_BUF + i * E1000_BUF_SIZE;
-    n = (len < max_len) ? len : max_len;
-    for (len = 0u; len < n; len++)
-        out[len] = buf[len];
-
-    d[3] = 0u;
-    E1000_BARRIER();
-    e1000_wr(E1000_RDT, i);
-    e1000_rx_cur = (i + 1u) & (E1000_RX_DESC - 1u);
-    e1000_rx_pkts++;
-    return (int)n;
+    return 0;
 }
 
 void e1000_get_stats(unsigned int *tx_pkts, unsigned int *rx_pkts)

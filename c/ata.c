@@ -95,6 +95,23 @@ static int ata_wait_not_bsy(u16 io) {
     }
 }
 
+static int ata_wait_idle(u16 io, u16 ctrl) {
+    extern unsigned long long kernel_uptime_us(void);
+    unsigned long long deadline = kernel_uptime_us() + ATA_WAIT_US;
+    for (u32 i = 0;; i++) {
+        u8 st = ata_inb(io + 7);
+        if (st == 0xFFu)
+            st = ata_inb(ctrl);
+        if ((st & (ATA_SR_BSY | ATA_SR_DRQ)) == 0u)
+            return 1;
+        if ((i & 0x3Fu) == 0u) {
+            if (kernel_uptime_us() >= deadline)
+                return 0;
+            __asm__ __volatile__("pause");
+        }
+    }
+}
+
 static int ata_wait_ready(u16 io, int want_drq) {
     extern unsigned long long kernel_uptime_us(void);
     unsigned long long deadline = kernel_uptime_us() + ATA_WAIT_US;
@@ -253,6 +270,9 @@ static int ata_setup_lba28(u32 lba, u8 sec_cnt, u8 cmd) {
         (u32)sec_cnt > ata_dev.sectors - lba || lba + (u32)sec_cnt > 0x10000000u)
         return 0;
 
+    if (!ata_wait_idle(io, ctrl))
+        return 0;
+
     if (ata_use_lba) {
         ata_outb(io + 6u, (u8)((ata_dev.slave ? 0xF0u : 0xE0u) | ((lba >> 24) & 0x0Fu)));
         ata_io_delay(ctrl);
@@ -309,6 +329,8 @@ int ata_read_sectors(unsigned int lba, unsigned int count, unsigned char *dst) {
             }
             ata_io_delay(ata_dev.ctrl_base);
         }
+        if (!ata_wait_ready(io, 0))
+            return 0;
         done += chunk;
     }
     return 1;
@@ -358,6 +380,8 @@ int ata_flush(void) {
     extern void serial_puts(const char *s);
     u16 io = ata_dev.io_base;
     u16 ctrl = ata_dev.ctrl_base;
+    if (!ata_wait_idle(io, ctrl))
+        return 0;
     ata_outb(io + 6u, ata_dev.slave ? 0xB0u : 0xA0u);
     ata_io_delay(ctrl);
     ata_outb(io + 7u, ATA_CMD_CACHE_FLUSH);
