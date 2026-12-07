@@ -291,6 +291,49 @@ int main(void)
         CHECK(copy.tag == 9);
     }
 
+    /* ---- compound assignment with a wider _BitInt RHS (C23 6.5.16.2) ----
+     * The operation happens in the wide common type; the divisor must not be
+     * truncated to the LHS width (2^40 / 2^70 would become 0 -> SIGFPE). */
+    {
+        int i = 10;
+        long long ll = 10;
+
+        i /= (ONE128 << 40);
+        CHECK(i == 0);
+        i = 10;
+        i %= (ONE128 << 40);
+        CHECK(i == 10);
+        i = -10;
+        i %= (unsigned _BitInt(128))3uwb; /* (2^128 - 10) % 3 == 0 */
+        CHECK(i == 0);
+        CHECK((i = 100, (i /= (ONE128 << 40))) == 0);
+
+        ll /= (ONE128 << 70);
+        CHECK(ll == 0);
+        ll = 10;
+        ll %= (ONE128 << 70);
+        CHECK(ll == 10);
+        ll = -10;
+        ll %= (unsigned _BitInt(128))3uwb;
+        CHECK(ll == 0);
+    }
+
+    {
+        _BitInt(40) b40 = -10;
+        unsigned int ui = 0xFFFFFFFFu;
+        _Bool bv = 1;
+
+        b40 %= (unsigned _BitInt(128))3uwb;
+        CHECK(b40 == 0);
+        ui /= (ONE128 << 40);
+        CHECK(ui == 0);
+        ui = 0xFFFFFFFFu;
+        ui %= (ONE128 << 40);
+        CHECK(ui == 0xFFFFFFFFu);
+        bv /= (_BitInt(128))-1wb; /* 1 / -1 = -1 -> _Bool 1 */
+        CHECK(bv == 1);
+    }
+
     /* ---- global initializers ---- */
     CHECK(g_u128 == 0x123456789abcdef0uwb);
     CHECK(g_s128 == -0x123456789abcdef0wb);

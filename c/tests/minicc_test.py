@@ -796,6 +796,10 @@ TESTS = [
     ("T_23AU.BIN", "M12:C23:PASS",
      [("T_C23_AUDIT.C", load_test_source("T_C23_AUDIT.C"))],
      ["-I", str(ROOT / "c" / "tests")]),
+    # Complex overflow: |x| >= 1420 must keep a mathematically zero component
+    # at +-0 instead of Inf * 0 = NaN (csinh/ccosh/csin/ccos).
+    ("T_CXOVF.BIN", "M23:CXOVF:PASS",
+     [("T_CX_OVERFLOW.C", load_test_source("T_CX_OVERFLOW.C"))], []),
 ]
 
 
