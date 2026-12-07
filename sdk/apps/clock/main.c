@@ -152,17 +152,12 @@ static void cal_clamp_day(void) {
 }
 
 static void cal_shift_month(int delta) {
-    g_cal_mon += delta;
-    while (g_cal_mon < 1) {
-        g_cal_mon += 12;
-        g_cal_year--;
-    }
-    while (g_cal_mon > 12) {
-        g_cal_mon -= 12;
-        g_cal_year++;
-    }
-    if (g_cal_year < 1970) g_cal_year = 1970;
-    if (g_cal_year > 2099) g_cal_year = 2099;
+    int total = (g_cal_year - 1970) * 12 + (g_cal_mon - 1) + delta;
+    int max_total = (2099 - 1970) * 12 + 11;
+    if (total < 0) total = 0;
+    if (total > max_total) total = max_total;
+    g_cal_year = 1970 + total / 12;
+    g_cal_mon = 1 + total % 12;
     cal_clamp_day();
 }
 
@@ -170,6 +165,10 @@ static void cal_jump_today(const struct minios_rtc *rtc) {
     g_cal_year = (int)rtc->year;
     g_cal_mon = (int)rtc->month;
     g_sel_day = (int)rtc->day;
+    if (g_cal_year < 1970) g_cal_year = 1970;
+    if (g_cal_year > 2099) g_cal_year = 2099;
+    if (g_cal_mon < 1) g_cal_mon = 1;
+    if (g_cal_mon > 12) g_cal_mon = 12;
     cal_clamp_day();
 }
 

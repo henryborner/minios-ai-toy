@@ -98,6 +98,8 @@ static int run_snake(int selftest) {
                 rows = (ch - 14) / SNAKE_CELL;
                 if (cols < 8) cols = 8;
                 if (rows < 6) rows = 6;
+                cx = cols / 2;
+                cy = rows / 2;
                 if (fx < 0) fx = 0;
                 if (fx > cols - 1) fx = cols - 1;
                 if (fy < 0) fy = 0;

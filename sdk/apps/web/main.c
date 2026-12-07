@@ -253,8 +253,14 @@ static void resolve_href(const char *href, char *out, size_t cap)
         ci_starts(href, "about:")) {
         /* https is passed through untouched rather than joined to the current
          * host: fetch_http_once() then rejects it with a clear message instead
-         * of us building http://host/https://... */
-        snprintf(out, cap, "%s", href);
+         * of us building http://host/https://... ; strip any #fragment. */
+        size_t fl = 0u;
+        for (p = href; *p && *p != '#'; p++) {
+            if (fl + 1u < cap)
+                out[fl++] = *p;
+        }
+        if (cap > 0u)
+            out[fl] = '\0';
         return;
     }
     if (href[0] == '/' && href[1] == '/') {
@@ -283,10 +289,11 @@ static void resolve_href(const char *href, char *out, size_t cap)
         return;
     }
     if (rl == 0u || ref[0] == '?') {
-        /* Query/fragment-only reference: stay on the current document path. */
+        /* Query/fragment-only reference: stay on the current document path.
+         * Fragment-only (#top) preserves the existing ?query; ?query replaces it. */
         snprintf(dir, sizeof(dir), "%s", g_cur_path);
         cut = dir;
-        while (*cut && *cut != '?' && *cut != '#')
+        while (*cut && *cut != '#' && (rl == 0u || *cut != '?'))
             cut++;
         *cut = '\0';
         if (g_cur_port != 80u)
@@ -884,7 +891,7 @@ static void load_url(const char *url, int view_w, int push_hist)
             }
             break;
         }
-        if (ok != 0 && redirects >= 3) {
+        if (ok != 0 && redirects >= 3 && !ci_starts(cur, "https://")) {
             /* The loop ran out of hops while still being redirected; do not
              * leave the previous page's status text in the status bar. */
             snprintf(g_status, sizeof(g_status), "Too many redirects");

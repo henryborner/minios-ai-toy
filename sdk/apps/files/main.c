@@ -1688,7 +1688,7 @@ static int run_desktop(void) {
         }
 
         uint32_t now_ms = minios_ticks_ms();
-        if (d_modal == MODAL_NONE && !d_drag_active &&
+        if (d_modal == MODAL_NONE && !d_drag_active && ui.open_popup_id == 0 &&
             (uint32_t)(now_ms - last_poll_ms) >= 2000u) {
             last_poll_ms = now_ms;
             uint32_t nsig = desk_scan_dir();

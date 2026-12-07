@@ -92,7 +92,9 @@ static int parse_wav(FILE *f, struct wav_info *wi) {
     }
     if (!got_fmt || !got_data || wi->data_size == 0u || wi->byte_rate == 0u)
         return -1;
-    wi->duration_s = (wi->data_size + wi->byte_rate / 2u) / wi->byte_rate;
+    wi->duration_s = (uint32_t)(((uint64_t)wi->data_size +
+                                 (uint64_t)(wi->byte_rate / 2u)) /
+                                (uint64_t)wi->byte_rate);
     return 0;
 }
 

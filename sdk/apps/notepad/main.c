@@ -1069,6 +1069,16 @@ static int ci_lower_ch(int c) {
     return c;
 }
 
+static int ci_eq(const char *a, const char *b) {
+    while (*a && *b) {
+        if (ci_lower_ch((unsigned char)*a) != ci_lower_ch((unsigned char)*b))
+            return 0;
+        a++;
+        b++;
+    }
+    return *a == *b;
+}
+
 static void fmt_int(char *out, int v) {
     char rev[16];
     int p = 0, q = 0;
@@ -1908,7 +1918,7 @@ int main(int argc, char **argv) {
                 g_modal = MODAL_NONE;
                 ui.focus_id = 0;
                 if (clean[0]) {
-                    if (g_truncated && strcmp(clean, g_name) == 0) {
+                    if (g_truncated && ci_eq(clean, g_name)) {
                         strcpy(g_status, "Truncated file: use Save As to avoid data loss");
                     } else if (save_file(clean)) {
                         strcpy(g_name, clean);
