@@ -28,6 +28,7 @@ This repository builds **MiniOS 2.0** (`MiniOS-C.img`), a 32-bit x86 protected-m
 ## MiniCC Blueprint & Standalone Mirror
 - For all MiniCC work, read `docs/minicc-execution-plan.zh-CN.md` first and strictly follow the milestone boundaries, file layout, and acceptance checks defined there.
 - **Standalone MiniCC mirror**: `E:/VibeCoding/minicc-ai-toy` (`origin`: `https://github.com/henryborner/minicc-ai-toy.git`, branch `main`). Whenever `c/minicc/` changes are pushed here, also sync `src/`, `rt/`, and `test_frontend.c` to `minicc-ai-toy` (merge `build_minicc.py` changes carefully — **never overwrite** its standalone root paths), verify with `python build_minicc.py --rt-only --test-frontend --host --cc` (setting `NASM=E:/VibeCoding/ostest/tools/nasm-2.16.03/nasm.exe` if needed), then commit and push `main`.
+- **Local-only notes**: If an untracked `AGENTS.local.md` exists in the repo root, read it when working on local/remote test infrastructure (e.g., continuous fuzzing servers). Never commit or push `AGENTS.local.md`.
 
 ## Context & Quota Discipline (OpenCode / Large Files)
 - Never read entire >1,000-line files (`c/kernel.c`, `c/gui.c`, `c/minicc/src/*.c`) or generated files (`c/minicc/gen/rt_embed.h`). Use `docs/CODE_MAP.md` or `python tools/codemap.py find <sym>` to locate exact lines, then read <=200-line slices.
