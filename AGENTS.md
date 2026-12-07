@@ -25,8 +25,9 @@ This repository builds **MiniOS 2.0** (`MiniOS-C.img`), a 32-bit x86 protected-m
 - MiniFS is read-only (LBA `584..2559`), RAMFS is writable in-memory, SaveFS MSV3 (LBA `2560..2819`) atomically snapshots up to 16 RAMFS files / 129 sectors (64.5 KB).
 - Filenames are flat, uppercase ASCII, max 15 characters (`char name[16]`), no directories.
 
-## MiniCC Blueprint
-For all MiniCC work, read `docs/minicc-execution-plan.zh-CN.md` first and strictly follow the milestone boundaries, file layout, and acceptance checks defined there.
+## MiniCC Blueprint & Standalone Mirror
+- For all MiniCC work, read `docs/minicc-execution-plan.zh-CN.md` first and strictly follow the milestone boundaries, file layout, and acceptance checks defined there.
+- **Standalone MiniCC mirror**: `E:/VibeCoding/minicc-ai-toy` (`origin`: `https://github.com/henryborner/minicc-ai-toy.git`, branch `main`). Whenever `c/minicc/` changes are pushed here, also sync `src/`, `rt/`, and `test_frontend.c` to `minicc-ai-toy` (merge `build_minicc.py` changes carefully — **never overwrite** its standalone root paths), verify with `python build_minicc.py --rt-only --test-frontend --host --cc` (setting `NASM=E:/VibeCoding/ostest/tools/nasm-2.16.03/nasm.exe` if needed), then commit and push `main`.
 
 ## Context & Quota Discipline (OpenCode / Large Files)
 - Never read entire >1,000-line files (`c/kernel.c`, `c/gui.c`, `c/minicc/src/*.c`) or generated files (`c/minicc/gen/rt_embed.h`). Use `docs/CODE_MAP.md` or `python tools/codemap.py find <sym>` to locate exact lines, then read <=200-line slices.
