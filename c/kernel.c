@@ -4865,12 +4865,13 @@ int task_kill_pid(u32 pid) {
      * slots and a killed audio task left SB16 DMA running. */
     task_release_io_owners(tpid);
     task_free_frames(target);
-    tasks[target].reap_pending = tasks[target].parent_pid != 0;
-    wake_parent(target);
-    if (tasks[target].parent_pid == 0 && tasks[target].state == TASK_DONE) {
-        tasks[target].reap_pending = 0;
+    if (tasks[target].parent_pid == 0) {
         tasks[target].state = TASK_FREE;
+        tasks[target].reap_pending = 0;
         tasks[target].frames_freed = 0;
+    } else {
+        tasks[target].reap_pending = 1;
+        wake_parent(target);
     }
     extern void gui_canvas_release_owner(u32 pid);
     extern void gui_prompt_console(int cid);
@@ -5667,8 +5668,9 @@ static int run_user_module_ex(const char *name, int argc,
     }
 
     u8 *base = (u8 *)BIG_CODE_PHYS;
-    if (!image_is_mex1(base, size) && !image_is_ump1(base, size) &&
-        size > FS_MAX_FILE) {
+    if (size == 0 ||
+        (!image_is_mex1(base, size) && !image_is_ump1(base, size) &&
+         size > FS_MAX_FILE)) {
         gui_sys_print("[user-mod] bad header.\n");
         __asm__ __volatile__("sti");
         return 0;
@@ -6091,14 +6093,38 @@ static void pipe_release_task(int slot) {
         return;
     u32 w = tasks[slot].pipe_w_id;
     u32 r = tasks[slot].pipe_r_id;
-    if (w && w <= NPIPES)
-        pipe_close_write((int)w - 1);
-    if (r && r <= NPIPES)
-        pipe_close_read((int)r - 1);
     tasks[slot].pipe_w_id = 0;
     tasks[slot].pipe_r_id = 0;
     tasks[slot].stdio_in_pipe = 0;
     tasks[slot].stdio_out_pipe = 0;
+    if (w && w <= NPIPES) {
+        int other_w = 0;
+        for (int t = 1; t < task_cap; t++) {
+            if (t == slot || tasks[t].state == TASK_FREE ||
+                tasks[t].state == TASK_DONE)
+                continue;
+            if (tasks[t].pipe_w_id == (u8)w || tasks[t].stdio_out_pipe == (u8)w) {
+                other_w = 1;
+                break;
+            }
+        }
+        if (!other_w)
+            pipe_close_write((int)w - 1);
+    }
+    if (r && r <= NPIPES) {
+        int other_r = 0;
+        for (int t = 1; t < task_cap; t++) {
+            if (t == slot || tasks[t].state == TASK_FREE ||
+                tasks[t].state == TASK_DONE)
+                continue;
+            if (tasks[t].pipe_r_id == (u8)r || tasks[t].stdio_in_pipe == (u8)r) {
+                other_r = 1;
+                break;
+            }
+        }
+        if (!other_r)
+            pipe_close_read((int)r - 1);
+    }
     /* Reap pipes this task created and never handed on - otherwise the slot
      * and its 4 KiB page leak for the rest of the boot.  A background
      * pipeline's children may still be using one, though, so only free it
@@ -6113,7 +6139,9 @@ static void pipe_release_task(int slot) {
                 tasks[t].state == TASK_DONE)
                 continue;
             if (tasks[t].pipe_r_id == (u8)(id + 1) ||
-                tasks[t].pipe_w_id == (u8)(id + 1)) {
+                tasks[t].pipe_w_id == (u8)(id + 1) ||
+                tasks[t].stdio_in_pipe == (u8)(id + 1) ||
+                tasks[t].stdio_out_pipe == (u8)(id + 1)) {
                 held = 1;
                 break;
             }
@@ -6361,8 +6389,10 @@ int vfs_file_exists(const char *name) {
 }
 
 static int ramfile_create(const char *name) {
-    if (fs_snapshot_busy)
+    if (fs_snapshot_busy) {
+        task_set_errno(K_EBUSY);
         return -1;
+    }
     int idx = -1;
     for (int i = 0; i < ramfile_cap; i++) {
         if (!ramfiles[i].used) {
@@ -6701,6 +6731,7 @@ int serial_upload_file(const char *name) {
     ramfiles[idx].size = 0;
     u8 tmp[256];
     u32 n = 0, tn = 0;
+    int ok = 1;
     u8 old_busy = runtime_busy;
     runtime_busy = 1;
     gui_sys_print("[serial] send bytes, end with Ctrl-Z...\n");
@@ -6711,23 +6742,31 @@ int serial_upload_file(const char *name) {
         tmp[tn++] = (u8)ch;
         if (tn == sizeof(tmp)) {
             if (idx >= ramfile_cap || !ramfiles[idx].used ||
-                !name16_eq(ramfiles[idx].name, saved_name))
+                !name16_eq(ramfiles[idx].name, saved_name)) {
+                ok = 0;
                 break;
-            if (ramfile_rw(&ramfiles[idx], n, tmp, tn, 1) != (int)tn)
+            }
+            if (ramfile_rw(&ramfiles[idx], n, tmp, tn, 1) != (int)tn) {
+                ok = 0;
                 break;
+            }
             n += tn;
             tn = 0;
         }
     }
-    if (tn && idx < ramfile_cap && ramfiles[idx].used &&
-        name16_eq(ramfiles[idx].name, saved_name) &&
-        ramfile_rw(&ramfiles[idx], n, tmp, tn, 1) == (int)tn)
-        n += tn;
+    if (ok && tn) {
+        if (idx < ramfile_cap && ramfiles[idx].used &&
+            name16_eq(ramfiles[idx].name, saved_name) &&
+            ramfile_rw(&ramfiles[idx], n, tmp, tn, 1) == (int)tn)
+            n += tn;
+        else
+            ok = 0;
+    }
     runtime_busy = old_busy;
     if (idx < ramfile_cap && ramfiles[idx].used &&
         name16_eq(ramfiles[idx].name, saved_name))
         ramfiles[idx].size = n;
-    gui_sys_print("[serial] upload done: ");
+    gui_sys_print(ok ? "[serial] upload done: " : "[serial] upload failed: ");
     if (n >= 100000) gui_sys_print("?");
     else {
         char b[12];
@@ -6738,7 +6777,7 @@ int serial_upload_file(const char *name) {
         while (i) gui_sys_print((char[]){ b[--i], 0 });
     }
     gui_sys_print(" bytes.\n");
-    return 1;
+    return ok;
 }
 
 static int serial_u32_buf(char *b, int i, u32 v) {
@@ -7450,13 +7489,20 @@ static int vfs_c_open_ro(int vol_idx, const char *kpath, struct fd_entry *e) {
 }
 
 static int vfs_c_open_ex(int vol_idx, const char *kpath, unsigned int flags, struct fd_entry *e) {
-    const char *name = strip_c_drive(kpath);
-    if (!name[0]) {
+    const char *raw_name = strip_c_drive(kpath);
+    if (!raw_name[0]) {
         task_set_errno(K_EINVAL);
         return -1;
     }
-    if (fs_snapshot_busy && (flags & (O_CREAT | O_TRUNC)))
+    if (fs_snapshot_busy && (flags & (O_CREAT | O_TRUNC))) {
+        task_set_errno(K_EBUSY);
         return -1;
+    }
+    char name[16];
+    int ni = 0;
+    for (; ni < 15 && raw_name[ni]; ni++)
+        name[ni] = raw_name[ni];
+    name[ni] = 0;
     int ri = ramfile_find(name);
     if (ri >= 0) {
         e->kind = 1;
@@ -7549,8 +7595,10 @@ static int vfs_c_write(struct fd_entry *f, const unsigned char *buf, unsigned in
     if (f->ram_index >= ramfile_cap || !ramfiles[f->ram_index].used)
         return -1;
     struct ramfile *r = &ramfiles[f->ram_index];
-    if (fs_snapshot_busy)
+    if (fs_snapshot_busy) {
+        task_set_errno(K_EBUSY);
         return -1;
+    }
     if (f->append)
         f->offset = r->size;
     if (len == 0)
@@ -7627,8 +7675,10 @@ static int vfs_c_stat(int vol_idx, const char *kpath, struct user_stat *out) {
 static int vfs_c_unlink(int vol_idx, const char *kpath) {
     (void)vol_idx;
     const char *name = strip_c_drive(kpath);
-    if (fs_snapshot_busy)
+    if (fs_snapshot_busy) {
+        task_set_errno(K_EBUSY);
         return -1;
+    }
     int ri = ramfile_find(name);
     if (ri < 0) {
         task_set_errno(K_ENOENT);
@@ -7641,9 +7691,20 @@ static int vfs_c_unlink(int vol_idx, const char *kpath) {
 static int vfs_c_rename(int vol_idx, const char *kold, const char *knew) {
     (void)vol_idx;
     const char *old_name = strip_c_drive(kold);
-    const char *new_name = strip_c_drive(knew);
-    if (fs_snapshot_busy || !old_name[0] || !new_name[0])
+    const char *raw_new = strip_c_drive(knew);
+    if (fs_snapshot_busy) {
+        task_set_errno(K_EBUSY);
         return -1;
+    }
+    if (!old_name[0] || !raw_new[0]) {
+        task_set_errno(K_EINVAL);
+        return -1;
+    }
+    char new_name[16];
+    int ni = 0;
+    for (; ni < 15 && raw_new[ni]; ni++)
+        new_name[ni] = raw_new[ni];
+    new_name[ni] = 0;
     int src = ramfile_find(old_name);
     if (src < 0) {
         task_set_errno(K_ENOENT);
@@ -7655,8 +7716,6 @@ static int vfs_c_rename(int vol_idx, const char *kold, const char *knew) {
     if (dst >= 0 && dst != src)
         ramfile_delete(dst);
     for (int i = 0; i < 16; i++)
-        ramfiles[src].name[i] = 0;
-    for (int i = 0; i < 15 && new_name[i]; i++)
         ramfiles[src].name[i] = new_name[i];
     return 0;
 }
@@ -7781,15 +7840,24 @@ static int vfs_fat32_seek(struct fd_entry *f, int offset, int whence) {
 }
 
 static int vfs_fat32_close(struct fd_entry *f) {
+    int r = 0;
+    int fe = 0;
     if (f->fat.dirty) {
         __asm__ __volatile__("sti");
         if (kernel_ata_lock()) {
-            (void)fat32_close(&f->fat);
+            r = fat32_close(&f->fat);
+            if (r < 0)
+                fe = fat32_last_errno();
             kernel_ata_unlock();
+        } else {
+            r = -1;
+            fe = K_EBUSY;
         }
         __asm__ __volatile__("cli");
     }
-    return 0;
+    if (r < 0)
+        task_set_errno(fe ? fe : K_EIO);
+    return r;
 }
 
 static int vfs_fat32_stat(int vol_idx, const char *kpath, struct user_stat *out) {
@@ -8471,10 +8539,14 @@ static void sys_sync_call(u32 arg, u32 frame) {
     (void)arg;
     __asm__ __volatile__("sti");
     int r = mram_no_floppy() ? 1 : savefs_sync();
-    if (fat32_mounted() && kernel_ata_lock()) {
-        if (!fat32_flush())
+    if (fat32_mounted()) {
+        if (!kernel_ata_lock()) {
             r = 0;
-        kernel_ata_unlock();
+        } else {
+            if (!fat32_flush())
+                r = 0;
+            kernel_ata_unlock();
+        }
     }
     __asm__ __volatile__("cli");
     SYS_RET(frame) = r ? 0 : 0xFFFFFFFFu;
@@ -8673,6 +8745,11 @@ static void sys_poll_ctrl_c(u32 arg, u32 frame) {
         tasks[current_task].sig_pending &= (u8)~SIGINT;
         found = 1;
     }
+    if (scheduler_active && current_task > 0 && current_task < task_cap &&
+        (tasks[current_task].stdio_in_pipe != 0 || tasks[current_task].bg)) {
+        SYS_RET(frame) = (u32)found;
+        return;
+    }
     int cid = current_console_id();
     if (cid < 0 || cid >= kbd_console_count)
         cid = 0;
@@ -8782,7 +8859,6 @@ static void sys_pipe_call(u32 arg, u32 frame) {
          * page out from under its sibling is exactly what op 0 used to allow
          * for everyone. */
         if (current_task > 0 && current_task < task_cap && pipes[id].used &&
-            pipes[id].owner_pid != 0u &&
             pipes[id].owner_pid != tasks[current_task].pid) {
             task_set_errno(K_EBADF);
             SYS_RET(frame) = 0xFFFFFFFFu;
@@ -9240,12 +9316,16 @@ static void sys_net(u32 arg, u32 frame) {
         }
     } else if (op == 2) {
         u32 cfg[3];
-        if (copy_from_user(cfg, SYS_ARG2(frame), sizeof(cfg)) && kernel_net_lock()) {
+        if (!copy_from_user(cfg, SYS_ARG2(frame), sizeof(cfg))) {
+            task_set_errno(K_EFAULT);
+            SYS_RET(frame) = 0xFFFFFFFFu;
+        } else if (!kernel_net_lock()) {
+            task_set_errno(K_EBUSY);
+            SYS_RET(frame) = 0xFFFFFFFFu;
+        } else {
             int r = net_set_cfg(cfg[0], cfg[1], cfg[2]);
             kernel_net_unlock();
             SYS_RET(frame) = (r == 0) ? 0u : 0xFFFFFFFFu;
-        } else {
-            SYS_RET(frame) = 0xFFFFFFFFu;
         }
     } else if (op == 3) {
         struct user_udp_req req;

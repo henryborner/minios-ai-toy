@@ -165,7 +165,7 @@ detect_memory:
         shl     eax, 16
         mov     [di + 32], eax
         mov     byte [di + 40], 1
-        inc     ax
+        mov     ax, 2
 .e801_done:
         mov     [0x1808], ax
 .ok_ret:

@@ -1576,6 +1576,10 @@ static void term_sgr(struct console *c) {
 }
 
 static int term_ansi_final(struct console *c, char ch) {
+    /* Private-mode sequences (e.g. CSI ?25l / ?25h) are consumed silently. */
+    if (c->ansi_len > 0 && (c->ansi_buf[0] == '?' || c->ansi_buf[0] == '<' ||
+                            c->ansi_buf[0] == '=' || c->ansi_buf[0] == '>'))
+        return 1;
     int p0 = 0, p1 = 0, pn = 0, cur_v = 0, any = 0;
     for (int i = 0; i <= c->ansi_len; i++) {
         char d = (i < c->ansi_len) ? c->ansi_buf[i] : ';';
@@ -1586,7 +1590,7 @@ static int term_ansi_final(struct console *c, char ch) {
         } else if (d == ';') {
             if (pn == 0 && any) p0 = cur_v;
             else if (pn == 1 && any) p1 = cur_v;
-            if (any || pn > 0) pn++;
+            if (i < c->ansi_len || any || pn > 0) pn++;
             cur_v = 0;
             any = 0;
         }
@@ -1616,30 +1620,52 @@ static int term_ansi_final(struct console *c, char ch) {
         if (c->col >= c->cols) c->col = c->cols - 1;
         mark_console_rect(c);
     } else if (ch == 'H' || ch == 'f') {
-        if (pn >= 2) {
-            int top = c->n > c->rows ? c->n - c->rows : 0;
-            int r = top + (p0 > 0 ? p0 - 1 : 0);
-            int col = (p1 > 0) ? p1 - 1 : 0;
-            if (r >= c->n) r = c->n - 1;
-            if (r < 0) r = 0;
-            if (col >= c->cols) col = c->cols - 1;
-            if (col < 0) col = 0;
-            c->cur = r;
-            c->col = col;
-        } else {
-            c->col = 0;
-        }
+        int top = c->n > c->rows ? c->n - c->rows : 0;
+        int r = top + (p0 > 0 ? p0 - 1 : 0);
+        int col = (p1 > 0) ? p1 - 1 : 0;
+        if (r >= c->n) r = c->n - 1;
+        if (r < 0) r = 0;
+        if (col >= c->cols) col = c->cols - 1;
+        if (col < 0) col = 0;
+        c->cur = r;
+        c->col = col;
         mark_console_rect(c);
     } else if (ch == 'K') {
-        int start = (p0 == 2) ? 0 : c->col;
         int pr = term_phys(c, c->cur);
-        mark_cells(c, c->cur, start, c->cols);
-        for (int i = start; i < TERM_COLS; i++) {
+        int start = (p0 == 2 || p0 == 1) ? 0 : c->col;
+        int end = (p0 == 1) ? (c->col + 1) : TERM_COLS;
+        if (end > TERM_COLS) end = TERM_COLS;
+        mark_cells(c, c->cur, start, (p0 == 1) ? (c->col + 1) : c->cols);
+        for (int i = start; i < end; i++) {
             c->term[pr][i] = 0;
             term_attr_put(c, c->cur, i, c->cur_attr);
         }
     } else if (ch == 'J') {
-        term_clear(c);
+        if (p0 == 2 || p0 == 3) {
+            term_clear(c);
+        } else if (p0 == 1) {
+            int top = c->n > c->rows ? c->n - c->rows : 0;
+            for (int r = top; r <= c->cur && r < c->n; r++) {
+                int pr = term_phys(c, r);
+                int end = (r == c->cur) ? (c->col + 1) : TERM_COLS;
+                if (end > TERM_COLS) end = TERM_COLS;
+                for (int i = 0; i < end; i++) {
+                    c->term[pr][i] = 0;
+                    term_attr_put(c, r, i, c->cur_attr);
+                }
+            }
+            mark_console_rect(c);
+        } else {
+            for (int r = c->cur; r < c->n; r++) {
+                int pr = term_phys(c, r);
+                int start = (r == c->cur) ? c->col : 0;
+                for (int i = start; i < TERM_COLS; i++) {
+                    c->term[pr][i] = 0;
+                    term_attr_put(c, r, i, c->cur_attr);
+                }
+            }
+            mark_console_rect(c);
+        }
     }
     return 1;
 }
@@ -1654,7 +1680,8 @@ static void term_putc_mode(struct console *c, char ch, int insert) {
                 c->esc = 0;
             }
         } else {
-            if ((ch >= '0' && ch <= '9') || ch == ';') {
+            if ((ch >= '0' && ch <= '9') || ch == ';' ||
+                (c->ansi_len == 0 && (ch == '?' || ch == '<' || ch == '=' || ch == '>'))) {
                 if (c->ansi_len < 7)
                     c->ansi_buf[c->ansi_len++] = ch;
                 return;
@@ -5321,7 +5348,9 @@ static void __attribute__((unused)) snap_window(int id, int mode) {
         gui_toggle_maximize(id);
         return;
     }
-    sync_console_layout(id);
+    int ci = console_index_for_window(id);
+    if (ci >= 0)
+        sync_console_layout(ci);
     focus_window(id);
 }
 

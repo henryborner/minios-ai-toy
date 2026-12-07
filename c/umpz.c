@@ -370,6 +370,8 @@ int umpz_maybe_inflate_scratch(unsigned char *dst, unsigned int max,
     if (!dst || !io_size)
         return 0;
     size = *io_size;
+    if (size > max)
+        return 0;
     if (size < UMPZ_HEADER)
         return 1;
     if (dst[0] != UMPZ_MAGIC0 || dst[1] != UMPZ_MAGIC1 ||

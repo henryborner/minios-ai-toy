@@ -153,8 +153,11 @@ static int fdc_recalibrate(void) {
     fdc_irq_seen = 0;
     if (!fdc_write(0x07) || !fdc_write(0x00))
         return 0;
-    if (!wait_irq(2000))
+    if (!wait_irq(2000)) {
+        fdc_ready = 0;
+        cur_cyl = 0xFF;
         return 0;
+    }
     fdc_sense();
     cur_cyl = 0;
     cur_head = 0;
@@ -167,10 +170,16 @@ static int fdc_seek(u8 cyl, u8 head) {
     fdc_irq_seen = 0;
     if (!fdc_write(0x0F) ||
         !fdc_write(head ? 0x04 : 0x00) ||
-        !fdc_write(cyl))
+        !fdc_write(cyl)) {
+        fdc_ready = 0;
+        cur_cyl = 0xFF;
         return 0;
-    if (!wait_irq(2000))
+    }
+    if (!wait_irq(2000)) {
+        fdc_ready = 0;
+        cur_cyl = 0xFF;
         return 0;
+    }
     fdc_sense();
     cur_cyl = cyl;
     cur_head = head;

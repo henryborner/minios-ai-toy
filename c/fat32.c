@@ -984,6 +984,10 @@ static int dir_find(u32 dir_clus, const char *want_name, u8 out_de[32],
             }
         }
         c = fat_get(c);
+        if (c == FAT_ERR) {
+            f32_errno = F32_EIO;
+            return 0;
+        }
         steps++;
     }
     return 0;

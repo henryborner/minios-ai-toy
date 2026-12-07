@@ -25,7 +25,8 @@ _start:
         mov     ecx, KERNEL_BYTES / 4
         cld
         rep     movsd
-        jmp     .high_entry
+        mov     eax, .high_entry
+        jmp     eax
 
 .high:
 .high_entry:

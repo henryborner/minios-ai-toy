@@ -31,7 +31,16 @@ tramp_start:
 
         ; Clear CR4.PCIDE (17) before clearing CR0.PG (avoids #GP), and clear
         ; CR4.SMEP (20) / CR4.SMAP (21) since Ring-0 directly accesses user VA.
+        ; Intel SDM §4.10.1: clearing CR4.PCIDE while CR3[11:0] != 0 raises #GP,
+        ; so switch to PCID 0 first whenever firmware left PCIDE enabled.
         mov     rax, cr4
+        test    eax, (1 << 17)
+        jz      .no_pcid
+        mov     rdx, cr3
+        and     rdx, ~0xFFF
+        btr     rdx, 63
+        mov     cr3, rdx
+.no_pcid:
         and     eax, ~((1 << 17) | (1 << 20) | (1 << 21))
         mov     cr4, rax
 
