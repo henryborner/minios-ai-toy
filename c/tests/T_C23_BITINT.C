@@ -334,6 +334,48 @@ int main(void)
         CHECK(bv == 1);
     }
 
+    /* ---- bit-field lvalues with a wider _BitInt RHS (C23 6.5.16.2) ---- */
+    {
+        struct BF32 {
+            unsigned int u : 5;
+            int s : 5;
+        } b;
+        struct BF64 {
+            unsigned long long w : 40;
+            long long z : 40;
+        } q;
+
+        b.u = 10;
+        b.u /= (ONE128 << 40);
+        CHECK(b.u == 0);
+        b.u = 10;
+        b.u %= (ONE128 << 40);
+        CHECK(b.u == 10);
+        b.s = -10;
+        b.s %= (unsigned _BitInt(128))3uwb;
+        CHECK(b.s == 0);
+        b.u = (unsigned _BitInt(128))7uwb;
+        CHECK(b.u == 7);
+        b.s = (_BitInt(128))-3wb;
+        CHECK(b.s == -3);
+        b.u += (unsigned _BitInt(128))3uwb;
+        CHECK(b.u == 10);
+
+        q.w = 10;
+        q.w /= (ONE128 << 70);
+        CHECK(q.w == 0);
+        q.w = 10;
+        q.w %= (ONE128 << 70);
+        CHECK(q.w == 10);
+        q.z = -10;
+        q.z %= (unsigned _BitInt(128))3uwb;
+        CHECK(q.z == 0);
+        q.w = (unsigned _BitInt(128))7uwb;
+        CHECK(q.w == 7);
+        q.w += (unsigned _BitInt(128))3uwb;
+        CHECK(q.w == 10);
+    }
+
     /* ---- global initializers ---- */
     CHECK(g_u128 == 0x123456789abcdef0uwb);
     CHECK(g_s128 == -0x123456789abcdef0wb);
