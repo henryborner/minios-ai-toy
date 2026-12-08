@@ -34,17 +34,30 @@ on top of `9e36e6e` (facade).
 
 ## Note on byte identity
 
-The emitted bytes for the 971-case matrix are no longer byte-identical to the
-Phase 0 compiler (same text size, different layout).  This is caused by the
-facade's direct routing (and the i64 normalization call) changing label /
-instruction scheduling, not by a semantic change: all 971 cases and all guest
-tests pass.  The Phase 1 gate is therefore **observable output identity**, not
-raw binary equality.  If a future phase needs binary identity, compare a
-per-case disassembly rather than the whole UMP1 image.
+The 971-case matrix itself was measured byte-identical between the Phase 0 and
+Phase 1 compilers at `-O0` and `-O1` by the Phase 1 reviewer.  A raw hash
+comparison of `T_ASSIGN.BIN` is not meaningful because the test source gained
+new cases during the review; compare per-case output, not the whole image.
+The Phase 1 gate is **matrix/QEMU/T_ASSIGN output identity**, plus the
+`_BitInt(40)` assignment-expression normalization test.  If a future phase
+needs binary identity, compare per-case disassembly rather than the whole UMP1
+image.
+
+## Post-review follow-up
+
+- `0078c82`: FP LHS + complex RHS **simple** assignment (`d = z`) now uses
+  `fp_store_keep_ecx`, so the assignment expression result stays in ST0.
+  Added `(d = z) + 1.0` and `(f = z) + 1.0f` to `T_ASSIGN.C`.
+- `ca1ad60`: `cg_i64_gen_expr` no longer normalizes `ND_ASSIGN` a second time;
+  the facade owns the single `cg_bitint_norm` for i64/64-bit-bitfield
+  assignments.
+- `beebd1c`: UMP1 window raised to 3.5 MiB (`0x400000..0x780000`), matching the
+  new kernel memory map; `bootstrap_stage2_test.py` now passes with `-O1`.
+  `bootstrap_stage3_test.py` remains XF-BOOTSTRAP-002 (MiniFS capacity).
 
 ## Next
 
 Phase 2: parser `assign_off` for all compound assignments and wide simple `=`,
 `CgLvRef`, and the shared 32/64/wide divmod core.  Do not start it until the
-user's current `c/kernel.c` / `c/gui.c` work is committed, because Phase 2
-will require a full image/CC.BIN rebuild for the size gate.
+user's current `c/kernel.c` / `c/gui.c` / `c/minicc/rt` work is committed,
+because Phase 2 will require a full image/CC.BIN rebuild for the size gate.
