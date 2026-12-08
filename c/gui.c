@@ -155,6 +155,7 @@ struct canvas_state {
     int open, batch, key_capture, mouse_lock;
     int win_id;
     u32 owner_pid;
+    u32 key_bits[8];   /* keys currently delivered down to this canvas */
     char title[32];
     struct gui_canvas_event queue[32];
     u8 qhead, qtail;
@@ -940,37 +941,54 @@ static void bring_front(int id) {
     zorder[win_live - 1] = id;
 }
 
-/* Drop a relative-mouse grab.  The cursor was hidden while grabbed, so any
- * change of grab state has to repaint the saved cursor rectangle. */
-static void canvas_mouse_unlock_all(void) {
-    int changed = 0;
-    for (int i = 0; i < canvas_live; i++) {
-        if (canvases[i].mouse_lock) {
-            canvases[i].mouse_lock = 0;
-            changed = 1;
-        }
-    }
-    if (changed)
-        gui_mark_cursor_dirty();
+/* Forward declarations: these need canvas_push_event(), which is defined
+ * further down next to the canvas queue. */
+static void canvas_notify_focus(struct canvas_state *cs, int gained);
+static void canvas_notify_capture_lost(struct canvas_state *cs);
+static void canvas_release_keys(struct canvas_state *cs);
+
+static void canvas_mouse_clear(struct canvas_state *cs, int notify) {
+    if (!cs->mouse_lock)
+        return;
+    cs->mouse_lock = 0;
+    if (notify)
+        canvas_notify_capture_lost(cs);
+    gui_mark_cursor_dirty();
 }
 
-static void canvas_mouse_unlock_window(int wid) {
-    int changed = 0;
-    for (int i = 0; i < canvas_live; i++) {
-        if (canvases[i].win_id == wid && canvases[i].mouse_lock) {
-            canvases[i].mouse_lock = 0;
-            changed = 1;
-        }
+/* Drop a relative-mouse grab.  The cursor was hidden while grabbed, so any
+ * change of grab state has to repaint the saved cursor rectangle. */
+static void canvas_mouse_unlock_all(int notify) {
+    for (int i = 0; i < canvas_live; i++)
+        canvas_mouse_clear(&canvases[i], notify);
+}
+
+static void canvas_mouse_unlock_window(int wid, int notify) {
+    for (int i = 0; i < canvas_live; i++)
+        if (canvases[i].win_id == wid)
+            canvas_mouse_clear(&canvases[i], notify);
+}
+
+/* Called before focus_win changes: the old canvas loses focus, so give it a
+ * FOCUS(0), release every key it still thinks is held, then report a mouse
+ * grab loss. */
+static void canvas_focus_leave(void) {
+    int old = canvas_slot_for_window(focus_win);
+    if (old >= 0 && canvases[old].open) {
+        canvas_active = &canvases[old];
+        canvas_notify_focus(&canvases[old], 0);
+        canvas_release_keys(&canvases[old]);
+        canvas_mouse_clear(&canvases[old], 1);
     }
-    if (changed)
-        gui_mark_cursor_dirty();
+    /* Clear stale grabs that no longer belong to the focused window. */
+    canvas_mouse_unlock_all(0);
 }
 
 static void focus_window(int id) {
     if (id < 0 || id >= win_live)
         return;
     if (focus_win != id)
-        canvas_mouse_unlock_all();
+        canvas_focus_leave();
     wins[id].visible = 1;
     wins[id].minimized = 0;
     focus_win = id;
@@ -979,6 +997,11 @@ static void focus_window(int id) {
     if (ci >= 0) {
         sys_output = &consoles[ci];
         last_console = ci;
+    }
+    int slot = canvas_slot_for_window(id);
+    if (slot >= 0 && canvases[slot].open) {
+        canvas_active = &canvases[slot];
+        canvas_notify_focus(canvases + slot, 1);
     }
 }
 
@@ -1077,23 +1100,35 @@ int gui_canvas_is_open(void) {
     return 0;
 }
 
+int gui_canvas_capture_state(void) {
+    if (canvas_current_slot() < 0)
+        return 0;
+    return (canvas_key_capture ? GUI_CAPTURE_KEYBOARD : 0) |
+           (canvas_mouse_lock ? GUI_CAPTURE_MOUSE : 0);
+}
+
 void gui_canvas_capture(int flags) {
     if (canvas_current_slot() < 0)
         return;
-    int old_lock = canvas_mouse_lock;
+    struct canvas_state *cs = canvas_active;
+    int old_lock = cs->mouse_lock;
+    int old_keys = cs->key_capture;
     int new_lock = ((flags & GUI_CAPTURE_MOUSE) != 0) &&
-                   (canvas_active->win_id == focus_win);
-    canvas_key_capture = (flags & GUI_CAPTURE_KEYBOARD) ? 1 : 0;
+                   (cs->win_id == focus_win);
+    cs->key_capture = (flags & GUI_CAPTURE_KEYBOARD) ? 1 : 0;
+    if (old_keys && !cs->key_capture)
+        canvas_release_keys(cs);
     int changed = 0;
     if (new_lock) {
         for (int i = 0; i < canvas_live; i++) {
-            if (&canvases[i] != canvas_active && canvases[i].mouse_lock) {
-                canvases[i].mouse_lock = 0;
+            if (&canvases[i] != cs && canvases[i].mouse_lock) {
+                canvas_mouse_clear(&canvases[i], 1);
                 changed = 1;
             }
         }
     }
-    canvas_mouse_lock = new_lock;
+    canvas_active = cs;
+    cs->mouse_lock = new_lock;
     if (old_lock != new_lock || changed)
         gui_mark_cursor_dirty();
 }
@@ -1106,12 +1141,12 @@ static void focus_fallback(void) {
             return;
         }
     }
-    canvas_mouse_unlock_all();
+    canvas_focus_leave();
     focus_win = -1;
 }
 
 static void hide_window(int id) {
-    canvas_mouse_unlock_window(id);
+    canvas_mouse_unlock_window(id, 1);
     mark_window(id);
     wins[id].visible = 0;
     wins[id].minimized = 0;
@@ -1123,7 +1158,7 @@ static void hide_window(int id) {
 }
 
 static void minimize_window(int id) {
-    canvas_mouse_unlock_window(id);
+    canvas_mouse_unlock_window(id, 1);
     mark_window(id);
     wins[id].visible = 0;
     wins[id].minimized = 1;
@@ -3896,6 +3931,58 @@ static void canvas_push_event(u32 type, int x, int y, u32 buttons, u32 key) {
         kernel_wake_canvas_owner(canvas_active->owner_pid);
 }
 
+static int canvas_key_down(const struct canvas_state *cs, u8 key) {
+    return (cs->key_bits[key >> 5] & (1u << (key & 31u))) != 0;
+}
+
+static void canvas_key_set(struct canvas_state *cs, u8 key) {
+    cs->key_bits[key >> 5] |= 1u << (key & 31u);
+}
+
+static void canvas_key_clear(struct canvas_state *cs, u8 key) {
+    cs->key_bits[key >> 5] &= ~(1u << (key & 31u));
+}
+
+/* Synthesize KEY_UP for every key the app still believes is held.  Called
+ * when the canvas loses focus or disables keyboard capture, so a held W/Shift
+ * cannot leave the character running forever. */
+static void canvas_release_keys(struct canvas_state *cs) {
+    if (!cs)
+        return;
+    if (!cs->open) {
+        for (int i = 0; i < 8; i++)
+            cs->key_bits[i] = 0;
+        return;
+    }
+    canvas_active = cs;
+    for (int w = 0; w < 8; w++) {
+        u32 bits = cs->key_bits[w];
+        while (bits) {
+            int b = 0;
+            while (!(bits & (1u << b)))
+                b++;
+            u8 key = (u8)(w * 32 + b);
+            bits &= bits - 1u;
+            canvas_key_clear(cs, key);
+            canvas_push_event(GUI_EV_KEY_UP, 0, 0, 0, (u32)key);
+        }
+    }
+}
+
+static void canvas_notify_focus(struct canvas_state *cs, int gained) {
+    if (!cs || !cs->open)
+        return;
+    canvas_active = cs;
+    canvas_push_event(GUI_EV_FOCUS, 0, 0, 0, gained ? 1u : 0u);
+}
+
+static void canvas_notify_capture_lost(struct canvas_state *cs) {
+    if (!cs || !cs->open)
+        return;
+    canvas_active = cs;
+    canvas_push_event(GUI_EV_CAPTURE_LOST, 0, 0, 0, 0);
+}
+
 int gui_canvas_has_event(void) {
     if (canvas_current_slot() < 0)
         return 0;
@@ -4096,6 +4183,8 @@ int gui_canvas_open(const char *title) {
     canvas_mouse_lock = 0;
     canvas_target = canvas_buf;
     canvas_qhead = canvas_qtail = 0;
+    for (int k = 0; k < 8; k++)
+        canvas_active->key_bits[k] = 0;
     canvas_active->unpublished.count = 0;
     focus_window(id);
     mark_window(id);
@@ -4244,6 +4333,8 @@ void gui_canvas_release_owner(u32 pid) {
         canvas_active->buf_w = canvas_active->buf_h = 0;
         canvas_active->buf_pages = 0;
         canvas_qhead = canvas_qtail = 0;
+        for (int k = 0; k < 8; k++)
+            canvas_active->key_bits[k] = 0;
         canvases[i].unpublished.count = 0;
         canvases[i].owner_pid = 0;
     }
@@ -4274,6 +4365,8 @@ void gui_canvas_close(void) {
     canvas_active->buf_w = canvas_active->buf_h = 0;
     canvas_active->buf_pages = 0;
     canvas_qhead = canvas_qtail = 0;
+    for (int k = 0; k < 8; k++)
+        canvas_active->key_bits[k] = 0;
     canvas_active->unpublished.count = 0;
     canvas_active->owner_pid = 0;
 }
@@ -5604,7 +5697,8 @@ void gui_mouse_event_ex(int x, int y, int dx, int dy, int buttons) {
         int down = (buttons & ~last_buttons) & 7;
         int up = (last_buttons & ~buttons) & 7;
         if (dx || dy)
-            canvas_push_event(GUI_EV_MOUSE_MOVE, dx, dy, (u32)buttons, 0);
+            canvas_push_event(GUI_EV_MOUSE_MOVE, dx, dy,
+                              (u32)buttons | GUI_MOUSE_RELATIVE, 0);
         if (down)
             canvas_push_event(GUI_EV_MOUSE_DOWN, 0, 0, (u32)buttons, 0);
         if (up)
@@ -6001,15 +6095,22 @@ void gui_key_ex2(u8 key, u8 mods, int down) {
         int slot = canvas_slot_for_window(focus_win);
         if (slot >= 0) {
             canvas_active = &canvases[slot];
-            if (canvas_key_capture)
+            /* Only release keys this canvas actually received.  This keeps
+             * KEY_UP consistent even if capture flags changed mid-press. */
+            if (canvas_key_down(canvas_active, key)) {
+                canvas_key_clear(canvas_active, key);
                 canvas_push_event(GUI_EV_KEY_UP, 0, 0, (u32)mods, (u32)key);
+            }
         }
         return;
     }
     /* Esc always releases a mouse grab, even if a menu was opened while the
      * game owned the input focus.  The key itself is still delivered below. */
-    if (key == 27 && canvas_mouse_lock_slot() >= 0)
-        canvas_mouse_unlock_all();
+    if (key == 27) {
+        int lock_slot = canvas_mouse_lock_slot();
+        if (lock_slot >= 0)
+            canvas_mouse_clear(&canvases[lock_slot], 1);
+    }
     if (ctx_open) {
         if (key == 27)
             ctx_open = 0;
@@ -6054,7 +6155,10 @@ void gui_key_ex2(u8 key, u8 mods, int down) {
         int ci = canvas_slot_for_window(focus_win);
         if (ci >= 0) {
             canvas_active = &canvases[ci];
-            canvas_push_event(GUI_EV_KEY, 0, 0, (u32)mods, (u32)key);
+            if (canvas_key_capture) {
+                canvas_key_set(canvas_active, key);
+                canvas_push_event(GUI_EV_KEY, 0, 0, (u32)mods, (u32)key);
+            }
         }
         return;
     }

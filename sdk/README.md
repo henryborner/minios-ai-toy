@@ -176,22 +176,31 @@ The normal `<stdio.h>`/`<unistd.h>` stream API also works (`fopen`, `read`,
 `minios_canvas_circle(x, y, r, color, fill)`, `minios_canvas_text()`,
 `minios_canvas_blit(x, y, w, h, pixels)`, `minios_canvas_batch(on)`,
 `minios_canvas_present()`, `minios_canvas_event(&ev)`,
-`minios_canvas_capture(flags)`.
+`minios_canvas_capture(flags)`, `minios_canvas_capture_state()`.
 
 `minios_canvas_capture()` takes `MINIOS_CAPTURE_KEYBOARD` (1, route keys to
 this canvas) and `MINIOS_CAPTURE_MOUSE` (2, relative-mouse grab). Pass `3` for a
 3D game. While the mouse is grabbed the system cursor is hidden, absolute
 pointer motion stops, and `MINIOS_EV_MOUSE_MOVE` reports **unclamped screen
-deltas** in `x`/`y` (positive `y` is downward); button events carry `0,0`.
-Esc and losing focus release the grab automatically. Grab state is per focused
-canvas, so only one window can hold it.
+deltas** in `x`/`y` (positive `y` is downward) with `MINIOS_MOUSE_RELATIVE` set
+in `buttons`; button events carry `0,0`. After an Esc/focus-loss unlock the same
+event reports absolute canvas coordinates and **without** that bit, so an app
+must key relative mode off `buttons & MINIOS_MOUSE_RELATIVE`, not from its own
+assumption. Esc and losing focus release the grab automatically and enqueue a
+`MINIOS_EV_CAPTURE_LOST`; focus changes also enqueue `MINIOS_EV_FOCUS`
+(`key = 1` gained, `0` lost). `minios_canvas_capture_state()` returns the
+current `MINIOS_CAPTURE_*` mask. Grab state is per focused canvas, so only one
+window can hold it.
 
 `struct minios_canvas_event` reports `type` (`MINIOS_EV_MOUSE_DOWN`,
 `MINIOS_EV_MOUSE_UP`, `MINIOS_EV_MOUSE_MOVE`, `MINIOS_EV_KEY`,
-`MINIOS_EV_KEY_UP`, `MINIOS_EV_CLOSE`, `MINIOS_EV_RESIZE`, `MINIOS_EV_WHEEL`),
-canvas-relative `x`/`y`, `buttons`, `key`, `closed`, `width`, `height`. Key
-events use `MINIOS_EV_KEY` for press/repeat and `MINIOS_EV_KEY_UP` for release;
-`buttons` carries the modifier mask on both. Modifier keys themselves are
+`MINIOS_EV_KEY_UP`, `MINIOS_EV_CAPTURE_LOST`, `MINIOS_EV_FOCUS`,
+`MINIOS_EV_CLOSE`, `MINIOS_EV_RESIZE`, `MINIOS_EV_WHEEL`), canvas-relative
+`x`/`y`, `buttons`, `key`, `closed`, `width`, `height`. Key events use
+`MINIOS_EV_KEY` for press/repeat and `MINIOS_EV_KEY_UP` for release; `buttons`
+carries the modifier mask on both. When a canvas loses focus or disables
+keyboard capture, the kernel synthesizes `MINIOS_EV_KEY_UP` for every key still
+held, so games cannot leave a character running. Modifier keys themselves are
 reported as `MINIOS_KEY_SHIFT`, `MINIOS_KEY_CTRL` and `MINIOS_KEY_ALT`, so a
 game can implement run/fire/strafe without guessing. Other special keys use
 `MINIOS_KEY_*` (`ESC`, arrows, `HOME`, `END`, `DEL`, `PGUP`, `PGDN`).

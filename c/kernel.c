@@ -875,8 +875,8 @@ static int console_has_killable_fg_child(int cid);
 #define KBD_EV_MODS(e)    ((u8)(((e) >> 8) & 0x7Fu))
 #define KBD_EV_IS_UP(e)   (((e) & KBD_EV_RELEASE) != 0u)
 
-static u8 key_down_val[128];
-static u8 kbd_make_sc = 0xFF;
+static u8 key_down_val[256];
+static u16 kbd_make_sc = 0xFFFF;
 
 static void kbd_push_entry(u8 ch, u8 mods, int release) {
     int c = gui_focused_console();
@@ -895,8 +895,8 @@ static void kbd_push_entry(u8 ch, u8 mods, int release) {
 static void kbd_push(u8 ch) {
     if (key_debug)
         key_debug_byte("KBD CH=", ch);
-    if (kbd_make_sc != 0xFF)
-        key_down_val[kbd_make_sc & 0x7Fu] = ch;
+    if (kbd_make_sc != 0xFFFF)
+        key_down_val[kbd_make_sc] = ch;
     int c = gui_focused_console();
     if (c < 0 || c >= kbd_console_count)
         c = 0;
@@ -984,7 +984,7 @@ static void keyboard_scancode(u8 sc) {
     if (key_debug)
         key_debug_byte("KBD SC=", sc);
     int canvas_kbd = gui_canvas_keyboard();
-    kbd_make_sc = 0xFF;
+    kbd_make_sc = 0xFFFF;
     if (pause_seq) {
         if (sc == 0xC5) {
             pause_seq = 0;
@@ -1006,7 +1006,7 @@ static void keyboard_scancode(u8 sc) {
             ctrl_right_down = 1;
             ctrl_down = 1;
             ctrl_seen = 1;
-            kbd_make_sc = canvas_kbd ? 0x1D : 0xFF;
+            kbd_make_sc = canvas_kbd ? (u16)(0x80u | 0x1Du) : 0xFFFF;
             if (canvas_kbd)
                 kbd_push(KEY_CTRL);
             return;
@@ -1016,8 +1016,8 @@ static void keyboard_scancode(u8 sc) {
             ctrl_down = ctrl_left_down || ctrl_right_down;
             ctrl_seen = 1;
             if (!ctrl_down) {
-                u8 kv = key_down_val[0x1D];
-                key_down_val[0x1D] = 0;
+                u8 kv = key_down_val[0x80u | 0x1Du];
+                key_down_val[0x80u | 0x1Du] = 0;
                 if (kv)
                     kbd_push_release(kv);
             }
@@ -1026,7 +1026,7 @@ static void keyboard_scancode(u8 sc) {
         if (sc == 0x38) {
             alt_right_down = 1;
             alt_down = 1;
-            kbd_make_sc = canvas_kbd ? 0x38 : 0xFF;
+            kbd_make_sc = canvas_kbd ? (u16)(0x80u | 0x38u) : 0xFFFF;
             if (canvas_kbd)
                 kbd_push(KEY_ALT);
             return;
@@ -1035,22 +1035,22 @@ static void keyboard_scancode(u8 sc) {
             alt_right_down = 0;
             alt_down = alt_left_down || alt_right_down;
             if (!alt_down) {
-                u8 kv = key_down_val[0x38];
-                key_down_val[0x38] = 0;
+                u8 kv = key_down_val[0x80u | 0x38u];
+                key_down_val[0x80u | 0x38u] = 0;
                 if (kv)
                     kbd_push_release(kv);
             }
             return;
         }
         if (sc & 0x80) {
-            u8 make = sc & 0x7F;
+            u8 make = (u8)(0x80u | (sc & 0x7F));
             u8 kv = key_down_val[make];
             key_down_val[make] = 0;
             if (kv)
                 kbd_push_release(kv);
             return;
         }
-        kbd_make_sc = canvas_kbd ? sc : 0xFF;
+        kbd_make_sc = canvas_kbd ? (u16)(0x80u | sc) : 0xFFFF;
         if (sc == 0x1C)
             kbd_push('\n');
         else if (sc == 0x35)
@@ -1102,7 +1102,7 @@ static void keyboard_scancode(u8 sc) {
         }
         return;
     }
-    kbd_make_sc = canvas_kbd ? sc : 0xFF;
+    kbd_make_sc = canvas_kbd ? sc : 0xFFFF;
     if (sc == 0x38) {
         alt_left_down = 1;
         alt_down = 1;
@@ -8751,6 +8751,8 @@ static void sys_canvas(u32 arg, u32 frame) {
             SYS_RET(frame) = 0xFFFFFFFFu;
     } else if (op == 13) {
         task_canvas_wait_block(title, frame);
+    } else if (op == 14) {
+        SYS_RET(frame) = (u32)gui_canvas_capture_state();
     } else {
         SYS_RET(frame) = 0xFFFFFFFFu;
     }

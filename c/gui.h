@@ -31,6 +31,7 @@ int gui_runtime_keyboard_wanted(void);
 int gui_canvas_keyboard(void);
 int gui_canvas_is_open(void);
 int gui_canvas_mouse_locked(void);
+int gui_canvas_capture_state(void);
 void gui_canvas_capture(int flags);
 int kernel_pipe_reset(int id);
 int kernel_pipe_ls(int id);
@@ -59,10 +60,15 @@ struct gui_canvas_cmd {
 #define GUI_EV_RESIZE     6
 #define GUI_EV_WHEEL      7
 #define GUI_EV_KEY_UP     8
+#define GUI_EV_CAPTURE_LOST 9
+#define GUI_EV_FOCUS      10
 
 /* gui_canvas_capture(flags) bits. */
 #define GUI_CAPTURE_KEYBOARD  1
 #define GUI_CAPTURE_MOUSE     2
+
+/* GUI_EV_MOUSE_MOVE buttons bit: x/y are relative deltas, not canvas coords. */
+#define GUI_MOUSE_RELATIVE 0x80000000u
 
 #define GUI_CANVAS_FIXED_SIZE    1u
 #define GUI_CANVAS_CLOSE_CONFIRM 2u

@@ -53,6 +53,22 @@ static struct fat32_state *cur_vol = &f32_vols[0];
 
 static int f32_errno;
 
+/* Sparse cluster-chain index for backward/random reads.  Quake's PAK loader
+ * jumps all over a 44 MB file; without checkpoints every backward seek walked
+ * the FAT chain from cluster 0.  The cache is global because only one large
+ * file is hot at a time; keyed by volume + first cluster + size. */
+#define FAT32_CKPT_N 32u
+struct fat32_ckpt_cache {
+    u32 first_clus;
+    u32 size;
+    u32 idx[FAT32_CKPT_N];
+    u32 clus[FAT32_CKPT_N];
+    u8 n;
+    u8 vol;
+    u8 valid;
+};
+static struct fat32_ckpt_cache f32_ckpt;
+
 int fat32_last_errno(void) {
     return f32_errno;
 }
@@ -262,6 +278,7 @@ static int fat_set(u32 clus, u32 val) {
 }
 
 static u32 fat_alloc(u32 prev_clus) {
+    f32_ckpt.valid = 0;
     u32 hint = fat_valid_clus(f32.next_free) ? f32.next_free : 2u;
     for (u32 i = 0; i < f32.total_clus; i++) {
         u32 c = 2u + ((hint - 2u + i) % f32.total_clus);
@@ -290,6 +307,7 @@ static u32 fat_alloc(u32 prev_clus) {
 }
 
 static int fat_free_chain(u32 start) {
+    f32_ckpt.valid = 0;
     u32 c = start;
     u32 steps = 0u;
     while (fat_valid_clus(c) && steps < f32.total_clus) {
@@ -708,6 +726,7 @@ static int try_mount_vbr(u32 lba) {
 int fat32_mount_at(int vol_idx, int blk_idx) {
     if (vol_idx < 0 || vol_idx >= FAT32_MAX_VOLS)
         return 0;
+    f32_ckpt.valid = 0;
     cur_vol = &f32_vols[vol_idx];
     struct blk_info bi;
     blk_dev_get_info(blk_idx, &bi);
@@ -1438,7 +1457,48 @@ static int sync_dirent(const struct fat32_file *f) {
     return sec_commit(sec);
 }
 
+static int ckpt_match(const struct fat32_file *f) {
+    return f32_ckpt.valid && f32_ckpt.first_clus == f->first_clus &&
+           f32_ckpt.size == f->size && f32_ckpt.vol == f->vol;
+}
+
+/* Record (index, cluster) every stride clusters.  Built lazily on the first
+ * backward seek and then reused; one full chain walk replaces thousands of
+ * per-seek walks.  Corrupt/short chains simply leave fewer checkpoints. */
+static int ckpt_build(struct fat32_file *f, u32 total) {
+    u32 stride = (total + FAT32_CKPT_N - 1u) / FAT32_CKPT_N;
+    if (stride == 0u)
+        stride = 1u;
+    u32 c = f->first_clus;
+    u32 n = 0u;
+    for (u32 i = 0u; i < total; i++) {
+        if ((i % stride) == 0u && n < FAT32_CKPT_N) {
+            f32_ckpt.idx[n] = i;
+            f32_ckpt.clus[n] = c;
+            n++;
+        }
+        if (i + 1u >= total)
+            break;
+        u32 nxt = fat_get(c);
+        if (nxt == FAT_ERR) {
+            f32_errno = F32_EIO;
+            return 0;
+        }
+        if (!fat_valid_clus(nxt))
+            break;
+        c = nxt;
+    }
+    f32_ckpt.first_clus = f->first_clus;
+    f32_ckpt.size = f->size;
+    f32_ckpt.vol = f->vol;
+    f32_ckpt.n = (u8)n;
+    f32_ckpt.valid = n > 0u ? 1u : 0u;
+    return f32_ckpt.valid;
+}
+
 static u32 file_clus_at(struct fat32_file *f, u32 target_idx, int alloc_missing) {
+    if (alloc_missing)
+        f32_ckpt.valid = 0;
     if (f->first_clus < 2u) {
         if (!alloc_missing)
             return 0u;
@@ -1454,6 +1514,20 @@ static u32 file_clus_at(struct fat32_file *f, u32 target_idx, int alloc_missing)
     if (f->cur_clus >= 2u && target_idx >= f->cur_clus_idx) {
         c = f->cur_clus;
         idx = f->cur_clus_idx;
+    } else if (target_idx < f->cur_clus_idx && f->size != 0u) {
+        u32 total = (f->size + f32.clus_bytes - 1u) / f32.clus_bytes;
+        if (total > FAT32_CKPT_N) {
+            if (!ckpt_match(f))
+                (void)ckpt_build(f, total);
+            if (ckpt_match(f) && f32_ckpt.n > 0u) {
+                u32 best = 0u;
+                while (best + 1u < f32_ckpt.n &&
+                       f32_ckpt.idx[best + 1u] <= target_idx)
+                    best++;
+                c = f32_ckpt.clus[best];
+                idx = f32_ckpt.idx[best];
+            }
+        }
     }
     u32 steps = 0u;
     while (idx < target_idx && steps < f32.total_clus) {

@@ -566,86 +566,92 @@ static void tdt_run(void) {
     {
         int cid = tdt_window_with_title("damage-canvas");
         TDT_REQUIRE(cid >= 0, "canvas-window", "canvas window not found");
+        struct gui_canvas_event ev;
+        /* Opening the canvas queued a focus-gain event. */
+        while (gui_canvas_event(&ev))
+            ;
         gui_canvas_capture(GUI_CAPTURE_KEYBOARD | GUI_CAPTURE_MOUSE);
+        TDT_REQUIRE(gui_canvas_capture_state() ==
+                        (GUI_CAPTURE_KEYBOARD | GUI_CAPTURE_MOUSE),
+                    "canvas-capture-state", "capture state mismatch");
         gui_key('Q');
-        {
-            struct gui_canvas_event ev;
-            TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
-                        ev.type == GUI_EV_KEY && ev.key == 'Q',
-                        "canvas-key-event", "key event missing");
-        }
+        TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
+                    ev.type == GUI_EV_KEY && ev.key == 'Q',
+                    "canvas-key-event", "key event missing");
         gui_key_ex2('Q', 0, 0);
-        {
-            struct gui_canvas_event ev;
-            TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
-                        ev.type == GUI_EV_KEY_UP && ev.key == 'Q',
-                        "canvas-key-up", "key up event missing");
-        }
+        TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
+                    ev.type == GUI_EV_KEY_UP && ev.key == 'Q',
+                    "canvas-key-up", "key up event missing");
         TDT_REQUIRE(gui_canvas_mouse_locked(), "mouse-lock-on",
                     "capture(3) did not grab the mouse");
 
-        /* Relative motion is unclamped and buttons are still delivered. */
+        /* Relative motion is unclamped, flagged, and buttons still work. */
         gui_mouse_event_ex(0, 0, 7, -3, 0);
-        {
-            struct gui_canvas_event ev;
-            TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
-                        ev.type == GUI_EV_MOUSE_MOVE &&
-                        ev.x == 7 && ev.y == -3,
-                        "mouse-lock-move", "relative move wrong");
-        }
+        TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
+                    ev.type == GUI_EV_MOUSE_MOVE &&
+                    ev.x == 7 && ev.y == -3 &&
+                    (ev.buttons & GUI_MOUSE_RELATIVE),
+                    "mouse-lock-move", "relative move wrong");
         gui_mouse_event_ex(0, 0, 0, 0, 1);
-        {
-            struct gui_canvas_event ev;
-            TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
-                        ev.type == GUI_EV_MOUSE_DOWN &&
-                        ev.x == 0 && ev.y == 0,
-                        "mouse-lock-down", "locked button down wrong");
-        }
+        TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
+                    ev.type == GUI_EV_MOUSE_DOWN &&
+                    ev.x == 0 && ev.y == 0,
+                    "mouse-lock-down", "locked button down wrong");
         gui_mouse_event_ex(0, 0, 0, 0, 0);
-        {
-            struct gui_canvas_event ev;
-            TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
-                        ev.type == GUI_EV_MOUSE_UP,
-                        "mouse-lock-up", "locked button up missing");
-        }
+        TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
+                    ev.type == GUI_EV_MOUSE_UP,
+                    "mouse-lock-up", "locked button up missing");
 
-        /* Esc releases the grab but is still delivered to the game. */
+        /* Esc releases the grab: CAPTURE_LOST arrives before the Esc key. */
         gui_key_ex2(27, 0, 1);
-        {
-            struct gui_canvas_event ev;
-            TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
-                        ev.type == GUI_EV_KEY && ev.key == 27,
-                        "mouse-lock-esc", "Esc not delivered");
-        }
+        TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
+                    ev.type == GUI_EV_CAPTURE_LOST,
+                    "mouse-lock-lost-event", "capture lost not delivered");
+        TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
+                    ev.type == GUI_EV_KEY && ev.key == 27,
+                    "mouse-lock-esc", "Esc not delivered");
         TDT_REQUIRE(!gui_canvas_mouse_locked(), "mouse-lock-esc-off",
                     "Esc left the mouse grabbed");
+        TDT_REQUIRE(gui_canvas_capture_state() == GUI_CAPTURE_KEYBOARD,
+                    "mouse-lock-state", "keyboard capture should survive Esc");
         gui_key_ex2(27, 0, 0);
-        {
-            struct gui_canvas_event ev;
-            TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
-                        ev.type == GUI_EV_KEY_UP && ev.key == 27,
-                        "mouse-lock-esc-up", "Esc up not delivered");
-        }
+        TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
+                    ev.type == GUI_EV_KEY_UP && ev.key == 27,
+                    "mouse-lock-esc-up", "Esc up not delivered");
 
-        /* After unlock, absolute canvas coordinates resume. */
+        /* After unlock, absolute canvas coordinates resume without the flag. */
         tdt_mouse(wins[cid].x + 10, wins[cid].y + TITLE_H + 10, 0);
-        {
-            struct gui_canvas_event ev;
-            TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
-                        ev.type == GUI_EV_MOUSE_MOVE,
-                        "mouse-unlock-abs", "absolute move missing");
-        }
+        TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
+                    ev.type == GUI_EV_MOUSE_MOVE &&
+                    !(ev.buttons & GUI_MOUSE_RELATIVE),
+                    "mouse-unlock-abs", "absolute move missing/wrong flag");
 
-        /* Losing focus releases the grab automatically. */
-        gui_canvas_capture(GUI_CAPTURE_MOUSE);
-        TDT_REQUIRE(gui_canvas_mouse_locked(), "mouse-lock-refocus",
-                    "mouse grab did not re-engage");
+        /* Losing focus must release held keys and the grab, in that order. */
+        gui_canvas_capture(GUI_CAPTURE_KEYBOARD | GUI_CAPTURE_MOUSE);
+        gui_key('W');
+        TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
+                    ev.type == GUI_EV_KEY && ev.key == 'W',
+                    "canvas-sticky-down", "W down missing");
         focus_window(WIN_C0);
+        TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
+                    ev.type == GUI_EV_FOCUS && ev.key == 0,
+                    "canvas-focus-lost", "focus loss event missing");
+        TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
+                    ev.type == GUI_EV_KEY_UP && ev.key == 'W',
+                    "canvas-sticky-up", "held W was not released");
+        TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
+                    ev.type == GUI_EV_CAPTURE_LOST,
+                    "canvas-focus-grab", "focus loss did not report grab loss");
         TDT_REQUIRE(!gui_canvas_mouse_locked(), "mouse-lock-focus-loss",
                     "focus loss left the mouse grabbed");
         focus_window(cid);
+        TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
+                    ev.type == GUI_EV_FOCUS && ev.key == 1,
+                    "canvas-focus-gain", "focus gain event missing");
 
         gui_canvas_capture(0);
+        TDT_REQUIRE(gui_canvas_capture_state() == 0,
+                    "canvas-capture-clear", "capture state not cleared");
     }
     gui_canvas_close();
     TDT_STEP("canvas-close");
