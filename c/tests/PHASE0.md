@@ -13,18 +13,21 @@ This file records what was actually run, not what was planned.
 | Assignment regression (host UBSan) | `gcc -x c -std=c23 -DMINICC_HOST_TEST -fsanitize=undefined ... T_ASSIGN.C` | `ASSIGN:PASS`, UBSan clean |
 | Expected-fail gate | `python c/tests/expected_fail_test.py` | 8/8 rejected with expected diagnostics |
 | MiniCC-built kernel | `python c/tests/kernel_minicc_test.py` | `MINICC M17c PASS` |
+| Stage-2 self-hosting | `python c/tests/bootstrap_stage2_test.py` | `STAGE-2 PASS` (3.5 MiB window, `-O1`) |
 | Inline-ASM differential | `python c/tests/asm_diff_test.py --part all --no-guest` | `ALL PASS` |
 | Full kernel build | `python c/build_c.py` | image 1,474,560 B; kernel 168,304 B |
 | Smoke | `python tools/smoke_test.py` | `SMOKE PASS` |
 
 ## Known pre-existing xfails
 
-`XF-BOOTSTRAP-001`: stage-2/stage-3 bootstrap compiler raw image is ~1,006 KB,
-over the 944 KiB UMP1 code window.  This is not caused by the assignment
-refactor; the test still expected 12 sources after a 13th source was added.
-The test was updated to expect 13 so it reaches the real size error instead of
-a stale count.  Do not block Phase 0/1 on it; track it as a separate
-compiler-size task.
+`XF-BOOTSTRAP-002`: stage-3 fixed-point bootstrap prepares ~1.27 MB of
+sources/headers/`CC2.UMPZ` and exceeds the 1,011,712-byte MiniFS.  Stage-2 now
+passes with the 3.5 MiB UMP1 window (`0x400000..0x780000`) and `-O1`; only the
+stage-3 fixed point remains blocked by MiniFS capacity, not by the assignment
+refactor.  Track it as a separate MiniFS/minification task.
+
+The earlier `XF-BOOTSTRAP-001` (stage-2 image over 944 KiB) is resolved by the
+3.5 MiB window; `bootstrap_stage2_test.py` is green.
 
 ## Size baseline
 

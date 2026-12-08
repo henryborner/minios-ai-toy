@@ -400,7 +400,7 @@ else:                   cg_gen_assign
 
 G-fast + `minicc_test.py` 全量（guest E2E）+ `symm_matrix.py --qemu` + `bootstrap_stage2/3` + `kernel_minicc_test` + `smoke_test.py` + `asm_diff_test.py --no-guest` + QEMU `-O1` 子集。
 
-`bootstrap_stage2/3` 当前是 **XF-BOOTSTRAP-001**：stage-2 编译器 raw image ~1,006 KB，超过 944 KiB code window；这是 13 个 src 文件加入后遗留的 size 问题，不是赋值重构引入的。Phase 0/1 继续运行该测试并期望失败，但**不阻塞**赋值重构；单独的 compiler-size 任务修好后再转为硬门禁。
+`bootstrap_stage2` 已随 3.5 MiB UMP1 窗口（`0x400000..0x780000`）通过。`bootstrap_stage3` 仍是 **XF-BOOTSTRAP-002**：13 份 stripped source + headers + `RT_BLOB` + `CC2.UMPZ` 约 1.27 MB，超过 1,011,712 B 的 MiniFS；这是存储/压缩问题，不是赋值重构引入的。Phase 0/1 继续运行 stage3 并期望该已知失败，**不阻塞**赋值重构；单独的 MiniFS/minification 任务修好后再转为硬门禁。
 
 ### G-server
 

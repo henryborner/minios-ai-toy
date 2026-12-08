@@ -51,9 +51,10 @@ SRC_DIR = MINICC / "src"
 GEN_DIR = MINICC / "gen"
 BUILD_DIR = MINICC / "build"
 EXAMPLES = MINICC / "examples"
-UMPZ_LOAD_MAX = 0x000EC000
+UMPZ_LOAD_MAX = 0x00380000
 # M15: the compressed payload is staged in MODULE_HEAP (1 MiB) when it cannot
-# share the 944 KiB BIG_CODE_PHYS window with the inflated image.
+# share the 3.5 MiB BIG_CODE_PHYS window (0x400000..0x780000) with the inflated
+# image.
 UMPZ_SCRATCH_MAX = 0x00100000
 
 # Flat, uppercase, <= 15-character MiniFS names (AGENTS.md hard invariant).
@@ -697,7 +698,7 @@ def main() -> int:
             packed = (td / "CC2.UMPZ").stat().st_size
             if raw_size > UMPZ_LOAD_MAX:
                 raise SystemExit(f"CC2.BIN raw image {raw_size:,} B exceeds "
-                                 f"the 944 KiB code window 0x{UMPZ_LOAD_MAX:x}")
+                                 f"the 3.5 MiB code window 0x{UMPZ_LOAD_MAX:x}")
             if payload > UMPZ_SCRATCH_MAX:
                 raise SystemExit(f"UMPZ payload {payload:,} B exceeds the "
                                  f"1 MiB MODULE_HEAP scratch window "

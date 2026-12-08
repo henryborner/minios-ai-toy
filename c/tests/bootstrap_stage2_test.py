@@ -37,9 +37,10 @@ MINICC = ROOT / "c" / "minicc"
 SRC_DIR = MINICC / "src"
 GEN_DIR = MINICC / "gen"
 CC2 = MINICC / "build" / "cc2.bin"
-UMPZ_LOAD_MAX = 0x000EC000
+UMPZ_LOAD_MAX = 0x00380000
 # M15: the compressed payload is staged in MODULE_HEAP (1 MiB) when it cannot
-# share the 944 KiB BIG_CODE_PHYS window with the inflated image.
+# share the 3.5 MiB BIG_CODE_PHYS window (0x400000..0x780000) with the inflated
+# image.
 UMPZ_SCRATCH_MAX = 0x00100000
 
 STAGE2_SOURCES = sorted(SRC_DIR.glob("*.c"))
@@ -74,6 +75,7 @@ def build_stage2() -> bytes:
     cmd = [
         str(mt.HOST_EXE),
         "-DMINICC_GUEST",
+        "-O1",
         f"-I{SRC_DIR}",
         f"-I{GEN_DIR}",
         "-o", str(CC2),
@@ -125,7 +127,7 @@ def run_stage2_suite(td: Path, cc2_raw: bytes, scale: float) -> None:
     packed, payload = compress_umpz(cc2_raw)
     if len(cc2_raw) > UMPZ_LOAD_MAX:
         raise SystemExit(
-            f"cc2.bin raw image {len(cc2_raw):,} B exceeds the 944 KiB code "
+            f"cc2.bin raw image {len(cc2_raw):,} B exceeds the 3.5 MiB code "
             f"window 0x{UMPZ_LOAD_MAX:x}")
     if payload > UMPZ_SCRATCH_MAX:
         raise SystemExit(
