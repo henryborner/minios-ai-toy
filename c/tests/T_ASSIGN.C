@@ -314,6 +314,14 @@ int main(void)
         CHECK(v == 5, 97);
     }
 
+    /* FP LHS assignment-expression result stays in ST0 */
+    {
+        double d = 1.5;
+        float f = 1.5f;
+        CHECK((d += 2.25) == 3.75 && d == 3.75, 74);
+        CHECK((f *= 2.0f) == 3.0f && f == 3.0f, 75);
+    }
+
     /* aggregate assignment expression */
     {
         struct S s1 = {1};
