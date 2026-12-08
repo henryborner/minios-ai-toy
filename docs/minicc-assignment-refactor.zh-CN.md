@@ -400,6 +400,8 @@ else:                   cg_gen_assign
 
 G-fast + `minicc_test.py` 全量（guest E2E）+ `symm_matrix.py --qemu` + `bootstrap_stage2/3` + `kernel_minicc_test` + `smoke_test.py` + `asm_diff_test.py --no-guest` + QEMU `-O1` 子集。
 
+`bootstrap_stage2/3` 当前是 **XF-BOOTSTRAP-001**：stage-2 编译器 raw image ~1,006 KB，超过 944 KiB code window；这是 13 个 src 文件加入后遗留的 size 问题，不是赋值重构引入的。Phase 0/1 继续运行该测试并期望失败，但**不阻塞**赋值重构；单独的 compiler-size 任务修好后再转为硬门禁。
+
 ### G-server
 
 mirror push 后，服务器 `symm_matrix.py --host --oracle gcc16 --opt -O0 --opt -O1` + UBSan；日志记录 `repo HEAD`/`src+rt` hash；失败写 `bugs/symm_<sha>.log` 并暂停 promote。

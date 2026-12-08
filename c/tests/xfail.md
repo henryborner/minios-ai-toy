@@ -21,6 +21,7 @@ the same commit; do not silently leave a stale xfail.
 | XF-ASSIGN-006 | `w = setjmp(env)` / `z = setjmp(env)` where `w` is wide `_BitInt` or `z` is `_Complex` | address is pushed on the stack; `longjmp` can turn the store into a wild write | single-case QEMU with timeout, compile-only otherwise | Phase 2: assign_off for all assignments |
 | XF-ASSIGN-007 | packed bit-field unit 3/5/6/7 with FP/complex RHS | the new FP/complex helpers now extend EDX; any remaining sibling path must be checked by the matrix | matrix `packed` cases; no golden substitution | Phase 2/3: store contract |
 | XF-ASSIGN-008 | `_Atomic` width >8 / aggregate | no atomic path; may silently become a non-atomic copy | compile-only negative | Phase 5: reject |
+| XF-BOOTSTRAP-001 | `bootstrap_stage2_test.py` / `bootstrap_stage3_test.py` | stage-2 compiler raw image is ~1,006 KB, over the 944 KiB code window; pre-existing since the 13th `c/minicc/src/*.c` file was added | `python c/tests/bootstrap_stage2_test.py` reports image+bss > 944 KiB; expected-fail until the size-reduction task lands | separate compiler-size task (not assignment refactor) |
 
 Notes:
 

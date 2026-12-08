@@ -68,9 +68,9 @@ def build_stage2() -> bytes:
     if not mt.HOST_EXE.exists():
         raise SystemExit(f"missing stage-1 compiler {mt.HOST_EXE}; "
                          "run: python c/minicc/build_minicc.py --host")
-    if len(STAGE2_SOURCES) != 12:
+    if len(STAGE2_SOURCES) != 13:
         raise SystemExit(
-            f"expected 12 c/minicc/src/*.c files, found {len(STAGE2_SOURCES)}")
+            f"expected 13 c/minicc/src/*.c files, found {len(STAGE2_SOURCES)}")
     cmd = [
         str(mt.HOST_EXE),
         "-DMINICC_GUEST",
