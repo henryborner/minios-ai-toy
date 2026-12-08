@@ -158,7 +158,7 @@ Refresh with `python tools/codemap.py map`.
 - `L6482:gui_key_ex()` | `L6486:gui_key()` | `L6490:gui_cycle_window()` | `L6505:gui_special()` | `L6565:gui_sys_write()`
 - `L6571:gui_prompt_console()` | `L6577:gui_sys_print()` | `L6583:gui_sys_write_console()` | `L6591:gui_sys_print_console()` | `L6599:gui_init()`
 
-## `c/kernel.c` (10048 lines)
+## `c/kernel.c` (10095 lines)
 - `L33:memcpy()` | `L39:memmove()` | `L50:memset()` | `L75:hd_vol_index()` | `L85:is_hd_path()`
 - `L88:strip_c_drive()` | `L96:path_basename()` | `L106:copy_cstr()` | `L147:kernel_kbd_resize()` | `L197:gui_special_push()`
 - `L205:gui_special_pop()` | `L233:struct k_mouse_ev` | `L243:mouse_delta_add()` | `L250:mouse_q_push()` | `L282:mouse_wheel_pop()`
@@ -182,76 +182,76 @@ Refresh with `python tools/codemap.py map`.
 - `L1923:pack_name_eq()` | `L1937:pack_find()` | `L1947:list_programs()` | `L1972:struct fs_header` | `L1978:struct fs_entry`
 - `L1995:struct mram_boot_info` | `L2009:mram_no_floppy()` | `L2013:minifs_read_sector()` | `L2030:fs_name_eq()` | `L2044:fs_load_dir()`
 - `L2065:list_disk_files()` | `L2101:struct module_header` | `L2120:struct mex1_header` | `L2139:struct minios_spawn_req` | `L2149:struct minios_api`
-- `L2160:fs_load_file_to_locked()` | `L2189:fs_load_file_to_raw()` | `L2216:fs_load_file_to()` | `L2225:module_puts()` | `L2229:module_write()`
-- `L2233:module_putc()` | `L2240:module_ticks_ms()` | `L2246:run_module()` | `L2333:struct task` | `L2412:task_set_errno()`
-- `L2417:task_get_errno()` | `L2425:module_getchar()` | `L2498:struct shared_ro_slot` | `L2512:wake_fdc_tasks()` | `L2522:kernel_fdc_wake()`
-- `L2542:kmutex_wake_waiter()` | `L2552:kmutex_lock()` | `L2596:kmutex_trylock()` | `L2611:kmutex_unlock()` | `L2631:kmutex_release_owner()`
-- `L2643:kmutex_release_task_all()` | `L2648:kernel_fdc_trace()` | `L2649:kernel_fdc_owner()` | `L2650:kernel_fdc_contends()` | `L2651:kernel_fdc_lock()`
-- `L2652:kernel_fdc_unlock()` | `L2653:kernel_fdc_release_owner()` | `L2655:kernel_ata_lock()` | `L2656:kernel_ata_unlock()` | `L2662:kernel_mod_lock()`
-- `L2663:kernel_mod_unlock()` | `L2665:kernel_net_lock()` | `L2666:kernel_net_trylock()` | `L2667:kernel_net_unlock()` | `L2669:kernel_net_idle()`
-- `L2685:kernel_fdc_wait()` | `L2709:wake_kbd_tasks()` | `L2721:fpu_task_default()` | `L2731:kernel_current_pid()` | `L2737:kernel_task_console()`
-- `L2743:current_console_id()` | `L2751:scheduler_active_now()` | `L2755:kernel_runtime_busy()` | `L2761:kernel_console_has_live()` | `L2765:console_has_live_task()`
-- `L2775:struct fd_entry` | `L2795:struct kpipe` | `L2805:struct ramfile` | `L2835:set_cr3()` | `L2839:frame_invlpg()`
-- `L2843:direct_ptr()` | `L2850:kmap_page()` | `L2874:kunmap_page()` | `L2886:frame_init()` | `L2995:kernel_mem_fail_after()`
-- `L2997:frame_alloc_from64()` | `L3043:frame_alloc_pages()` | `L3052:frame_alloc_any_pages()` | `L3061:frame_alloc_low_pages()` | `L3066:frame_free_pages64()`
-- `L3092:frame_free_pages()` | `L3096:frame_zero64()` | `L3113:frame_zero()` | `L3117:kernel_free_frames()` | `L3121:kernel_total_frames()`
-- `L3127:kernel_mmio_map()` | `L3147:kernel_dma_alloc_low()` | `L3161:kernel_ticks()` | `L3167:kernel_mem_selftest()` | `L3290:kernel_alloc_pages_zero()`
-- `L3298:kernel_free_pages_ptr()` | `L3310:kernel_alloc_low_pages_zero()` | `L3318:task_system_init()` | `L3360:task_free_heap()` | `L3372:__attribute__()`
-- `L3416:task_tables_grow()` | `L3437:task_tables_init()` | `L3443:task_alloc_slot()` | `L3457:user_pte_ptr()` | `L3469:user_pte_get()`
-- `L3474:user_write_u8()` | `L3486:user_write_u32()` | `L3498:user_ensure_table()` | `L3513:user_map_page()` | `L3526:user_unmap_page()`
-- `L3539:user_maybe_free_table()` | `L3559:free_user_range()` | `L3568:user_free_tables()` | `L3583:task_fill_pd()` | `L3601:vbe_init()`
-- `L3684:task_init_kernel_context()` | `L3695:task_set_name()` | `L3704:task_guard_pte()` | `L3718:task_alloc_runtime()` | `L3732:task_create()`
-- `L4075:task_create_big()` | `L4088:start_tasks()` | `L4093:sched_init_task0()` | `L4113:next_ready()` | `L4137:sched_switch()`
-- `L4159:module_wait_key()` | `L4173:sched_block_current()` | `L4189:kernel_task0_fdc_blocks()` | `L4193:sched_yield()` | `L4219:__attribute__()`
-- `L4232:task_free_frames()` | `L4305:task_reap_done()` | `L4320:find_pid()` | `L4328:wake_parent()` | `L4362:irq_save_flags()`
-- `L4368:irq_restore_flags()` | `L4372:task0_wanted()` | `L4384:sched_timer_tick()` | `L4445:task_yield()` | `L4453:task_release_io_owners()`
-- `L4461:task_exit()` | `L4497:bsod_putc()` | `L4535:bsod_puts()` | `L4540:bsod_hex()` | `L4549:crash_disk_dump()`
-- `L4608:bsod_phys_ptr()` | `L4614:bsod_page_present()` | `L4631:bsod_show()` | `L4727:bsod_entry()` | `L4731:exception_handler()`
-- `L4743:ps_str()` | `L4749:ps_u32w()` | `L4768:ps_strw()` | `L4779:task_ps()` | `L4833:kernel_task_cpu()`
-- `L4838:task_signal_pid()` | `L4887:console_fg_slot()` | `L4909:kernel_console_has_fg_child()` | `L4919:kernel_console_has_shell()` | `L4929:console_has_killable_fg_child()`
-- `L4934:console_kill_fg_child()` | `L4946:task_signal_console()` | `L4965:task_kill_pid()` | `L5014:kernel_kill_console_task()` | `L5021:task_stop_pid()`
-- `L5047:task_bg_pid()` | `L5157:image_is_ump1()` | `L5161:ump1_header_ok()` | `L5167:image_is_mex1()` | `L5172:mex1_header_ok()`
-- `L5260:name_is_py()` | `L5268:task_spawn_user()` | `L5358:task_spawn_args()` | `L5380:task_wait_block()` | `L5419:adopt_children()`
-- `L5427:task_sleep_block()` | `L5438:kernel_wake_canvas_owner()` | `L5454:task_canvas_wait_block()` | `L5475:run_pack_program()` | `L5500:run_task_demo()`
-- `L5576:struct warm_module` | `L5590:warm_name_eq()` | `L5604:warm_find()` | `L5612:warm_store()` | `L5638:warm_copy()`
-- `L5645:warm_cache_eligible()` | `L5654:stage_module_for_spawn()` | `L5695:stage_and_create()` | `L5706:kernel_spawn_shell()` | `L5738:kernel_spawn_desktop()`
-- `L5768:kernel_spawn_bg_app()` | `L5869:run_two_python()` | `L5911:run_three_python()` | `L5956:run_four_python()` | `L5998:run_n_python()`
-- `L6047:run_user_module()` | `L6051:run_user_module_args()` | `L6055:exec_file_args()` | `L6094:exec_disk()` | `L6098:name16_eq()`
-- `L6112:wake_pipe_tasks()` | `L6124:pipe_free()` | `L6138:pipe_close_write()` | `L6148:pipe_close_read()` | `L6158:pipe_reset()`
-- `L6174:pipe_may_use()` | `L6191:kernel_pipe_alloc()` | `L6198:pipe_write()` | `L6220:pipe_read()` | `L6242:pipe_wait_ready()`
-- `L6250:pipe_release_task()` | `L6315:pipe_block_op()` | `L6344:kernel_pipe_abort()` | `L6352:kernel_pipe_bind_console()` | `L6373:ramfiles_grow()`
-- `L6390:ramfile_ensure_pages()` | `L6411:ramfile_find()` | `L6419:ramfile_free_from()` | `L6436:ramfile_rw()` | `L6483:ramfile_read_line()`
-- `L6549:vfs_file_exists()` | `L6580:ramfile_create()` | `L6610:ramfile_delete()` | `L6628:make_demo_script()` | `L6653:prepare_long_script()`
-- `L6675:run_demo_n()` | `L6688:make_cpu_script()` | `L6707:prepare_cpu_scripts()` | `L6711:make_pipe_script()` | `L6729:prepare_pipe_scripts()`
-- `L6752:prepare_gc_script()` | `L6761:prepare_regress_scripts()` | `L6820:prepare_lockhold_script()` | `L6828:prepare_locktest_script()` | `L6836:prepare_fdctest_script()`
-- `L6844:prepare_disk_script()` | `L6854:prepare_proc_scripts()` | `L6882:prepare_full_scripts()` | `L6906:run_four_demo()` | `L6910:serial_upload_file()`
-- `L6972:serial_u32_buf()` | `L6984:serial_hex_buf()` | `L6994:serial_upload_binary()` | `L7071:serial_download_file()` | `L7093:serial_info()`
-- `L7097:serial_u32()` | `L7105:serial_selftest_result()` | `L7109:serial_metrics()` | `L7129:struct savefs_entry` | `L7136:struct savefs_header`
-- `L7146:crc32_bytes()` | `L7155:crc32_finish()` | `L7166:save3_read_header()` | `L7175:save3_check()` | `L7196:save3_load()`
-- `L7231:savefs_sync_locked()` | `L7307:savefs_sync()` | `L7317:savefs_restore()` | `L7378:sync_savefs()` | `L7389:kernel_pipe_reset()`
-- `L7393:kernel_pipe_ls()` | `L7428:list_ram_files()` | `L7456:fd_alloc_slot()` | `L7466:fd_open()` | `L7491:fd_open_ex()`
-- `L7516:fd_read()` | `L7530:fd_write()` | `L7548:struct user_sysinfo` | `L7558:struct user_canvas_event` | `L7567:struct user_stat`
-- `L7572:struct user_dirent` | `L7578:struct user_taskinfo` | `L7586:struct user_diskinfo` | `L7597:sys_readdir()` | `L7643:vfs_c_open_ro()`
-- `L7680:vfs_c_open_ex()` | `L7735:vfs_c_read()` | `L7781:vfs_c_write()` | `L7807:vfs_c_seek()` | `L7827:vfs_c_close()`
-- `L7832:vfs_c_stat()` | `L7864:vfs_c_unlink()` | `L7880:vfs_c_rename()` | `L7912:vfs_c_mkdir()` | `L7918:vfs_c_rmdir()`
-- `L7924:vfs_c_readdir()` | `L7949:vfs_fat32_open_common()` | `L7976:vfs_fat32_open_ro()` | `L7981:vfs_fat32_open_ex()` | `L7986:vfs_fat32_read()`
-- `L8004:vfs_fat32_write()` | `L8022:vfs_fat32_seek()` | `L8031:vfs_fat32_close()` | `L8052:vfs_fat32_stat()` | `L8077:vfs_fat32_unlink()`
-- `L8098:vfs_fat32_rename()` | `L8119:vfs_fat32_mkdir()` | `L8140:vfs_fat32_rmdir()` | `L8161:vfs_fat32_readdir()` | `L8202:sys_stat()`
-- `L8216:kernel_unlink_gui()` | `L8220:kernel_readdir_gui()` | `L8235:pc_beep()` | `L8251:brk_invlpg()` | `L8255:task_brk()`
-- `L8302:fd_unlink()` | `L8314:fd_rename()` | `L8336:fd_seek()` | `L8346:fd_close()` | `L8359:user_page_present()`
-- `L8373:user_page_writable()` | `L8387:user_ptr_ok()` | `L8399:user_ptr_writable()` | `L8411:user_str_ok()` | `L8424:copy_from_user()`
-- `L8436:copy_to_user()` | `L8448:copy_str_from_user()` | `L8455:struct user_netinfo` | `L8468:struct user_udp_req` | `L8480:struct user_dns_req`
-- `L8489:struct user_tcp_req` | `L8504:sys_print()` | `L8528:sys_exit_now()` | `L8538:sys_yield_now()` | `L8546:sys_write_console()`
-- `L8571:sys_getchar()` | `L8576:sys_ticks_ms()` | `L8581:sys_load_file()` | `L8599:sys_spawn_user()` | `L8608:sys_wait()`
-- `L8615:sys_sleep()` | `L8620:sys_exit_code()` | `L8627:sys_fd_open()` | `L8636:sys_fd_read()` | `L8647:sys_fd_close()`
-- `L8652:sys_fd_seek()` | `L8659:sys_fd_open_ex()` | `L8669:sys_fd_write()` | `L8680:sys_fd_unlink()` | `L8689:sys_spawn_args()`
-- `L8701:sys_brk_call()` | `L8706:sys_stat_call()` | `L8717:sys_readdir_call()` | `L8727:sys_sync_call()` | `L8744:sys_sysinfo_call()`
-- `L8762:sys_canvas()` | `L8820:sys_canvas_cmd()` | `L8836:sys_canvas_event()` | `L8858:sys_hw_io()` | `L8931:sys_poll_ctrl_c()`
-- `L8960:sys_req_py()` | `L8971:sys_poll_key()` | `L8999:sys_task_list()` | `L9030:sys_pipe_call()` | `L9117:sys_sig_call()`
-- `L9138:sys_fdc_wait_call()` | `L9149:sys_fdc_lock_wait_call()` | `L9165:sys_proc_ctl()` | `L9188:sys_sys_ctl()` | `L9283:sys_spawn_ex()`
-- `L9358:sys_rename_call()` | `L9368:sys_mkdir_call()` | `L9387:sys_rmdir_call()` | `L9406:sys_readdir_path()` | `L9435:fill_disk_info()`
-- `L9466:sys_disk_info()` | `L9474:sys_net()` | `L9759:syscall_handler()` | `L9779:disk_test()` | `L9791:enter_ring3_demo()`
-- `L9804:cpu_vendor()` | `L9825:kernel_protections_on()` | `L9836:df_tss_init()` | `L9855:kmain()`
+- `L2160:fs_load_file_to_locked()` | `L2189:fs_load_file_to_raw()` | `L2220:umpz_inflate_stage()` | `L2234:fs_load_file_to()` | `L2242:module_puts()`
+- `L2246:module_write()` | `L2250:module_putc()` | `L2257:module_ticks_ms()` | `L2263:run_module()` | `L2351:struct task`
+- `L2431:task_set_errno()` | `L2436:task_get_errno()` | `L2444:module_getchar()` | `L2517:struct shared_ro_slot` | `L2531:wake_fdc_tasks()`
+- `L2541:kernel_fdc_wake()` | `L2561:kmutex_wake_waiter()` | `L2571:kmutex_lock()` | `L2615:kmutex_trylock()` | `L2630:kmutex_unlock()`
+- `L2650:kmutex_release_owner()` | `L2662:kmutex_release_task_all()` | `L2667:kernel_fdc_trace()` | `L2668:kernel_fdc_owner()` | `L2669:kernel_fdc_contends()`
+- `L2670:kernel_fdc_lock()` | `L2671:kernel_fdc_unlock()` | `L2672:kernel_fdc_release_owner()` | `L2674:kernel_ata_lock()` | `L2675:kernel_ata_unlock()`
+- `L2681:kernel_mod_lock()` | `L2682:kernel_mod_unlock()` | `L2684:kernel_net_lock()` | `L2685:kernel_net_trylock()` | `L2686:kernel_net_unlock()`
+- `L2688:kernel_net_idle()` | `L2704:kernel_fdc_wait()` | `L2728:wake_kbd_tasks()` | `L2740:fpu_task_default()` | `L2750:kernel_current_pid()`
+- `L2756:kernel_task_console()` | `L2762:current_console_id()` | `L2770:scheduler_active_now()` | `L2774:kernel_runtime_busy()` | `L2780:kernel_console_has_live()`
+- `L2784:console_has_live_task()` | `L2794:struct fd_entry` | `L2814:struct kpipe` | `L2824:struct ramfile` | `L2854:set_cr3()`
+- `L2858:frame_invlpg()` | `L2862:direct_ptr()` | `L2869:kmap_page()` | `L2893:kunmap_page()` | `L2905:frame_init()`
+- `L3014:kernel_mem_fail_after()` | `L3016:frame_alloc_from64()` | `L3062:frame_alloc_pages()` | `L3071:frame_alloc_any_pages()` | `L3080:frame_alloc_low_pages()`
+- `L3085:frame_free_pages64()` | `L3111:frame_free_pages()` | `L3115:frame_zero64()` | `L3132:frame_zero()` | `L3136:kernel_free_frames()`
+- `L3140:kernel_total_frames()` | `L3146:kernel_mmio_map()` | `L3166:kernel_dma_alloc_low()` | `L3180:kernel_ticks()` | `L3186:kernel_mem_selftest()`
+- `L3309:kernel_alloc_pages_zero()` | `L3317:kernel_free_pages_ptr()` | `L3329:kernel_alloc_low_pages_zero()` | `L3337:task_system_init()` | `L3379:task_free_heap()`
+- `L3391:__attribute__()` | `L3435:task_tables_grow()` | `L3456:task_tables_init()` | `L3462:task_alloc_slot()` | `L3476:user_pte_ptr()`
+- `L3488:user_pte_get()` | `L3493:user_write_u8()` | `L3505:user_write_u32()` | `L3517:user_ensure_table()` | `L3532:user_map_page()`
+- `L3545:user_unmap_page()` | `L3558:user_maybe_free_table()` | `L3578:free_user_range()` | `L3587:user_free_tables()` | `L3602:task_fill_pd()`
+- `L3620:vbe_init()` | `L3703:task_init_kernel_context()` | `L3714:task_set_name()` | `L3723:task_guard_pte()` | `L3737:task_alloc_runtime()`
+- `L3751:task_create()` | `L4112:task_create_big()` | `L4125:start_tasks()` | `L4130:sched_init_task0()` | `L4150:next_ready()`
+- `L4174:sched_switch()` | `L4196:module_wait_key()` | `L4210:sched_block_current()` | `L4226:kernel_task0_fdc_blocks()` | `L4230:sched_yield()`
+- `L4256:__attribute__()` | `L4269:task_free_frames()` | `L4353:task_reap_done()` | `L4368:find_pid()` | `L4376:wake_parent()`
+- `L4410:irq_save_flags()` | `L4416:irq_restore_flags()` | `L4420:task0_wanted()` | `L4432:sched_timer_tick()` | `L4493:task_yield()`
+- `L4501:task_release_io_owners()` | `L4509:task_exit()` | `L4545:bsod_putc()` | `L4583:bsod_puts()` | `L4588:bsod_hex()`
+- `L4597:crash_disk_dump()` | `L4656:bsod_phys_ptr()` | `L4662:bsod_page_present()` | `L4679:bsod_show()` | `L4775:bsod_entry()`
+- `L4779:exception_handler()` | `L4791:ps_str()` | `L4797:ps_u32w()` | `L4816:ps_strw()` | `L4827:task_ps()`
+- `L4881:kernel_task_cpu()` | `L4886:task_signal_pid()` | `L4935:console_fg_slot()` | `L4957:kernel_console_has_fg_child()` | `L4967:kernel_console_has_shell()`
+- `L4977:console_has_killable_fg_child()` | `L4982:console_kill_fg_child()` | `L4994:task_signal_console()` | `L5013:task_kill_pid()` | `L5062:kernel_kill_console_task()`
+- `L5069:task_stop_pid()` | `L5095:task_bg_pid()` | `L5205:image_is_ump1()` | `L5209:ump1_header_ok()` | `L5215:image_is_mex1()`
+- `L5220:mex1_header_ok()` | `L5308:name_is_py()` | `L5316:task_spawn_user()` | `L5406:task_spawn_args()` | `L5428:task_wait_block()`
+- `L5467:adopt_children()` | `L5475:task_sleep_block()` | `L5486:kernel_wake_canvas_owner()` | `L5502:task_canvas_wait_block()` | `L5523:run_pack_program()`
+- `L5548:run_task_demo()` | `L5624:struct warm_module` | `L5638:warm_name_eq()` | `L5652:warm_find()` | `L5660:warm_store()`
+- `L5686:warm_copy()` | `L5693:warm_cache_eligible()` | `L5702:stage_module_for_spawn()` | `L5743:stage_and_create()` | `L5754:kernel_spawn_shell()`
+- `L5786:kernel_spawn_desktop()` | `L5816:kernel_spawn_bg_app()` | `L5917:run_two_python()` | `L5959:run_three_python()` | `L6004:run_four_python()`
+- `L6046:run_n_python()` | `L6095:run_user_module()` | `L6099:run_user_module_args()` | `L6103:exec_file_args()` | `L6142:exec_disk()`
+- `L6146:name16_eq()` | `L6160:wake_pipe_tasks()` | `L6172:pipe_free()` | `L6186:pipe_close_write()` | `L6196:pipe_close_read()`
+- `L6206:pipe_reset()` | `L6222:pipe_may_use()` | `L6239:kernel_pipe_alloc()` | `L6246:pipe_write()` | `L6268:pipe_read()`
+- `L6290:pipe_wait_ready()` | `L6298:pipe_release_task()` | `L6363:pipe_block_op()` | `L6392:kernel_pipe_abort()` | `L6400:kernel_pipe_bind_console()`
+- `L6421:ramfiles_grow()` | `L6438:ramfile_ensure_pages()` | `L6459:ramfile_find()` | `L6467:ramfile_free_from()` | `L6484:ramfile_rw()`
+- `L6531:ramfile_read_line()` | `L6596:vfs_file_exists()` | `L6627:ramfile_create()` | `L6657:ramfile_delete()` | `L6675:make_demo_script()`
+- `L6700:prepare_long_script()` | `L6722:run_demo_n()` | `L6735:make_cpu_script()` | `L6754:prepare_cpu_scripts()` | `L6758:make_pipe_script()`
+- `L6776:prepare_pipe_scripts()` | `L6799:prepare_gc_script()` | `L6808:prepare_regress_scripts()` | `L6867:prepare_lockhold_script()` | `L6875:prepare_locktest_script()`
+- `L6883:prepare_fdctest_script()` | `L6891:prepare_disk_script()` | `L6901:prepare_proc_scripts()` | `L6929:prepare_full_scripts()` | `L6953:run_four_demo()`
+- `L6957:serial_upload_file()` | `L7019:serial_u32_buf()` | `L7031:serial_hex_buf()` | `L7041:serial_upload_binary()` | `L7118:serial_download_file()`
+- `L7140:serial_info()` | `L7144:serial_u32()` | `L7152:serial_selftest_result()` | `L7156:serial_metrics()` | `L7176:struct savefs_entry`
+- `L7183:struct savefs_header` | `L7193:crc32_bytes()` | `L7202:crc32_finish()` | `L7213:save3_read_header()` | `L7222:save3_check()`
+- `L7243:save3_load()` | `L7278:savefs_sync_locked()` | `L7354:savefs_sync()` | `L7364:savefs_restore()` | `L7425:sync_savefs()`
+- `L7436:kernel_pipe_reset()` | `L7440:kernel_pipe_ls()` | `L7475:list_ram_files()` | `L7503:fd_alloc_slot()` | `L7513:fd_open()`
+- `L7538:fd_open_ex()` | `L7563:fd_read()` | `L7577:fd_write()` | `L7595:struct user_sysinfo` | `L7605:struct user_canvas_event`
+- `L7614:struct user_stat` | `L7619:struct user_dirent` | `L7625:struct user_taskinfo` | `L7633:struct user_diskinfo` | `L7644:sys_readdir()`
+- `L7690:vfs_c_open_ro()` | `L7727:vfs_c_open_ex()` | `L7782:vfs_c_read()` | `L7828:vfs_c_write()` | `L7854:vfs_c_seek()`
+- `L7874:vfs_c_close()` | `L7879:vfs_c_stat()` | `L7911:vfs_c_unlink()` | `L7927:vfs_c_rename()` | `L7959:vfs_c_mkdir()`
+- `L7965:vfs_c_rmdir()` | `L7971:vfs_c_readdir()` | `L7996:vfs_fat32_open_common()` | `L8023:vfs_fat32_open_ro()` | `L8028:vfs_fat32_open_ex()`
+- `L8033:vfs_fat32_read()` | `L8051:vfs_fat32_write()` | `L8069:vfs_fat32_seek()` | `L8078:vfs_fat32_close()` | `L8099:vfs_fat32_stat()`
+- `L8124:vfs_fat32_unlink()` | `L8145:vfs_fat32_rename()` | `L8166:vfs_fat32_mkdir()` | `L8187:vfs_fat32_rmdir()` | `L8208:vfs_fat32_readdir()`
+- `L8249:sys_stat()` | `L8263:kernel_unlink_gui()` | `L8267:kernel_readdir_gui()` | `L8282:pc_beep()` | `L8298:brk_invlpg()`
+- `L8302:task_brk()` | `L8349:fd_unlink()` | `L8361:fd_rename()` | `L8383:fd_seek()` | `L8393:fd_close()`
+- `L8406:user_page_present()` | `L8420:user_page_writable()` | `L8434:user_ptr_ok()` | `L8446:user_ptr_writable()` | `L8458:user_str_ok()`
+- `L8471:copy_from_user()` | `L8483:copy_to_user()` | `L8495:copy_str_from_user()` | `L8502:struct user_netinfo` | `L8515:struct user_udp_req`
+- `L8527:struct user_dns_req` | `L8536:struct user_tcp_req` | `L8551:sys_print()` | `L8575:sys_exit_now()` | `L8585:sys_yield_now()`
+- `L8593:sys_write_console()` | `L8618:sys_getchar()` | `L8623:sys_ticks_ms()` | `L8628:sys_load_file()` | `L8646:sys_spawn_user()`
+- `L8655:sys_wait()` | `L8662:sys_sleep()` | `L8667:sys_exit_code()` | `L8674:sys_fd_open()` | `L8683:sys_fd_read()`
+- `L8694:sys_fd_close()` | `L8699:sys_fd_seek()` | `L8706:sys_fd_open_ex()` | `L8716:sys_fd_write()` | `L8727:sys_fd_unlink()`
+- `L8736:sys_spawn_args()` | `L8748:sys_brk_call()` | `L8753:sys_stat_call()` | `L8764:sys_readdir_call()` | `L8774:sys_sync_call()`
+- `L8791:sys_sysinfo_call()` | `L8809:sys_canvas()` | `L8867:sys_canvas_cmd()` | `L8883:sys_canvas_event()` | `L8905:sys_hw_io()`
+- `L8978:sys_poll_ctrl_c()` | `L9007:sys_req_py()` | `L9018:sys_poll_key()` | `L9046:sys_task_list()` | `L9077:sys_pipe_call()`
+- `L9164:sys_sig_call()` | `L9185:sys_fdc_wait_call()` | `L9196:sys_fdc_lock_wait_call()` | `L9212:sys_proc_ctl()` | `L9235:sys_sys_ctl()`
+- `L9330:sys_spawn_ex()` | `L9405:sys_rename_call()` | `L9415:sys_mkdir_call()` | `L9434:sys_rmdir_call()` | `L9453:sys_readdir_path()`
+- `L9482:fill_disk_info()` | `L9513:sys_disk_info()` | `L9521:sys_net()` | `L9806:syscall_handler()` | `L9826:disk_test()`
+- `L9838:enter_ring3_demo()` | `L9851:cpu_vendor()` | `L9872:kernel_protections_on()` | `L9883:df_tss_init()` | `L9902:kmain()`
 
 ## `c/net.c` (1106 lines)
 - `L31:struct net_arp_entry` | `L47:struct net_tcp_conn`

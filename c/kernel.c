@@ -2210,15 +2210,32 @@ static int fs_load_file_to_raw(const char *name, u8 *dst, u32 max, u32 *out_size
 }
 
 /* M12a: transparently expand UMPZ images on the module load path.  Plain
- * files pass through umpz_maybe_inflate() untouched.  M15: big-code loads
- * (the 944 KiB staging window) may not have room for orig+comp in place, so
- * they stage the compressed payload in MODULE_HEAP instead. */
+ * files pass through umpz_maybe_inflate() untouched.  The fixed MODULE_HEAP
+ * scratch is only 1 MiB, so a large image whose compressed stream cannot share
+ * the 4 MiB staging window falls back to a temporary 2 MiB frame-pool scratch. */
+static void *direct_ptr(u32 phys);
+static u32 frame_alloc_pages(u32 pages);
+static void frame_free_pages(u32 base, u32 pages);
+
+static int umpz_inflate_stage(u8 *dst, u32 max, u32 *out_size) {
+    if (umpz_maybe_inflate_scratch(dst, max, (u8 *)MODULE_HEAP,
+                                   MODULE_HEAP_SIZE, out_size))
+        return 1;
+    u32 spages = 512u; /* 2 MiB temporary scratch */
+    u32 sp = frame_alloc_pages(spages);
+    if (!sp)
+        return 0;
+    int r = umpz_maybe_inflate_scratch(dst, max, (u8 *)direct_ptr(sp),
+                                       spages * 0x1000u, out_size);
+    frame_free_pages(sp, spages);
+    return r;
+}
+
 static int fs_load_file_to(const char *name, u8 *dst, u32 max, u32 *out_size) {
     if (!fs_load_file_to_raw(name, dst, max, out_size))
         return 0;
     if (dst == (u8 *)UMPZ_STAGE_PHYS)
-        return umpz_maybe_inflate_scratch(dst, max, (u8 *)MODULE_HEAP,
-                                          MODULE_HEAP_SIZE, out_size);
+        return umpz_inflate_stage(dst, max, out_size);
     return umpz_maybe_inflate(dst, max, out_size);
 }
 
@@ -2302,28 +2319,29 @@ int run_module(const char *name) {
 #define WAIT_NONE    0xFFFFFFFFu
 #define TIME_SLICE_TICKS 1
 
-/* The loader's staging window is physical 4 MiB..7.5 MiB, aliased through the
- * shared direct map at BIG_CODE_STAGE.  It must stay below FRAME_POOL_START
- * (8 MiB) so the frame allocator never hands these pages out.  The kernel BSS
- * invariant (__bss_end < 0x400000) guarantees the physical range is free. */
+/* The loader's staging window is physical 4 MiB..8 MiB, aliased through the
+ * shared direct map at BIG_CODE_STAGE.  Only the on-disk image is staged;
+ * .bss is allocated directly as zero pages in the target task's page table. */
 #define BIG_CODE_PHYS    0x00400000u
 #define BIG_CODE_STAGE   0xF0000000u
-#define BIG_CODE_MAX     0x00380000u
+#define BIG_CODE_STAGE_MAX 0x00400000u
+#define BIG_IMAGE_MAX    0x01400000u
 _Static_assert(DIRECT_BASE + (BIG_CODE_PHYS - DIRECT_PHYS_START) == BIG_CODE_STAGE,
                "staging alias drifted away from the direct map");
-/* A 3.5 MiB Ring-3 image window (0x400000..0x780000) leaves room for Quake 1's
- * ~1.2 MiB text+data+bss.  The stack and heap live above it so large images no
- * longer collide with the fixed 0x4F0000/0x500000 layout. */
+_Static_assert(BIG_CODE_PHYS + BIG_CODE_STAGE_MAX <= FRAME_POOL_START,
+               "staging window overlaps the frame pool");
+/* A 20 MiB Ring-3 image+bss window (0x400000..0x1800000).  The 256 KiB stack
+ * sits above it; the heap starts at 0x1A00000 and can grow to 128 MiB. */
 _Static_assert(UMPZ_STAGE_PHYS == BIG_CODE_STAGE,
                "UMPZ staging window drifted away from BIG_CODE_STAGE");
 #define BIG_USER_CODE    0x00400000u
-#define BIG_USER_STACK   0x00800000u
-#define BIG_USER_HEAP    0x00900000u
-#define HEAP_VIRT_BASE   0x00900000u
+#define BIG_USER_STACK   0x01900000u
+#define BIG_USER_HEAP    0x01A00000u
+#define HEAP_VIRT_BASE   0x01A00000u
 #define USER_PAE_PDE_START 2u
 #define USER_PAE_PDE_END   511u
 #define USER_END           0x40000000u
-#define HEAP_VIRT_MAX    USER_END
+#define HEAP_VIRT_MAX      0x09A00000u /* 128 MiB from HEAP_VIRT_BASE */
 #define BIG_STACK_PAGES  64
 #define BIG_HEAP_PAGES   256
 #define BIG_STACK_SIZE   (BIG_STACK_PAGES * 0x1000u)
@@ -2346,6 +2364,7 @@ struct task {
     u32 stack_va;
     u32 heap_phys;
     u16 code_pages;
+    u16 code_ro_pages;
     u16 stack_pages;
     u32 heap_pages;
     u8 shared_ro;
@@ -3830,24 +3849,30 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
     int slot = task_alloc_slot();
     if (slot < 0)
         return -1;
-    if (image > BIG_CODE_MAX || bss > BIG_CODE_MAX - image || !src)
+    tasks[slot].code_phys = 0;
+    tasks[slot].code_pages = 0;
+    tasks[slot].code_ro_pages = 0;
+    if (image > BIG_IMAGE_MAX || bss > BIG_IMAGE_MAX - image || !src)
         return -1;
 
-    u32 code_pages = (image + bss + 4095) / 4096;
-    if (code_pages == 0 || code_pages > BIG_CODE_MAX / 4096)
+    u32 image_pages = (image + 4095u) / 4096u;
+    u32 code_pages = (image + bss + 4095u) / 4096u;
+    if (code_pages == 0 || code_pages > BIG_IMAGE_MAX / 4096u)
         return -1;
     u32 ro_pages = 0;
     if (ro_size > 0 && ro_size <= image)
-        ro_pages = (ro_size + 4095) / 4096;
-    if (ro_pages > code_pages)
+        ro_pages = (ro_size + 4095u) / 4096u;
+    if (ro_pages > image_pages)
         return -1;
-    u32 data_pages = code_pages - ro_pages;
+    /* Shared RO is a physical contiguous copy; keep it for small modules only.
+     * A multi-megabyte Xash image is loaded page-by-page instead, so it never
+     * depends on a large contiguous low-memory block. */
+    if (ro_pages > 256u)
+        ro_pages = 0;
     int use_shared = ro_pages > 0;
     int sro = -1;
     u32 ro_hash = 0u;
     if (use_shared) {
-        /* Fingerprint the same span the copy below writes, so two modules
-         * cannot hash equal and then load different bytes. */
         u32 hn = ro_pages * 0x1000u;
         if (hn > image)
             hn = image;
@@ -3856,9 +3881,6 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
             ro_hash ^= src[i];
             ro_hash *= 16777619u;
         }
-    }
-    if (use_shared) {
-        /* 1. Reuse an identical live slot (same name, layout and bytes). */
         for (int s = 0; s < SHARED_RO_SLOTS; s++) {
             if (shared_ro_slots[s].phys &&
                 shared_ro_slots[s].pages == ro_pages &&
@@ -3869,7 +3891,6 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
                 break;
             }
         }
-        /* 2. Otherwise take a free slot. */
         if (sro < 0) {
             for (int s = 0; s < SHARED_RO_SLOTS; s++) {
                 if (shared_ro_slots[s].phys == 0) {
@@ -3878,7 +3899,6 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
                 }
             }
         }
-        /* 3. Or evict an unreferenced slot, freeing its frames first. */
         if (sro < 0) {
             for (int s = 0; s < SHARED_RO_SLOTS; s++) {
                 if (shared_ro_slots[s].refs == 0) {
@@ -3894,17 +3914,13 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
                 }
             }
         }
-        /* 4. All four slots are live for other modules: private copy. */
         if (sro < 0) {
             use_shared = 0;
             ro_pages = 0;
-            data_pages = code_pages;
         }
     }
 
-    u32 code = data_pages ? frame_alloc_pages(data_pages) : 0;
-    if ((data_pages && !code) || !task_alloc_runtime(slot, 2)) {
-        if (code) frame_free_pages(code, data_pages);
+    if (!task_alloc_runtime(slot, 2)) {
         task_free_frames(slot);
         tasks[slot].state = TASK_FREE;
         return -1;
@@ -3914,45 +3930,32 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
     tasks[slot].stack_pages = 0;
     tasks[slot].stack_phys = 0;
 
-    if (use_shared && shared_ro_slots[sro].phys == 0) {        shared_ro_slots[sro].phys = frame_alloc_pages(ro_pages);
-        if (!shared_ro_slots[sro].phys) {
-            if (code) frame_free_pages(code, data_pages);
-            task_free_frames(slot);
-            tasks[slot].state = TASK_FREE;
-            return -1;
-        }
-        {
-            /* Copy only what the image holds.  ro_size is rounded up to a page
-             * boundary, so looping to ro_pages*4096 pulled stale bytes from
-             * whatever was staged before into the new task's read-only pages;
-             * the tail is zeroed instead. */
-            u8 *dst = (u8 *)direct_ptr(shared_ro_slots[sro].phys);
+    if (use_shared && shared_ro_slots[sro].phys == 0) {
+        u32 sp = frame_alloc_pages(ro_pages);
+        if (!sp) {
+            /* Contiguous RO cache failed: fall back to private pages. */
+            use_shared = 0;
+            ro_pages = 0;
+            sro = -1;
+        } else {
+            shared_ro_slots[sro].phys = sp;
+            u8 *dst = (u8 *)direct_ptr(sp);
             u32 total = ro_pages * 0x1000u;
             u32 copy = (image < total) ? image : total;
             for (u32 i = 0; i < copy; i++)
                 dst[i] = src[i];
             for (u32 i = copy; i < total; i++)
                 dst[i] = 0;
-        }
-        int ni = 0;
-        while (ni < 15 && name[ni]) {
-            shared_ro_slots[sro].name[ni] = name[ni];
-            ni++;
-        }
-        shared_ro_slots[sro].name[ni] = 0;
-        shared_ro_slots[sro].pages = ro_pages;
-        shared_ro_slots[sro].image = image;
-        shared_ro_slots[sro].hash = ro_hash;
-        shared_ro_slots[sro].refs = 0;
-    }
-    if (data_pages) {
-        u8 *codev = (u8 *)direct_ptr(code);
-        for (u32 i = 0; i < data_pages * 0x1000u; i++)
-            codev[i] = 0;
-        u32 off = ro_pages * 0x1000u;
-        if (image > off) {
-            for (u32 i = 0; i < image - off; i++)
-                codev[i] = src[off + i];
+            int ni = 0;
+            while (ni < 15 && name[ni]) {
+                shared_ro_slots[sro].name[ni] = name[ni];
+                ni++;
+            }
+            shared_ro_slots[sro].name[ni] = 0;
+            shared_ro_slots[sro].pages = ro_pages;
+            shared_ro_slots[sro].image = image;
+            shared_ro_slots[sro].hash = ro_hash;
+            shared_ro_slots[sro].refs = 0;
         }
     }
     for (u32 i = 0; i < ro_pages; i++) {
@@ -3961,11 +3964,38 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
                            shared_ro_slots[sro].phys + i * 0x1000u, 0x005))
             goto map_fail;
     }
-    for (u32 i = 0; i < data_pages; i++) {
-        if (!user_map_page(slot, BIG_USER_CODE + (ro_pages + i) * 0x1000u,
-                           code + i * 0x1000u, 0x007))
+
+    /* Private image pages (and all pages when shared RO was disabled). */
+    for (u32 i = ro_pages; i < image_pages; i++) {
+        u64 phys = frame_alloc_any_pages(1);
+        if (!phys)
             goto map_fail;
+        frame_zero64(phys, 1);
+        u8 *dst = (u8 *)direct_ptr((u32)phys);
+        u32 off = i * 0x1000u;
+        u32 n = image - off;
+        if (n > 0x1000u)
+            n = 0x1000u;
+        for (u32 j = 0; j < n; j++)
+            dst[j] = src[off + j];
+        if (!user_map_page(slot, BIG_USER_CODE + off, phys, 0x007)) {
+            frame_free_pages64(phys, 1);
+            goto map_fail;
+        }
     }
+
+    /* .bss is never staged: allocate zero pages directly in the task window. */
+    for (u32 i = image_pages; i < code_pages; i++) {
+        u64 phys = frame_alloc_any_pages(1);
+        if (!phys)
+            goto map_fail;
+        frame_zero64(phys, 1);
+        if (!user_map_page(slot, BIG_USER_CODE + i * 0x1000u, phys, 0x007)) {
+            frame_free_pages64(phys, 1);
+            goto map_fail;
+        }
+    }
+
     for (u32 i = 0; i < BIG_STACK_PAGES; i++) {
         u64 sp = frame_alloc_any_pages(1);
         if (!sp)
@@ -4004,10 +4034,11 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
     task_init_kernel_context(slot, frame);
     tasks[slot].kstack_top = top;
     tasks[slot].cr3 = tasks[slot].pd_phys + 0x1000u;
-    tasks[slot].code_phys = code;
+    tasks[slot].code_phys = 0;
     tasks[slot].stack_phys = 0;
     tasks[slot].heap_phys = 0;
-    tasks[slot].code_pages = (u16)data_pages;
+    tasks[slot].code_pages = (u16)code_pages;
+    tasks[slot].code_ro_pages = (u16)ro_pages;
     tasks[slot].stack_pages = BIG_STACK_PAGES;
     tasks[slot].heap_pages = BIG_HEAP_PAGES;
     tasks[slot].shared_ro = (use_shared && ro_pages > 0 && sro >= 0)
@@ -4052,7 +4083,13 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
     return slot;
 
 map_fail:
-    if (code) frame_free_pages(code, data_pages);
+    for (u32 i = ro_pages; i < code_pages; i++) {
+        u32 va = BIG_USER_CODE + i * 0x1000u;
+        u64 p = user_unmap_page(slot, va);
+        if (p)
+            frame_free_pages64(p, 1);
+        user_maybe_free_table(slot, va);
+    }
     task_free_frames(slot);
     if (use_shared && sro >= 0 && shared_ro_slots[sro].phys &&
         shared_ro_slots[sro].refs == 0) {
@@ -4272,6 +4309,17 @@ static void task_free_frames(int slot) {
     }
     if (tasks[slot].code_phys)
         frame_free_pages(tasks[slot].code_phys, tasks[slot].code_pages);
+    else if (tasks[slot].code_pages) {
+        /* Large task: image/BSS pages are individually allocated, so walk
+         * the private tail.  Shared RO pages are owned by shared_ro_slots. */
+        for (u16 i = tasks[slot].code_ro_pages; i < tasks[slot].code_pages; i++) {
+            u32 va = BIG_USER_CODE + (u32)i * 0x1000u;
+            u64 p = user_unmap_page(slot, va);
+            if (p)
+                frame_free_pages64(p, 1);
+            user_maybe_free_table(slot, va);
+        }
+    }
     if (tasks[slot].stack_va)
         free_user_range(slot, tasks[slot].stack_va, tasks[slot].stack_pages);
     task_free_heap(slot);
@@ -5160,8 +5208,8 @@ static int image_is_ump1(const u8 *p, u32 size) {
 
 static int ump1_header_ok(const struct module_header *h, u32 size) {
     return h->image_size <= size && h->entry_offset < h->image_size &&
-           h->image_size <= BIG_CODE_MAX &&
-           h->bss_size <= BIG_CODE_MAX - h->image_size;
+           h->image_size <= BIG_IMAGE_MAX &&
+           h->bss_size <= BIG_IMAGE_MAX - h->image_size;
 }
 
 static int image_is_mex1(const u8 *p, u32 size) {
@@ -5183,9 +5231,9 @@ static int mex1_header_ok(const struct mex1_header *h, u32 size) {
         return 0;
     if (h->entry_offset >= h->image_size)
         return 0;
-    if (h->image_size > BIG_CODE_MAX)
+    if (h->image_size > BIG_IMAGE_MAX)
         return 0;
-    if (h->bss_size > BIG_CODE_MAX - h->image_size)
+    if (h->bss_size > BIG_IMAGE_MAX - h->image_size)
         return 0;
     if (h->ro_size > h->image_size)
         return 0;
@@ -5289,7 +5337,7 @@ static int task_spawn_user(const char *name) {
     if (!kernel_mod_lock())
         return 0;
     __asm__ __volatile__("sti");
-    int ok = vfs_load_file_to(kpath, base, BIG_CODE_MAX, &size, 0);
+    int ok = vfs_load_file_to(kpath, base, BIG_CODE_STAGE_MAX, &size, 0);
     __asm__ __volatile__("cli");
     if (ok && size == 0)
         ok = 0;
@@ -5617,7 +5665,7 @@ static void warm_store(const char *name, u32 size) {
             break;
         }
     }
-    if (slot < 0 || size == 0 || size > BIG_CODE_MAX)
+    if (slot < 0 || size == 0 || size > BIG_CODE_STAGE_MAX)
         return;
     u32 pages = (size + 0xFFFu) / 0x1000u;
     u32 phys = frame_alloc_pages(pages);
@@ -5658,7 +5706,7 @@ static int stage_module_for_spawn(const char *name, u32 *out_size) {
     copy_cstr(name, kpath, sizeof(kpath));
     if (is_hd_path(kpath)) {
         __asm__ __volatile__("sti");
-        int ok = fs_load_file_to(kpath, (u8 *)BIG_CODE_STAGE, BIG_CODE_MAX, &size);
+        int ok = fs_load_file_to(kpath, (u8 *)BIG_CODE_STAGE, BIG_CODE_STAGE_MAX, &size);
         __asm__ __volatile__("cli");
         if (!ok || size == 0)
             return 0;
@@ -5668,7 +5716,7 @@ static int stage_module_for_spawn(const char *name, u32 *out_size) {
     const char *cname = strip_c_drive(kpath);
     if (ramfile_find(cname) >= 0) {
         __asm__ __volatile__("sti");
-        int ok = ramfs_load_file_to(cname, (u8 *)BIG_CODE_STAGE, BIG_CODE_MAX, &size);
+        int ok = ramfs_load_file_to(cname, (u8 *)BIG_CODE_STAGE, BIG_CODE_STAGE_MAX, &size);
         __asm__ __volatile__("cli");
         if (!ok || size == 0)
             return 0;
@@ -5680,7 +5728,7 @@ static int stage_module_for_spawn(const char *name, u32 *out_size) {
             warm_copy(cache, size);
         } else {
             __asm__ __volatile__("sti");
-            int ok = fs_load_file_to(cname, (u8 *)BIG_CODE_STAGE, BIG_CODE_MAX, &size);
+            int ok = fs_load_file_to(cname, (u8 *)BIG_CODE_STAGE, BIG_CODE_STAGE_MAX, &size);
             __asm__ __volatile__("cli");
             if (!ok || size == 0)
                 return 0;
@@ -5803,7 +5851,7 @@ static int run_user_module_ex(const char *name, int argc,
     if (ramfile_find(name) >= 0) {
         /* RAMFS wins over the disk copy and the warm cache: never run a
          * stale image after a recompile. */
-        if (!ramfs_load_file_to(name, (u8 *)BIG_CODE_STAGE, BIG_CODE_MAX,
+        if (!ramfs_load_file_to(name, (u8 *)BIG_CODE_STAGE, BIG_CODE_STAGE_MAX,
                                 &size)) {
             gui_sys_print("[user-mod] load failed.\n");
             return 0;
@@ -5811,7 +5859,7 @@ static int run_user_module_ex(const char *name, int argc,
         from_ramfs = 1;
     } else if (cache >= 0) {
         size = warm_modules[cache].size;
-    } else if (!fs_load_file_to(name, (u8 *)BIG_CODE_STAGE, BIG_CODE_MAX, &size)) {
+    } else if (!fs_load_file_to(name, (u8 *)BIG_CODE_STAGE, BIG_CODE_STAGE_MAX, &size)) {
         gui_sys_print("[user-mod] load failed.\n");
         return 0;
     }
@@ -5868,14 +5916,14 @@ static int run_user_module_ex(const char *name, int argc,
 
 int run_two_python(const char *a, const char *b) {
     u32 size = 0;
-    if (!fs_load_file_to("MPY.BIN", (u8 *)BIG_CODE_STAGE, BIG_CODE_MAX, &size)) {
+    if (!fs_load_file_to("MPY.BIN", (u8 *)BIG_CODE_STAGE, BIG_CODE_STAGE_MAX, &size)) {
         gui_sys_print("[py2] MPY.BIN load failed.\n");
         return 0;
     }
     struct module_header *h = (struct module_header *)BIG_CODE_STAGE;
     if (h->magic[0] != 'U' || h->magic[1] != 'M' ||
         h->magic[2] != 'P' || h->magic[3] != '1' ||
-        h->image_size > size || h->bss_size > BIG_CODE_MAX - h->image_size) {
+        h->image_size > size || h->bss_size > BIG_IMAGE_MAX - h->image_size) {
         gui_sys_print("[py2] bad MPY.BIN header.\n");
         return 0;
     }
@@ -5910,14 +5958,14 @@ int run_two_python(const char *a, const char *b) {
 
 int run_three_python(const char *a, const char *b, const char *c) {
     u32 size = 0;
-    if (!fs_load_file_to("MPY.BIN", (u8 *)BIG_CODE_STAGE, BIG_CODE_MAX, &size)) {
+    if (!fs_load_file_to("MPY.BIN", (u8 *)BIG_CODE_STAGE, BIG_CODE_STAGE_MAX, &size)) {
         gui_sys_print("[py3] MPY.BIN load failed.\n");
         return 0;
     }
     struct module_header *h = (struct module_header *)BIG_CODE_STAGE;
     if (h->magic[0] != 'U' || h->magic[1] != 'M' ||
         h->magic[2] != 'P' || h->magic[3] != '1' ||
-        h->image_size > size || h->bss_size > BIG_CODE_MAX - h->image_size) {
+        h->image_size > size || h->bss_size > BIG_IMAGE_MAX - h->image_size) {
         gui_sys_print("[py3] bad MPY.BIN header.\n");
         return 0;
     }
@@ -5955,12 +6003,12 @@ int run_three_python(const char *a, const char *b, const char *c) {
 
 int run_four_python(const char *a, const char *b, const char *c, const char *d) {
     u32 size = 0;
-    if (!fs_load_file_to("MPY.BIN", (u8 *)BIG_CODE_STAGE, BIG_CODE_MAX, &size))
+    if (!fs_load_file_to("MPY.BIN", (u8 *)BIG_CODE_STAGE, BIG_CODE_STAGE_MAX, &size))
         return 0;
     struct module_header *h = (struct module_header *)BIG_CODE_STAGE;
     if (h->magic[0] != 'U' || h->magic[1] != 'M' ||
         h->magic[2] != 'P' || h->magic[3] != '1' ||
-        h->image_size > size || h->bss_size > BIG_CODE_MAX - h->image_size)
+        h->image_size > size || h->bss_size > BIG_IMAGE_MAX - h->image_size)
         return 0;
     int slots[4];
     for (int i = 0; i < 4; i++)
@@ -5999,12 +6047,12 @@ int run_n_python(const char *const *names, int n) {
     if (n < 1 || n > 8)
         return 0;
     u32 size = 0;
-    if (!fs_load_file_to("MPY.BIN", (u8 *)BIG_CODE_STAGE, BIG_CODE_MAX, &size))
+    if (!fs_load_file_to("MPY.BIN", (u8 *)BIG_CODE_STAGE, BIG_CODE_STAGE_MAX, &size))
         return 0;
     struct module_header *h = (struct module_header *)BIG_CODE_STAGE;
     if (h->magic[0] != 'U' || h->magic[1] != 'M' ||
         h->magic[2] != 'P' || h->magic[3] != '1' ||
-        h->image_size > size || h->bss_size > BIG_CODE_MAX - h->image_size)
+        h->image_size > size || h->bss_size > BIG_IMAGE_MAX - h->image_size)
         return 0;
     int slots[8];
     for (int i = 0; i < n; i++) {
@@ -6056,7 +6104,7 @@ int exec_file_args(const char *name, int argc, const char *const *argv) {
     u32 size = 0;
     u8 *base = (u8 *)BIG_CODE_STAGE;
 
-    if (!vfs_load_file_to(name, base, BIG_CODE_MAX, &size, 0)) {
+    if (!vfs_load_file_to(name, base, BIG_CODE_STAGE_MAX, &size, 0)) {
         gui_sys_print("[disk] file not found or read failed.\n");
         return 0;
     }
@@ -6523,8 +6571,7 @@ static int ramfs_load_file_to(const char *name, u8 *dst, u32 max,
     *out_size = n;
     /* M15: same out-of-place UMPZ path as fs_load_file_to(). */
     if (dst == (u8 *)UMPZ_STAGE_PHYS)
-        return umpz_maybe_inflate_scratch(dst, max, (u8 *)MODULE_HEAP,
-                                          MODULE_HEAP_SIZE, out_size);
+        return umpz_inflate_stage(dst, max, out_size);
     return umpz_maybe_inflate(dst, max, out_size);
 }
 

@@ -24,9 +24,9 @@ read-only (`PTE 0x005`); private data, BSS, stack and heap are user read/write
 
 | Virtual | Size | Use |
 |---:|---:|---|
-| `0x400000` | up to 512 KB | UMP1 header + text/rodata + private data/BSS |
-| `0x480000` | 64 KB | user stack; initial ESP near `0x490000` |
-| `0x500000–0x700000` | 2 MB | brk heap window; initial big heap 1 MB |
+| `0x400000` | up to 20 MB | UMP1 header + text/rodata + private data/BSS |
+| `0x1900000` | 256 KB | user stack; initial ESP at `0x1940000` |
+| `0x1A00000–0x9A00000` | 128 MB | brk heap window; initial heap 1 MB |
 
 `argv` strings are copied into the task's user stack by
 `build_args_on_stack()` before the task is made READY.
@@ -36,14 +36,14 @@ read-only (`PTE 0x005`); private data, BSS, stack and heap are user read/write
 | Physical | Use |
 |---:|---|
 | `0x10000` | boot staging for the kernel image |
+| `0x200000–0x300000` | module scratch heap |
 | `0x300000` | linked kernel image |
-| `0x500000` | frame pool start |
-| `0x1000000` | frame pool end |
-| `0x1000000–0x1C00000` | supervisor direct map of frames |
+| `0x400000–0x800000` | UMP1 image staging (direct map `0xF0000000`) |
+| `0x800000` | frame pool start |
 
-`0x00100000` remains the temporary staging area for a UMP1 image. The kernel
-module heap area `0x00200000–0x00300000` is separate from the kernel at
-`0x00300000`.
+Only `image_size` is staged. `.bss` pages are allocated and zeroed directly in
+the target task's page table, so a 10+ MB BSS never needs a contiguous physical
+block.
 
 ## UMP1 header
 

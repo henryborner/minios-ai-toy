@@ -228,7 +228,7 @@ game can implement run/fire/strafe without guessing. Other special keys use
 | MiniFS (read-only, LBA 328..2559) | `1,142,784` bytes total; ~776 KB free in the stock image |
 | SaveFS snapshot (LBA 2560..2819) | 16 files, 129 data sectors = `66,048` bytes |
 | RAMFS single file / `uploadb` | `944 KiB` code window (`0x000EC000`) |
-| MEX load window | image + BSS `<= 944 KiB`; user stack 64 KiB at `0x4F0000` |
+| MEX load window | image + BSS `<= 20 MB` (`0x400000..0x1800000`); user stack 256 KiB at `0x1900000`; heap `0x1A00000`..`0x9A00000` (128 MB) |
 | Filenames | flat, exactly one extension, `<= 15` uppercase ASCII characters, no directories |
 | Shell command line | 127 bytes |
 
