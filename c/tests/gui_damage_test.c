@@ -652,6 +652,77 @@ static void tdt_run(void) {
         gui_canvas_capture(0);
         TDT_REQUIRE(gui_canvas_capture_state() == 0,
                     "canvas-capture-clear", "capture state not cleared");
+
+        /* Fullscreen integer scaling: 320x200 buffer, letterboxed/centered,
+         * mouse events inverse-mapped, focus loss restores the desktop. */
+        {
+            struct gui_canvas_cfg fcfg;
+            for (u32 i = 0; i < sizeof(fcfg); i++)
+                ((u8 *)&fcfg)[i] = 0;
+            fcfg.w = 320;
+            fcfg.h = 200;
+            fcfg.flags = GUI_CANVAS_FULLSCREEN;
+            int rx = wins[cid].x, ry = wins[cid].y;
+            int rw = wins[cid].w, rh = wins[cid].h;
+            TDT_REQUIRE(gui_canvas_config(&fcfg) == 0, "fullscreen-config",
+                        "fullscreen config failed");
+            TDT_REQUIRE((wins[cid].flags & GUI_CANVAS_FULLSCREEN) &&
+                        wins[cid].w == scr_w && wins[cid].h == scr_h,
+                        "fullscreen-window", "window not expanded");
+            TDT_REQUIRE(gui_canvas_w() == 320 && gui_canvas_h() == 200,
+                        "fullscreen-buffer", "logical buffer not 320x200");
+            while (gui_canvas_event(&ev))
+                ;
+            /* Park the cursor in the top-left letterbox, then paint white. */
+            gui_mouse_event_ex(0, 0, 0, 0, 0);
+            while (gui_canvas_event(&ev))
+                ;
+            tdt_canvas_cmd_simple(0, 0, 0, 0, 0, 15);
+            TDT_STEP("fullscreen-enter");
+
+            int slot = canvas_slot_for_window(cid);
+            int ox = 0, oy = 0, scale = 1;
+            TDT_REQUIRE(slot >= 0 && canvas_fullscreen_slot() == slot,
+                        "fullscreen-active", "fullscreen not composed");
+            TDT_REQUIRE(canvas_fullscreen_geom(&canvases[slot], &ox, &oy,
+                                               &scale) &&
+                        scale >= 1,
+                        "fullscreen-scale", "invalid scale/centering");
+            u32 bpp = tdt_bpp_bytes();
+            int px = ox + 160 * scale;
+            int py = oy + 100 * scale;
+            const u8 *pix = tdt_snap + (u32)py * (u32)scr_w * bpp +
+                            (u32)px * bpp;
+            if (vbe_bpp == 32) {
+                TDT_REQUIRE(*(const u32 *)pix == pal32[15],
+                            "fullscreen-center", "center pixel not scaled");
+            } else {
+                TDT_REQUIRE(*pix == 15, "fullscreen-center",
+                            "center pixel not scaled");
+            }
+            if (ox > 0 || oy > 0) {
+                int ly = (oy > 1) ? oy / 2 : 0;
+                const u8 *lb = tdt_snap +
+                    ((u32)ly * (u32)scr_w + 1u) * bpp;
+                TDT_REQUIRE(*lb == 0, "fullscreen-letterbox",
+                            "letterbox is not black");
+            }
+
+            /* Screen (ox+160*s, oy+100*s) maps back to logical (160,100). */
+            gui_mouse_event_ex(ox + 160 * scale, oy + 100 * scale, 0, 0, 0);
+            TDT_REQUIRE(gui_canvas_event(&ev) == 1 &&
+                        ev.type == GUI_EV_MOUSE_MOVE &&
+                        ev.x == 160 && ev.y == 100,
+                        "fullscreen-mouse-map", "mouse inverse map wrong");
+
+            focus_window(WIN_C0);
+            TDT_STEP("fullscreen-exit");
+            TDT_REQUIRE(canvas_fullscreen_slot() < 0, "fullscreen-off",
+                        "fullscreen still active after focus loss");
+            TDT_REQUIRE(wins[cid].w == rw && wins[cid].h == rh &&
+                        wins[cid].x == rx && wins[cid].y == ry,
+                        "fullscreen-restore", "normal window rect not restored");
+        }
     }
     gui_canvas_close();
     TDT_STEP("canvas-close");

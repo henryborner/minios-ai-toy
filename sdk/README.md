@@ -148,7 +148,11 @@ through `int 0x80`.
 `minios_spawn_args(name, argv, argc)`, `minios_wait(pid, nohang)`, and
 `minios_spawn_ex(&req)` with `struct minios_spawn_req` (`name`, `argv`,
 `argc`, `console_id`, `pipe_in`, `pipe_out`, `flags`). Spawned `.MEX`,
-`.UMP1` and `.BIN` files all work.
+`.UMP1` and `.BIN` files all work. Set `console_id = -1` to launch a GUI app
+with no console window; the desktop icon launcher already does this. At boot a
+RAMFS/SaveFS text file `AUTOEXEC.APP` containing one program path (for example
+`D:/QUAKE.MEX`) is started the same way, before `AUTOEXEC.PY`. Hold Ctrl during
+boot for Safe Mode.
 
 **Filesystem** — `minios_stat(name, &st)` (`size`, `kind`: 1 = MiniFS,
 2 = RAMFS) and `minios_readdir(index, &de)` (returns `1` per entry, then `0`).
@@ -191,6 +195,17 @@ assumption. Esc and losing focus release the grab automatically and enqueue a
 (`key = 1` gained, `0` lost). `minios_canvas_capture_state()` returns the
 current `MINIOS_CAPTURE_*` mask. Grab state is per focused canvas, so only one
 window can hold it.
+
+`minios_canvas_config(buf_w, buf_h, min_w, min_h, MINIOS_CANVAS_FULLSCREEN)`
+switches the canvas to integer-scaled fullscreen: the kernel picks the largest
+integer scale that fits, centers the image, fills the letterbox/pillarbox with
+black, and skips the desktop, taskbar and window frame. The app only allocates
+and uploads the `buf_w x buf_h` buffer. Mouse events are inverse-mapped to the
+logical buffer while the pointer is unlocked; the cursor is still drawn on top.
+Losing focus, minimizing or closing the canvas restores the previous window
+layout and the normal desktop. A focused fullscreen canvas can be exited by
+focusing a console with Alt+Tab or by disabling the flag with another
+`minios_canvas_config()` call.
 
 `struct minios_canvas_event` reports `type` (`MINIOS_EV_MOUSE_DOWN`,
 `MINIOS_EV_MOUSE_UP`, `MINIOS_EV_MOUSE_MOVE`, `MINIOS_EV_KEY`,

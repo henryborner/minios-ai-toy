@@ -5763,6 +5763,35 @@ int kernel_spawn_desktop(void) {
     return pid;
 }
 
+/* Launch a GUI app with no console window (console_id = 0xFF).  Used by the
+ * AUTOEXEC.APP boot hook and equivalent to the desktop's icon launcher. */
+static int kernel_spawn_bg_app(const char *name) {
+    if (!scheduler_active || !name || !name[0])
+        return 0;
+    u32 flags = irq_save_flags();
+    __asm__ __volatile__("cli");
+    int big;
+    u32 sb, st;
+    int slot = stage_and_create(name, &big, &sb, &st);
+    if (slot < 0) {
+        irq_restore_flags(flags);
+        return 0;
+    }
+    tasks[slot].parent_pid = 0;
+    tasks[slot].console_id = 0xFFu;
+    tasks[slot].is_shell = 0;
+    tasks[slot].bg = 1;
+    if (!build_args_on_stack(slot, 0u, (const char *const *)0, sb, st)) {
+        tasks[slot].state = TASK_FREE;
+        task_free_frames(slot);
+        irq_restore_flags(flags);
+        return 0;
+    }
+    int pid = (int)tasks[slot].pid;
+    irq_restore_flags(flags);
+    return pid;
+}
+
 static int run_user_module_ex(const char *name, int argc,
                               const char *const *argv) {
     u32 start_ticks = ticks;
@@ -6447,6 +6476,36 @@ static int ramfile_rw(struct ramfile *r, u32 off, u8 *buf, u32 len, int wr) {
         done += chunk;
     }
     return (int)done;
+}
+
+/* Read the first non-blank line of a small RAMFS text file.  AUTOEXEC.APP is a
+ * one-line launcher: the path of the GUI app to start without a console. */
+static int ramfile_read_line(const char *name, char *buf, u32 max) {
+    int idx = ramfile_find(name);
+    if (idx < 0 || !buf || max < 2u)
+        return 0;
+    struct ramfile *r = &ramfiles[idx];
+    u32 n = r->size;
+    if (n >= max)
+        n = max - 1u;
+    if (n && ramfile_rw(r, 0, (u8 *)buf, n, 0) != (int)n)
+        return 0;
+    buf[n] = 0;
+    u32 start = 0;
+    while (start < n &&
+           (buf[start] == ' ' || buf[start] == '\t' ||
+            buf[start] == '\r' || buf[start] == '\n'))
+        start++;
+    u32 end = start;
+    while (end < n && buf[end] && buf[end] != '\r' && buf[end] != '\n')
+        end++;
+    while (end > start && (buf[end - 1u] == ' ' || buf[end - 1u] == '\t'))
+        end--;
+    u32 len = end - start;
+    for (u32 i = 0; i < len; i++)
+        buf[i] = buf[start + i];
+    buf[len] = 0;
+    return len > 0u;
 }
 
 /* RAMFS-first load helper: a matching RAMFS name always shadows MiniFS. */
@@ -9843,7 +9902,17 @@ void kmain(void) {
             (void)blk_select(0);
     }
     gui_shell_boot(ctrl_seen || ctrl_down);
-    int autoexec_pending = ramfile_find("AUTOEXEC.PY") >= 0;
+    int autoexec_app_done = 0;
+    if (!(ctrl_seen || ctrl_down)) {
+        char app_path[96];
+        if (ramfile_read_line("AUTOEXEC.APP", app_path, sizeof(app_path))) {
+            autoexec_app_done = kernel_spawn_bg_app(app_path) > 0;
+            serial_puts(autoexec_app_done ? "[boot] AUTOEXEC.APP started\r\n"
+                                          : "[boot] AUTOEXEC.APP failed\r\n");
+        }
+    }
+    int autoexec_pending = !autoexec_app_done &&
+                           ramfile_find("AUTOEXEC.PY") >= 0;
     u32 autoexec_at = ticks + 300;
     gui_redraw();
 

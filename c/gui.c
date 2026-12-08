@@ -156,6 +156,9 @@ struct canvas_state {
     int win_id;
     u32 owner_pid;
     u32 key_bits[8];   /* keys currently delivered down to this canvas */
+    int fs_active;     /* window is currently expanded to the whole screen */
+    int fs_x, fs_y, fs_w, fs_h; /* normal-window rect to restore on exit */
+    int fs_maximized;
     char title[32];
     struct gui_canvas_event queue[32];
     u8 qhead, qtail;
@@ -946,6 +949,10 @@ static void bring_front(int id) {
 static void canvas_notify_focus(struct canvas_state *cs, int gained);
 static void canvas_notify_capture_lost(struct canvas_state *cs);
 static void canvas_release_keys(struct canvas_state *cs);
+static int canvas_fullscreen_slot(void);
+static void canvas_set_fullscreen_window(int id, int on);
+static int canvas_fullscreen_geom(const struct canvas_state *cs,
+                                  int *ox, int *oy, int *scale);
 
 static void canvas_mouse_clear(struct canvas_state *cs, int notify) {
     if (!cs->mouse_lock)
@@ -974,11 +981,15 @@ static void canvas_mouse_unlock_window(int wid, int notify) {
  * grab loss. */
 static void canvas_focus_leave(void) {
     int old = canvas_slot_for_window(focus_win);
-    if (old >= 0 && canvases[old].open) {
-        canvas_active = &canvases[old];
-        canvas_notify_focus(&canvases[old], 0);
-        canvas_release_keys(&canvases[old]);
-        canvas_mouse_clear(&canvases[old], 1);
+    if (old >= 0) {
+        if (canvases[old].fs_active)
+            canvas_set_fullscreen_window(focus_win, 0);
+        if (canvases[old].open) {
+            canvas_active = &canvases[old];
+            canvas_notify_focus(&canvases[old], 0);
+            canvas_release_keys(&canvases[old]);
+            canvas_mouse_clear(&canvases[old], 1);
+        }
     }
     /* Clear stale grabs that no longer belong to the focused window. */
     canvas_mouse_unlock_all(0);
@@ -987,6 +998,7 @@ static void canvas_focus_leave(void) {
 static void focus_window(int id) {
     if (id < 0 || id >= win_live)
         return;
+    int was_fs = canvas_fullscreen_slot() >= 0;
     if (focus_win != id)
         canvas_focus_leave();
     wins[id].visible = 1;
@@ -1001,8 +1013,12 @@ static void focus_window(int id) {
     int slot = canvas_slot_for_window(id);
     if (slot >= 0 && canvases[slot].open) {
         canvas_active = &canvases[slot];
+        if (wins[id].flags & GUI_CANVAS_FULLSCREEN)
+            canvas_set_fullscreen_window(id, 1);
         canvas_notify_focus(canvases + slot, 1);
     }
+    if (was_fs != (canvas_fullscreen_slot() >= 0))
+        gui_mark_dirty();
 }
 
 int gui_focused_console(void) {
@@ -1034,6 +1050,68 @@ static int canvas_slot_for_owner(u32 pid) {
         if (canvases[i].open && canvases[i].owner_pid == pid)
             return i;
     return -1;
+}
+
+static int canvas_fullscreen_slot(void) {
+    if (focus_win < 0 || focus_win >= win_live)
+        return -1;
+    int s = canvas_slot_for_window(focus_win);
+    if (s < 0 || !canvases[s].open || !canvases[s].fs_active)
+        return -1;
+    struct window *w = &wins[focus_win];
+    if (!w->visible || w->minimized ||
+        !(w->flags & GUI_CANVAS_FULLSCREEN))
+        return -1;
+    return s;
+}
+
+/* Largest integer scale that fits, with the scaled image centered. */
+static int canvas_fullscreen_geom(const struct canvas_state *cs,
+                                  int *ox, int *oy, int *scale) {
+    if (!cs || cs->w <= 0 || cs->h <= 0)
+        return 0;
+    int sx = scr_w / cs->w;
+    int sy = scr_h / cs->h;
+    int s = (sx < sy) ? sx : sy;
+    if (s < 1)
+        s = 1;
+    if (ox) *ox = (scr_w - cs->w * s) / 2;
+    if (oy) *oy = (scr_h - cs->h * s) / 2;
+    if (scale) *scale = s;
+    return 1;
+}
+
+/* Fullscreen is a window-layout state: save the normal rect when entering and
+ * put it back on focus loss / close, so the background desktop is not left
+ * looking at a screen-sized invisible window. */
+static void canvas_set_fullscreen_window(int id, int on) {
+    int slot = canvas_slot_for_window(id);
+    if (slot < 0)
+        return;
+    struct canvas_state *cs = &canvases[slot];
+    struct window *w = &wins[id];
+    if (on) {
+        if (!(w->flags & GUI_CANVAS_FULLSCREEN) || cs->fs_active)
+            return;
+        cs->fs_x = w->x;
+        cs->fs_y = w->y;
+        cs->fs_w = w->w;
+        cs->fs_h = w->h;
+        cs->fs_maximized = w->maximized;
+        cs->fs_active = 1;
+        w->x = 0;
+        w->y = 0;
+        w->w = scr_w;
+        w->h = scr_h;
+        w->maximized = 0;
+    } else if (cs->fs_active) {
+        w->x = cs->fs_x;
+        w->y = cs->fs_y;
+        w->w = cs->fs_w;
+        w->h = cs->fs_h;
+        w->maximized = cs->fs_maximized;
+        cs->fs_active = 0;
+    }
 }
 
 /* A mouse grab is only honoured for the focused canvas.  Focus changes clear
@@ -1146,6 +1224,11 @@ static void focus_fallback(void) {
 }
 
 static void hide_window(int id) {
+    int slot = canvas_slot_for_window(id);
+    if (slot >= 0 && canvases[slot].fs_active) {
+        canvas_set_fullscreen_window(id, 0);
+        gui_mark_dirty();
+    }
     canvas_mouse_unlock_window(id, 1);
     mark_window(id);
     wins[id].visible = 0;
@@ -1158,6 +1241,11 @@ static void hide_window(int id) {
 }
 
 static void minimize_window(int id) {
+    int slot = canvas_slot_for_window(id);
+    if (slot >= 0 && canvases[slot].fs_active) {
+        canvas_set_fullscreen_window(id, 0);
+        gui_mark_dirty();
+    }
     canvas_mouse_unlock_window(id, 1);
     mark_window(id);
     wins[id].visible = 0;
@@ -3319,6 +3407,64 @@ static void draw_canvas(int id) {
     }
 }
 
+static void draw_fullscreen_canvas_rect(struct rect r) {
+    int slot = canvas_fullscreen_slot();
+    if (slot < 0)
+        return;
+    struct canvas_state *cs = &canvases[slot];
+    int ox, oy, scale;
+    if (!canvas_fullscreen_geom(cs, &ox, &oy, &scale))
+        return;
+
+    /* Letterbox/pillarbox: everything outside the integer-scaled image is
+     * black.  Only the damaged rect is touched.  Palette 0 is charcoal, so
+     * 32bpp uses true black and 8bpp uses palette entry 16 (0,0,0). */
+    if (vbe_bpp == 32 && fb32)
+        fill_rect32(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0, 0x00000000u);
+    else
+        fill_rect(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0, 16);
+    if (!cs->buf)
+        return;
+
+    int x0 = r.x0 > ox ? r.x0 : ox;
+    int y0 = r.y0 > oy ? r.y0 : oy;
+    int x1 = r.x1 < ox + cs->w * scale ? r.x1 : ox + cs->w * scale;
+    int y1 = r.y1 < oy + cs->h * scale ? r.y1 : oy + cs->h * scale;
+    if (x0 >= x1 || y0 >= y1)
+        return;
+
+    if (vbe_bpp == 32 && fb32) {
+        for (int dy = y0; dy < y1; dy++) {
+            int sy = (dy - oy) / scale;
+            if (sy < 0) sy = 0;
+            if (sy >= cs->h) sy = cs->h - 1;
+            const u32 *src = (const u32 *)cs->buf + sy * cs->buf_w;
+            u32 *dst = fb32 + dy * scr_w;
+            for (int dx = x0; dx < x1; dx++) {
+                int sx = (dx - ox) / scale;
+                if (sx < 0) sx = 0;
+                if (sx >= cs->w) sx = cs->w - 1;
+                dst[dx] = src[sx];
+            }
+        }
+        return;
+    }
+
+    for (int dy = y0; dy < y1; dy++) {
+        int sy = (dy - oy) / scale;
+        if (sy < 0) sy = 0;
+        if (sy >= cs->h) sy = cs->h - 1;
+        const u8 *src = cs->buf + sy * cs->buf_w;
+        u8 *dst = fb + dy * scr_w;
+        for (int dx = x0; dx < x1; dx++) {
+            int sx = (dx - ox) / scale;
+            if (sx < 0) sx = 0;
+            if (sx >= cs->w) sx = cs->w - 1;
+            dst[dx] = src[sx];
+        }
+    }
+}
+
 static void draw_menu(void) {
     if (!menu_open)
         return;
@@ -3841,6 +3987,23 @@ static void canvas_mark_screen(struct canvas_state *cs, struct rect r) {
     r = rect_clip(r, cs->w, cs->h);
     if (r.x0 >= r.x1 || r.y0 >= r.y1)
         return;
+    int slot = (int)(cs - canvases);
+    if (slot >= 0 && canvas_fullscreen_slot() == slot) {
+        int ox, oy, scale;
+        if (canvas_fullscreen_geom(cs, &ox, &oy, &scale)) {
+            int x0 = ox + r.x0 * scale;
+            int y0 = oy + r.y0 * scale;
+            int x1 = ox + r.x1 * scale;
+            int y1 = oy + r.y1 * scale;
+            if (x0 < 0) x0 = 0;
+            if (y0 < 0) y0 = 0;
+            if (x1 > scr_w) x1 = scr_w;
+            if (y1 > scr_h) y1 = scr_h;
+            if (x0 < x1 && y0 < y1)
+                mark_bounds((struct rect){x0, y0, x1, y1});
+        }
+        return;
+    }
     struct rect vis = canvas_visible_bounds(cs);
     if (vis.x0 >= vis.x1 || vis.y0 >= vis.y1)
         return;
@@ -4202,10 +4365,14 @@ int gui_canvas_config(const struct gui_canvas_cfg *cfg) {
         return -1;
     int id = canvas_active->win_id;
     struct window *w = &wins[id];
+    struct canvas_state *cs = canvas_active;
+    int was_active = cs->fs_active;
     mark_window(id);
     /* A Ring-3 app could otherwise pass GUI_CANVAS_DESKTOP and paint over the
      * desktop layer; only the canvas that legitimately owns it may set it. */
     u32 new_flags = cfg->flags;
+    if (new_flags & GUI_CANVAS_FULLSCREEN)
+        new_flags &= ~GUI_CANVAS_DESKTOP;
     if (new_flags & GUI_CANVAS_DESKTOP) {
         for (int ci = 0; ci < canvas_live; ci++) {
             if (ci != slot && canvases[ci].open &&
@@ -4218,6 +4385,32 @@ int gui_canvas_config(const struct gui_canvas_cfg *cfg) {
     w->flags = new_flags;
     w->min_w = (int)cfg->min_w;
     w->min_h = (int)cfg->min_h;
+    if (w->flags & GUI_CANVAS_FULLSCREEN) {
+        int nw = (cfg->w > 0) ? (int)cfg->w : canvas_w;
+        int nh = (cfg->h > 0) ? (int)cfg->h : canvas_h;
+        if (nw < 1) nw = 1;
+        if (nh < 1) nh = 1;
+        if (nw > CANVAS_MAX_W) nw = CANVAS_MAX_W;
+        if (nh > CANVAS_MAX_H) nh = CANVAS_MAX_H;
+        if (!canvas_ensure_buf(cs, nw, nh))
+            return -1;
+        canvas_w = nw;
+        canvas_h = nh;
+        if (focus_win == id)
+            canvas_set_fullscreen_window(id, 1);
+        canvas_push_event(GUI_EV_RESIZE, 0, 0, 0, 0);
+        canvas_queue[(u8)((canvas_qhead + 31) & 31)].width = (u32)canvas_w;
+        canvas_queue[(u8)((canvas_qhead + 31) & 31)].height = (u32)canvas_h;
+        if (focus_win == id)
+            gui_mark_dirty();
+        else
+            mark_window(id);
+        return 0;
+    }
+    if (was_active)
+        canvas_set_fullscreen_window(id, 0);
+    if (was_active)
+        gui_mark_dirty();
     if (w->flags & GUI_CANVAS_DESKTOP) {
         int dw = scr_w;
         int dh = TASKBAR_Y - UI_TOP_Y;
@@ -4802,7 +4995,8 @@ static void gui_observe(void) {
     observe_memory();
     observe_clock();
 
-    int shape = cursor_shape_at(pointer_x, pointer_y);
+    int shape = (canvas_fullscreen_slot() >= 0) ? 0
+                                                : cursor_shape_at(pointer_x, pointer_y);
     if (shape < 0 || shape > 4)
         shape = 0;
     cursor_shape = shape;
@@ -5025,6 +5219,14 @@ static void gui_compose_rect(struct rect r) {
     compose_x1 = r.x1;
     compose_y1 = r.y1;
     clip_full();
+
+    if (canvas_fullscreen_slot() >= 0) {
+        draw_fullscreen_canvas_rect(r);
+        if (!gui_canvas_mouse_locked())
+            cursor_draw_art();
+        compose_active = 0;
+        return;
+    }
 
     int covered = 0;
     if (win_live > 0) {
@@ -5652,6 +5854,12 @@ void gui_mouse_wheel(int dz) {
         canvas_push_event(GUI_EV_WHEEL, 0, dz, 0, 0);
         return;
     }
+    int fs_slot = canvas_fullscreen_slot();
+    if (fs_slot >= 0) {
+        canvas_active = &canvases[fs_slot];
+        canvas_push_event(GUI_EV_WHEEL, 0, dz, 0, 0);
+        return;
+    }
     if (list_open) {
         list_sel = list_step(list_sel, -dz);
         mark_list_area(list_y(), list_height());
@@ -5705,6 +5913,35 @@ void gui_mouse_event_ex(int x, int y, int dx, int dy, int buttons) {
             canvas_push_event(GUI_EV_MOUSE_UP, 0, 0, (u32)buttons, 0);
         last_buttons = buttons;
         return;
+    }
+    int fs_slot = canvas_fullscreen_slot();
+    if (fs_slot >= 0) {
+        /* Fullscreen desktop coordinates are inverse-mapped to the logical
+         * buffer; clicks in the letterbox are clamped to the edge. */
+        struct canvas_state *cs = &canvases[fs_slot];
+        int ox, oy, scale;
+        if (canvas_fullscreen_geom(cs, &ox, &oy, &scale)) {
+            int moved = (x != pointer_x || y != pointer_y);
+            pointer_x = x;
+            pointer_y = y;
+            int lx = (x - ox) / scale;
+            int ly = (y - oy) / scale;
+            if (lx < 0) lx = 0;
+            if (ly < 0) ly = 0;
+            if (lx >= cs->w) lx = cs->w - 1;
+            if (ly >= cs->h) ly = cs->h - 1;
+            canvas_active = cs;
+            int down = (buttons & ~last_buttons) & 7;
+            int up = (last_buttons & ~buttons) & 7;
+            if (moved)
+                canvas_push_event(GUI_EV_MOUSE_MOVE, lx, ly, (u32)buttons, 0);
+            if (down)
+                canvas_push_event(GUI_EV_MOUSE_DOWN, lx, ly, (u32)buttons, 0);
+            if (up)
+                canvas_push_event(GUI_EV_MOUSE_UP, lx, ly, (u32)buttons, 0);
+            last_buttons = buttons;
+            return;
+        }
     }
     pointer_x = x;
     pointer_y = y;
