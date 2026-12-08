@@ -5,6 +5,8 @@
  */
 #include <limits.h>
 #include <string.h>
+#include <complex.h>
+#include <math.h>
 #include <minios.h>
 
 #define ONE128 ((unsigned _BitInt(128))1)
@@ -374,6 +376,61 @@ int main(void)
         CHECK(q.w == 7);
         q.w += (unsigned _BitInt(128))3uwb;
         CHECK(q.w == 10);
+    }
+
+    /* ---- bit-field/real LHS with FP or _Complex RHS ---- */
+    {
+        struct {
+            int s : 8;
+            unsigned int u : 8;
+        } b;
+        int i = 10;
+        unsigned int ui = 10;
+        long long ll = 10;
+        _BitInt(65) w = 10;
+        float f = 10.0f;
+        double d = 10.0;
+
+        b.s = 3;
+        b.s += 1.5;
+        b.u = 3;
+        b.u *= 2.5;
+        CHECK(b.s == 4 && b.u == 7);
+        b.s = 3;
+        b.s -= 0.5;
+        b.u = 3;
+        b.u /= 2.0;
+        CHECK(b.s == 2 && b.u == 1);
+        b.s = 3;
+        b.u = 3;
+        b.s = 3.5;
+        b.u = 3.5;
+        CHECK(b.s == 3 && b.u == 3);
+
+        i /= CMPLX(1.5, 2.0);
+        ui /= CMPLX(1.5, 2.0);
+        ll /= CMPLX(1.5, 2.0);
+        CHECK(i == 2 && ui == 2 && ll == 2);
+
+        b.s = 10;
+        b.u = 10;
+        b.s /= CMPLX(1.5, 2.0);
+        b.u /= CMPLX(1.5, 2.0);
+        CHECK(b.s == 2 && b.u == 2);
+
+        w -= CMPLX(1.5, 2.0);
+        CHECK(w == 8);
+        w = 10;
+        w *= CMPLX(1.5, 2.0);
+        CHECK(w == 15);
+        w = 10;
+        w /= CMPLX(1.5, 2.0);
+        CHECK(w == 2);
+
+        f /= CMPLX(1.5, 2.0);
+        d /= CMPLX(1.5, 2.0);
+        CHECK(fabs((double)f - 2.4) < 1e-6);
+        CHECK(fabs(d - 2.4) < 1e-12);
     }
 
     /* ---- global initializers ---- */
