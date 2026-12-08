@@ -72,6 +72,25 @@ int main(void)
     CHECK(isinf(creal(v)) && creal(v) > 0.0);
     CHECK(cimag(v) == 0.0);
 
+    /* Stable tanh/ctan near a pole: the naive cosh(2x)+cos(2y) denominator
+     * cancels to ~1e-40 and loses all precision. */
+    v = ctan(CMPLX(7.8535, 0.00024609375));
+    CHECK(fabs(creal(v) - 1646.4236082587206) < 1e-6);
+    CHECK(fabs(cimag(v) - 841.25012006919042) < 1e-6);
+
+    v = ctanh(CMPLX(-6.2011453932659551e-42, -161.792));
+    CHECK(fabs(creal(v) - (-1.3217826539077779e-32)) < 1e-40);
+    CHECK(fabs(cimag(v) - (-46168.319523740967)) < 1e-3);
+
+    /* Annex G.5.1 infinite-operand recovery for complex division. */
+    v = CMPLX(-INFINITY, -9.0) / CMPLX(0.0, 2.0);
+    CHECK(isnan(creal(v)));
+    CHECK(isinf(cimag(v)) && cimag(v) > 0.0);
+
+    v = CMPLX(-INFINITY, -9.0) / CMPLX(2.0, -2.0);
+    CHECK(isinf(creal(v)) && creal(v) < 0.0);
+    CHECK(isinf(cimag(v)) && cimag(v) < 0.0);
+
     if (ok)
         minios_serial_write("M23:CXOVF:PASS\n", 15);
     else
