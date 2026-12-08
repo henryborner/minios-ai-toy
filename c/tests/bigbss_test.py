@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """Build a 10 MiB-BSS UMP1 probe, inject it into a private MiniFS, and boot it.
 
-The probe image is only 0x200 bytes; all 10 MiB is .bss.  This catches the
-old failure mode where image+bss had to fit a contiguous physical staging
-block.  It verifies the first and last BSS bytes are mapped, zero, writable,
-then prints BIGBSS10 PASS over COM1 and exits.
+The probe image is 3 MiB (mostly zeroes, compressed to a few KiB); all 10 MiB
+is .bss.  This catches the old failure mode where image+bss had to fit a
+contiguous physical staging block.  It verifies the first and last BSS bytes
+are mapped, zero, writable, then prints BIGBSS10 PASS over COM1 and exits.
+The same image also runs HEAP96.BIN, which grows the brk heap by 96 MiB and
+touches its last byte before exiting.
 """
 from __future__ import annotations
 
-import shutil
 import struct
 import subprocess
 import sys
@@ -29,6 +30,7 @@ import smoke_test as s  # noqa: E402
 
 NASM = ROOT / "tools" / "nasm-2.16.03" / "nasm.exe"
 ASM = CDIR / "tests" / "bigbss_probe.asm"
+HEAP_ASM = CDIR / "tests" / "heap96_probe.asm"
 IMAGE = ROOT / "MiniOS-C.img"
 MINIFS = CDIR / "build" / "minifs.bin"
 
@@ -67,6 +69,9 @@ def main() -> int:
         raw = td / "bigbss.bin"
         subprocess.run([str(NASM), "-f", "bin", "-o", str(raw), str(ASM)],
                        check=True)
+        heap_raw = td / "heap96.bin"
+        subprocess.run([str(NASM), "-f", "bin", "-o", str(heap_raw),
+                        str(HEAP_ASM)], check=True)
         probe = bytearray(raw.read_bytes())
         if len(probe) != 0x300000:
             raise SystemExit(f"probe image is {len(probe)} bytes, expected 3 MiB")
@@ -88,6 +93,7 @@ def main() -> int:
             off = (lba - FS_LBA) * 512
             files.append((name, fs[off:off + size]))
         files.append(("BIGBSS10.BIN", umpz))
+        files.append(("HEAP96.BIN", heap_raw.read_bytes()))
 
         newfs = build_minifs(files)
         img = bytearray(IMAGE.read_bytes())
@@ -113,6 +119,18 @@ def main() -> int:
                 time.sleep(0.25)
             if b"BIGBSS10 PASS" not in data:
                 raise AssertionError(f"10 MiB BSS probe failed: {data[-500:]!r}")
+
+            time.sleep(0.8)
+            h.type("HEAP96.BIN\n")
+            deadline = time.time() + 60.0
+            while time.time() < deadline:
+                data = serial.read_bytes() if serial.exists() else b""
+                if b"HEAP96 PASS" in data or b"HEAP96 FAIL" in data:
+                    break
+                time.sleep(0.25)
+            if b"HEAP96 PASS" not in data:
+                raise AssertionError(f"96 MiB heap probe failed: {data[-500:]!r}")
+
             time.sleep(0.3)
             h.type("metrics\n")
             time.sleep(0.5)
@@ -126,6 +144,7 @@ def main() -> int:
             except Exception:
                 p.kill()
         print("BIGBSS10 PASS: 10 MiB .bss mapped, zeroed, writable and freed")
+        print("HEAP96 PASS: 96 MiB brk heap mapped, written and freed")
     return 0
 
 
