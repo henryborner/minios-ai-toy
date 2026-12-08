@@ -334,6 +334,17 @@ int main(void)
         CHECK(FLT_EVAL_METHOD == 0, 78);
     }
 
+    /* non-direct-local char/short canary */
+    {
+        unsigned char box[4] = { 0x5A, 0x5A, 0x5A, 0x5A };
+        unsigned char *q = &box[1];
+        char *cp = (char *)&box[2];
+        *q = 10;
+        CHECK(box[0] == 0x5A && box[1] == 10 && box[2] == 0x5A, 79);
+        *cp += 1;
+        CHECK(box[2] == 0x5B && box[3] == 0x5A, 99);
+    }
+
     /* aggregate assignment expression */
     {
         struct S s1 = {1};
