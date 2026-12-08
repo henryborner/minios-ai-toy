@@ -109,7 +109,7 @@ Refresh with `python tools/codemap.py map`.
 - `L151:fdc_recalibrate()` | `L167:fdc_seek()` | `L189:fdc_init()` | `L217:fdc_read_track()` | `L259:fdc_read_sector()`
 - `L278:fdc_read_sector_locked()` | `L335:fdc_write_sector()` | `L344:fdc_write_sector_locked()`
 
-## `c/gui.c` (6603 lines)
+## `c/gui.c` (6661 lines)
 - `L114:struct console` | `L135:struct window` | `L149:struct canvas_state` | `L176:list_show()` | `L185:list_count()`
 - `L192:list_first()` | `L198:list_step()` | `L214:list_height()` | `L223:list_y()` | `L248:gui_font8_glyph()`
 - `L327:perf_tsc()` | `L333:perf_reset()` | `L374:outb()` | `L429:set_palette()` | `L470:damage_lock()`
@@ -138,25 +138,25 @@ Refresh with `python tools/codemap.py map`.
 - `L2961:taskbar_dynamic_hit()` | `L2999:vol_w()` | `L3000:vol_h()` | `L3001:vol_x()` | `L3002:vol_y()`
 - `L3004:mark_vol_area()` | `L3009:draw_speaker_icon()` | `L3028:vol_apply_from_x()` | `L3040:draw_taskbar()` | `L3187:window_frame()`
 - `L3290:draw_console()` | `L3344:canvas_content_x()` | `L3347:canvas_content_y()` | `L3350:canvas_content_w()` | `L3353:canvas_content_h()`
-- `L3357:draw_canvas()` | `L3410:draw_fullscreen_canvas_rect()` | `L3468:draw_menu()` | `L3569:draw_list()` | `L3641:draw_vol_popup()`
-- `L3718:cursor_set()` | `L3733:cursor_draw_art()` | `L3777:ctx_label()` | `L3785:ctx_height()` | `L3789:open_context()`
-- `L3815:activate_context()` | `L3844:draw_context()` | `L3891:canvas_col32()` | `L3894:canvas_col8()` | `L3902:canvas_buf_pages_for()`
-- `L3907:canvas_ensure_buf()` | `L3984:canvas_mark_screen()` | `L4022:canvas_publish_now()` | `L4031:canvas_circle()` | `L4067:canvas_pixel()`
-- `L4079:canvas_push_event()` | `L4097:canvas_key_down()` | `L4101:canvas_key_set()` | `L4105:canvas_key_clear()` | `L4112:canvas_release_keys()`
-- `L4135:canvas_notify_focus()` | `L4142:canvas_notify_capture_lost()` | `L4149:gui_canvas_has_event()` | `L4155:gui_canvas_w()` | `L4161:gui_canvas_h()`
-- `L4167:canvas_rect()` | `L4236:canvas_line_clip()` | `L4288:canvas_line()` | `L4312:gui_canvas_open()` | `L4360:gui_canvas_config()`
-- `L4468:gui_canvas_set_title()` | `L4484:gui_clip_set()` | `L4496:gui_clip_get()` | `L4508:gui_canvas_release_owner()` | `L4537:gui_canvas_close()`
-- `L4567:gui_canvas_batch()` | `L4589:gui_canvas_present()` | `L4640:gui_canvas_cmd()` | `L4789:gui_canvas_event()` | `L4801:gui_alloc_fb()`
-- `L4830:rect_nonempty()` | `L4834:window_zpos()` | `L4841:mark_icon_area()` | `L4846:is_taskbar_hit()` | `L4852:mark_hover_hit()`
-- `L4869:mark_pressed_button()` | `L4875:resize_cursor_shape()` | `L4883:cursor_shape_at()` | `L4894:mark_snap_edges()` | `L4912:mark_menu_area()`
-- `L4916:mark_list_area()` | `L4921:mark_context_area()` | `L4927:observe_memory()` | `L4947:observe_clock()` | `L4963:observe_caret()`
-- `L4994:gui_observe()` | `L5215:gui_compose_rect()` | `L5278:gui_redraw()` | `L5328:gui_dirty_pending()` | `L5332:gui_mark_dirty()`
-- `L5336:gui_mark_cursor_dirty()` | `L5340:gui_mark_focus_console_dirty()` | `L5346:gui_mark_clock_dirty()` | `L5350:gui_flush()` | `L5357:inside()`
-- `L5361:hit_test()` | `L5505:gui_toggle_maximize()` | `L5552:start_drag()` | `L5573:drag_move()` | `L5594:resize_move()`
-- `L5670:sync_console_layout()` | `L5695:__attribute__()` | `L5723:draw_snap_preview()` | `L5739:taskbar_window()` | `L5746:activate_hit()`
-- `L5850:gui_mouse_wheel()` | `L5898:gui_mouse_event_ex()` | `L6323:gui_mouse_event()` | `L6330:gui_key_ex2()` | `L6424:gui_key_ex()`
-- `L6428:gui_key()` | `L6432:gui_cycle_window()` | `L6447:gui_special()` | `L6507:gui_sys_write()` | `L6513:gui_prompt_console()`
-- `L6519:gui_sys_print()` | `L6525:gui_sys_write_console()` | `L6533:gui_sys_print_console()` | `L6541:gui_init()`
+- `L3357:draw_canvas()` | `L3410:fs_black_rect()` | `L3419:draw_fullscreen_canvas_rect()` | `L3526:draw_menu()` | `L3627:draw_list()`
+- `L3699:draw_vol_popup()` | `L3776:cursor_set()` | `L3791:cursor_draw_art()` | `L3835:ctx_label()` | `L3843:ctx_height()`
+- `L3847:open_context()` | `L3873:activate_context()` | `L3902:draw_context()` | `L3949:canvas_col32()` | `L3952:canvas_col8()`
+- `L3960:canvas_buf_pages_for()` | `L3965:canvas_ensure_buf()` | `L4042:canvas_mark_screen()` | `L4080:canvas_publish_now()` | `L4089:canvas_circle()`
+- `L4125:canvas_pixel()` | `L4137:canvas_push_event()` | `L4155:canvas_key_down()` | `L4159:canvas_key_set()` | `L4163:canvas_key_clear()`
+- `L4170:canvas_release_keys()` | `L4193:canvas_notify_focus()` | `L4200:canvas_notify_capture_lost()` | `L4207:gui_canvas_has_event()` | `L4213:gui_canvas_w()`
+- `L4219:gui_canvas_h()` | `L4225:canvas_rect()` | `L4294:canvas_line_clip()` | `L4346:canvas_line()` | `L4370:gui_canvas_open()`
+- `L4418:gui_canvas_config()` | `L4526:gui_canvas_set_title()` | `L4542:gui_clip_set()` | `L4554:gui_clip_get()` | `L4566:gui_canvas_release_owner()`
+- `L4595:gui_canvas_close()` | `L4625:gui_canvas_batch()` | `L4647:gui_canvas_present()` | `L4698:gui_canvas_cmd()` | `L4847:gui_canvas_event()`
+- `L4859:gui_alloc_fb()` | `L4888:rect_nonempty()` | `L4892:window_zpos()` | `L4899:mark_icon_area()` | `L4904:is_taskbar_hit()`
+- `L4910:mark_hover_hit()` | `L4927:mark_pressed_button()` | `L4933:resize_cursor_shape()` | `L4941:cursor_shape_at()` | `L4952:mark_snap_edges()`
+- `L4970:mark_menu_area()` | `L4974:mark_list_area()` | `L4979:mark_context_area()` | `L4985:observe_memory()` | `L5005:observe_clock()`
+- `L5021:observe_caret()` | `L5052:gui_observe()` | `L5273:gui_compose_rect()` | `L5336:gui_redraw()` | `L5386:gui_dirty_pending()`
+- `L5390:gui_mark_dirty()` | `L5394:gui_mark_cursor_dirty()` | `L5398:gui_mark_focus_console_dirty()` | `L5404:gui_mark_clock_dirty()` | `L5408:gui_flush()`
+- `L5415:inside()` | `L5419:hit_test()` | `L5563:gui_toggle_maximize()` | `L5610:start_drag()` | `L5631:drag_move()`
+- `L5652:resize_move()` | `L5728:sync_console_layout()` | `L5753:__attribute__()` | `L5781:draw_snap_preview()` | `L5797:taskbar_window()`
+- `L5804:activate_hit()` | `L5908:gui_mouse_wheel()` | `L5956:gui_mouse_event_ex()` | `L6381:gui_mouse_event()` | `L6388:gui_key_ex2()`
+- `L6482:gui_key_ex()` | `L6486:gui_key()` | `L6490:gui_cycle_window()` | `L6505:gui_special()` | `L6565:gui_sys_write()`
+- `L6571:gui_prompt_console()` | `L6577:gui_sys_print()` | `L6583:gui_sys_write_console()` | `L6591:gui_sys_print_console()` | `L6599:gui_init()`
 
 ## `c/kernel.c` (10048 lines)
 - `L33:memcpy()` | `L39:memmove()` | `L50:memset()` | `L75:hd_vol_index()` | `L85:is_hd_path()`

@@ -3407,6 +3407,15 @@ static void draw_canvas(int id) {
     }
 }
 
+static void fs_black_rect(int x, int y, int w, int h) {
+    if (w <= 0 || h <= 0)
+        return;
+    if (vbe_bpp == 32 && fb32)
+        fill_rect32(x, y, w, h, 0x00000000u);
+    else
+        fill_rect(x, y, w, h, 16); /* palette 16 is true (0,0,0) */
+}
+
 static void draw_fullscreen_canvas_rect(struct rect r) {
     int slot = canvas_fullscreen_slot();
     if (slot < 0)
@@ -3416,51 +3425,100 @@ static void draw_fullscreen_canvas_rect(struct rect r) {
     if (!canvas_fullscreen_geom(cs, &ox, &oy, &scale))
         return;
 
-    /* Letterbox/pillarbox: everything outside the integer-scaled image is
-     * black.  Only the damaged rect is touched.  Palette 0 is charcoal, so
-     * 32bpp uses true black and 8bpp uses palette entry 16 (0,0,0). */
-    if (vbe_bpp == 32 && fb32)
-        fill_rect32(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0, 0x00000000u);
-    else
-        fill_rect(r.x0, r.y0, r.x1 - r.x0, r.y1 - r.y0, 16);
+    int ix0 = ox;
+    int iy0 = oy;
+    int ix1 = ox + cs->w * scale;
+    int iy1 = oy + cs->h * scale;
+
+    /* Fill only the four letterbox strips.  Filling the whole damage rect
+     * first would black out every scaled pixel right before overwriting it. */
+    int top = (r.y1 < iy0) ? r.y1 : iy0;
+    if (r.y0 < top)
+        fs_black_rect(r.x0, r.y0, r.x1 - r.x0, top - r.y0);
+    int bot = (r.y0 > iy1) ? r.y0 : iy1;
+    if (bot < r.y1)
+        fs_black_rect(r.x0, bot, r.x1 - r.x0, r.y1 - bot);
+    int vy0 = (r.y0 > iy0) ? r.y0 : iy0;
+    int vy1 = (r.y1 < iy1) ? r.y1 : iy1;
+    if (vy0 < vy1) {
+        int lx1 = (ix0 < r.x1) ? ix0 : r.x1;
+        if (r.x0 < lx1)
+            fs_black_rect(r.x0, vy0, lx1 - r.x0, vy1 - vy0);
+        int rx0 = (ix1 > r.x0) ? ix1 : r.x0;
+        if (rx0 < r.x1)
+            fs_black_rect(rx0, vy0, r.x1 - rx0, vy1 - vy0);
+    }
     if (!cs->buf)
         return;
 
-    int x0 = r.x0 > ox ? r.x0 : ox;
-    int y0 = r.y0 > oy ? r.y0 : oy;
-    int x1 = r.x1 < ox + cs->w * scale ? r.x1 : ox + cs->w * scale;
-    int y1 = r.y1 < oy + cs->h * scale ? r.y1 : oy + cs->h * scale;
+    int x0 = (r.x0 > ix0) ? r.x0 : ix0;
+    int y0 = (r.y0 > iy0) ? r.y0 : iy0;
+    int x1 = (r.x1 < ix1) ? r.x1 : ix1;
+    int y1 = (r.y1 < iy1) ? r.y1 : iy1;
     if (x0 >= x1 || y0 >= y1)
         return;
 
+    /* One division per source row, none per pixel.  Each source row is
+     * expanded once and copied scale-1 times instead of re-expanding it. */
+    int sy0 = (y0 - oy) / scale;
+    int sy1 = (y1 - oy + scale - 1) / scale;
+    if (sy0 < 0) sy0 = 0;
+    if (sy1 > cs->h) sy1 = cs->h;
+    int sx0 = (x0 - ox) / scale;
+    int sx1 = (x1 - ox + scale - 1) / scale;
+    if (sx0 < 0) sx0 = 0;
+    if (sx1 > cs->w) sx1 = cs->w;
+
     if (vbe_bpp == 32 && fb32) {
-        for (int dy = y0; dy < y1; dy++) {
-            int sy = (dy - oy) / scale;
-            if (sy < 0) sy = 0;
-            if (sy >= cs->h) sy = cs->h - 1;
+        for (int sy = sy0; sy < sy1; sy++) {
+            int dy0 = oy + sy * scale;
+            int d0 = (dy0 < y0) ? y0 : dy0;
+            int d1 = dy0 + scale;
+            if (d1 > y1) d1 = y1;
+            if (d0 >= d1)
+                continue;
             const u32 *src = (const u32 *)cs->buf + sy * cs->buf_w;
-            u32 *dst = fb32 + dy * scr_w;
-            for (int dx = x0; dx < x1; dx++) {
-                int sx = (dx - ox) / scale;
-                if (sx < 0) sx = 0;
-                if (sx >= cs->w) sx = cs->w - 1;
-                dst[dx] = src[sx];
+            u32 *first = fb32 + d0 * scr_w;
+            for (int sx = sx0; sx < sx1; sx++) {
+                int dx0 = ox + sx * scale;
+                int dx1 = dx0 + scale;
+                if (dx0 < x0) dx0 = x0;
+                if (dx1 > x1) dx1 = x1;
+                u32 v = src[sx];
+                for (int dx = dx0; dx < dx1; dx++)
+                    first[dx] = v;
+            }
+            for (int dy = d0 + 1; dy < d1; dy++) {
+                u32 *row = fb32 + dy * scr_w;
+                for (int dx = x0; dx < x1; dx++)
+                    row[dx] = first[dx];
             }
         }
         return;
     }
 
-    for (int dy = y0; dy < y1; dy++) {
-        int sy = (dy - oy) / scale;
-        if (sy < 0) sy = 0;
-        if (sy >= cs->h) sy = cs->h - 1;
+    for (int sy = sy0; sy < sy1; sy++) {
+        int dy0 = oy + sy * scale;
+        int d0 = (dy0 < y0) ? y0 : dy0;
+        int d1 = dy0 + scale;
+        if (d1 > y1) d1 = y1;
+        if (d0 >= d1)
+            continue;
         const u8 *src = cs->buf + sy * cs->buf_w;
-        u8 *dst = fb + dy * scr_w;
-        for (int dx = x0; dx < x1; dx++) {
-            int sx = (dx - ox) / scale;
-            if (sx < 0) sx = 0;
-            if (sx >= cs->w) sx = cs->w - 1;
-            dst[dx] = src[sx];
+        u8 *first = fb + d0 * scr_w;
+        for (int sx = sx0; sx < sx1; sx++) {
+            int dx0 = ox + sx * scale;
+            int dx1 = dx0 + scale;
+            if (dx0 < x0) dx0 = x0;
+            if (dx1 > x1) dx1 = x1;
+            u8 v = src[sx];
+            for (int dx = dx0; dx < dx1; dx++)
+                first[dx] = v;
+        }
+        for (int dy = d0 + 1; dy < d1; dy++) {
+            u8 *row = fb + dy * scr_w;
+            for (int dx = x0; dx < x1; dx++)
+                row[dx] = first[dx];
         }
     }
 }
