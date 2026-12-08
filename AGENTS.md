@@ -18,7 +18,7 @@ This repository builds **MiniOS 2.0** (`MiniOS-C.img`), a 32-bit x86 protected-m
 - 86Box hardware test (Windows, optional): `python -u c/tests/run_86box.py --profile modern` (or `legacy`; see `docs/86box-testing.zh-CN.md` before touching 86Box)
 
 ## Key Architecture Facts
-- Ring 3 `UMP1` executables load at virtual base `0x00400000` (code window up to 944 KB, `0x400000..0x4EC000`), stack at `0x4F0000..0x500000` (64 KB, with a 16 KB unmapped guard at `0x4EC000..0x4F0000`), heap at `0x500000..0x700000` (1 MB initial, growable to 2 MB via `SYS_BRK` syscall 20).
+- Ring 3 `UMP1` executables load at virtual base `0x00400000` (image+bss window up to 3.5 MB, `0x400000..0x780000`), stack at `0x800000..0x840000` (256 KB), heap at `0x900000` (1 MB pre-mapped, growable to 64 MB via `SYS_BRK` syscall 20; kernel max is `0x40000000`). The loader stages images in physical `0x400000..0x780000`, reached through the shared direct map at `0xF0000000`.
 - `UMP1` 24-byte header: `magic="UMP1"`, `entry_offset`, `image_size`, `bss_size`, `heap_size`, `ro_size`. Setting `ro_size = 0` forces private pages so executables never collide with `MPY.BIN`'s `shared_ro`.
 - Syscalls use `int 0x80` (`EAX`=num, `EBX`/`ECX`/`EDX`=args 1..3, return in `EAX`); see `c/mpy_port/syscall.h`.
 - FPU state is saved/restored per task via `fsave`/`frstor`; user entry `_start` must run `fninit` + `fldcw 0x027F`.

@@ -230,7 +230,7 @@ static volatile u8 mouse_cycle;
 static volatile u8 mouse_packet[4];
 static volatile u8 mouse_packet_size = 3;
 
-struct k_mouse_ev { int x, y; u8 buttons; };
+struct k_mouse_ev { int x, y, dx, dy; u8 buttons; };
 static volatile struct k_mouse_ev mouse_q[16];
 static volatile u8 mouse_qhead;
 static volatile u8 mouse_qtail;
@@ -240,12 +240,21 @@ static volatile u8 kill_fg_head;
 static volatile u8 kill_fg_tail;
 static volatile int mouse_wheel_accum;
 
-static void mouse_q_push(int x, int y, u8 buttons) {
+static int mouse_delta_add(int a, int b) {
+    int s = a + b;
+    if (s > 32767) s = 32767;
+    if (s < -32768) s = -32768;
+    return s;
+}
+
+static void mouse_q_push(int x, int y, int dx, int dy, u8 buttons) {
     if (mouse_qhead != mouse_qtail) {
         u8 prev = (u8)((mouse_qhead - 1u) & 15u);
         if (mouse_q[prev].buttons == buttons) {
             mouse_q[prev].x = x;
             mouse_q[prev].y = y;
+            mouse_q[prev].dx = mouse_delta_add(mouse_q[prev].dx, dx);
+            mouse_q[prev].dy = mouse_delta_add(mouse_q[prev].dy, dy);
             return;
         }
     }
@@ -253,14 +262,19 @@ static void mouse_q_push(int x, int y, u8 buttons) {
     if (next != mouse_qtail) {
         mouse_q[mouse_qhead].x = x;
         mouse_q[mouse_qhead].y = y;
+        mouse_q[mouse_qhead].dx = dx;
+        mouse_q[mouse_qhead].dy = dy;
         mouse_q[mouse_qhead].buttons = buttons;
         mouse_qhead = next;
     } else if (mouse_qhead != mouse_qtail) {
         /* Queue full on a button transition: preserve the latest button state
-         * in the newest slot so button releases are never lost. */
+         * in the newest slot so button releases are never lost.  Relative
+         * motion accumulated since the last poll is folded in as well. */
         u8 prev = (u8)((mouse_qhead - 1u) & 15u);
         mouse_q[prev].x = x;
         mouse_q[prev].y = y;
+        mouse_q[prev].dx = mouse_delta_add(mouse_q[prev].dx, dx);
+        mouse_q[prev].dy = mouse_delta_add(mouse_q[prev].dy, dy);
         mouse_q[prev].buttons = buttons;
     }
 }
@@ -273,7 +287,7 @@ static int mouse_wheel_pop(void) {
     return dz;
 }
 
-static int mouse_q_pop(int *x, int *y, int *buttons) {
+static int mouse_q_pop(int *x, int *y, int *dx, int *dy, int *buttons) {
     u32 flags = irq_save_flags();
     if (mouse_qtail == mouse_qhead) {
         irq_restore_flags(flags);
@@ -281,6 +295,8 @@ static int mouse_q_pop(int *x, int *y, int *buttons) {
     }
     *x = mouse_q[mouse_qtail].x;
     *y = mouse_q[mouse_qtail].y;
+    *dx = mouse_q[mouse_qtail].dx;
+    *dy = mouse_q[mouse_qtail].dy;
     *buttons = (int)mouse_q[mouse_qtail].buttons;
     mouse_qtail = (u8)((mouse_qtail + 1u) & 15u);
     irq_restore_flags(flags);
@@ -848,9 +864,39 @@ void kernel_kbd_inject(int cid, const char *s) {
 
 static int console_has_killable_fg_child(int cid);
 
+#define KEY_SHIFT   0xF0
+#define KEY_CTRL    0xF1
+#define KEY_ALT     0xF2
+
+/* Key-up entries share the per-console queue with key-down entries.  Bit 15
+ * marks a release; bits 8..14 still carry the modifier mask. */
+#define KBD_EV_RELEASE 0x8000u
+#define KBD_EV_KEY(e)     ((u8)((e) & 0xFFu))
+#define KBD_EV_MODS(e)    ((u8)(((e) >> 8) & 0x7Fu))
+#define KBD_EV_IS_UP(e)   (((e) & KBD_EV_RELEASE) != 0u)
+
+static u8 key_down_val[128];
+static u8 kbd_make_sc = 0xFF;
+
+static void kbd_push_entry(u8 ch, u8 mods, int release) {
+    int c = gui_focused_console();
+    if (c < 0 || c >= kbd_console_count)
+        c = 0;
+    u16 next = (u16)((kbd_head[c] + 1u) & KBD_BUF_MASK);
+    if (next != kbd_tail[c]) {
+        kbd_buf[c][kbd_head[c]] = (u16)ch | ((u16)mods << 8) |
+                                  (release ? KBD_EV_RELEASE : 0u);
+        kbd_head[c] = next;
+    }
+    wake_kbd_tasks(c);
+    gui_console_on_input(c);
+}
+
 static void kbd_push(u8 ch) {
     if (key_debug)
         key_debug_byte("KBD CH=", ch);
+    if (kbd_make_sc != 0xFF)
+        key_down_val[kbd_make_sc & 0x7Fu] = ch;
     int c = gui_focused_console();
     if (c < 0 || c >= kbd_console_count)
         c = 0;
@@ -867,13 +913,28 @@ static void kbd_push(u8 ch) {
     if (ch == 3)
         task_signal_console(c, SIGINT);
     u8 mods = (u8)((shift_down ? 1u : 0u) | (ctrl_down ? 2u : 0u) | (alt_down ? 4u : 0u));
-    u16 next = (u16)((kbd_head[c] + 1u) & KBD_BUF_MASK);
-    if (next != kbd_tail[c]) {
-        kbd_buf[c][kbd_head[c]] = (u16)ch | ((u16)mods << 8);
-        kbd_head[c] = next;
+    kbd_push_entry(ch, mods, 0);
+}
+
+/* Key-up is only interesting to a canvas that owns keyboard capture.  It must
+ * not run the Ctrl-C / Ctrl-Break side effects that kbd_push performs. */
+static void kbd_push_release(u8 ch) {
+    if (key_debug)
+        key_debug_byte("KBD UP=", ch);
+    u8 mods = (u8)((shift_down ? 1u : 0u) | (ctrl_down ? 2u : 0u) | (alt_down ? 4u : 0u));
+    kbd_push_entry(ch, mods, 1);
+}
+
+static int kbd_has_press(int cid) {
+    if (cid < 0 || cid >= kbd_console_count)
+        return 0;
+    u16 t = kbd_tail[cid];
+    while (t != kbd_head[cid]) {
+        if (!KBD_EV_IS_UP(kbd_buf[cid][t]))
+            return 1;
+        t = (u16)((t + 1u) & KBD_BUF_MASK);
     }
-    wake_kbd_tasks(c);
-    gui_console_on_input(c);
+    return 0;
 }
 
 #define KEY_UP      0xF7
@@ -922,6 +983,8 @@ static const u8 k_fspec[10] = { 1, 2, 3, 4, 5, 6, 9, 10, 11, 12 };
 static void keyboard_scancode(u8 sc) {
     if (key_debug)
         key_debug_byte("KBD SC=", sc);
+    int canvas_kbd = gui_canvas_keyboard();
+    kbd_make_sc = 0xFF;
     if (pause_seq) {
         if (sc == 0xC5) {
             pause_seq = 0;
@@ -943,26 +1006,51 @@ static void keyboard_scancode(u8 sc) {
             ctrl_right_down = 1;
             ctrl_down = 1;
             ctrl_seen = 1;
+            kbd_make_sc = canvas_kbd ? 0x1D : 0xFF;
+            if (canvas_kbd)
+                kbd_push(KEY_CTRL);
             return;
         }
         if (sc == 0x9D) {
             ctrl_right_down = 0;
             ctrl_down = ctrl_left_down || ctrl_right_down;
             ctrl_seen = 1;
+            if (!ctrl_down) {
+                u8 kv = key_down_val[0x1D];
+                key_down_val[0x1D] = 0;
+                if (kv)
+                    kbd_push_release(kv);
+            }
             return;
         }
         if (sc == 0x38) {
             alt_right_down = 1;
             alt_down = 1;
+            kbd_make_sc = canvas_kbd ? 0x38 : 0xFF;
+            if (canvas_kbd)
+                kbd_push(KEY_ALT);
             return;
         }
         if (sc == 0xB8) {
             alt_right_down = 0;
             alt_down = alt_left_down || alt_right_down;
+            if (!alt_down) {
+                u8 kv = key_down_val[0x38];
+                key_down_val[0x38] = 0;
+                if (kv)
+                    kbd_push_release(kv);
+            }
             return;
         }
-        if (sc & 0x80)
+        if (sc & 0x80) {
+            u8 make = sc & 0x7F;
+            u8 kv = key_down_val[make];
+            key_down_val[make] = 0;
+            if (kv)
+                kbd_push_release(kv);
             return;
+        }
+        kbd_make_sc = canvas_kbd ? sc : 0xFF;
         if (sc == 0x1C)
             kbd_push('\n');
         else if (sc == 0x35)
@@ -987,25 +1075,39 @@ static void keyboard_scancode(u8 sc) {
     }
     if (sc & 0x80) {
         u8 make = sc & 0x7F;
+        int held = 0;
         if (make == 0x2A) {
             shift_left_down = 0;
             shift_down = shift_left_down || shift_right_down;
+            held = shift_down;
         } else if (make == 0x36) {
             shift_right_down = 0;
             shift_down = shift_left_down || shift_right_down;
+            held = shift_down;
         } else if (make == 0x38) {
             alt_left_down = 0;
             alt_down = alt_left_down || alt_right_down;
+            held = alt_down;
         } else if (make == 0x1D) {
             ctrl_left_down = 0;
             ctrl_down = ctrl_left_down || ctrl_right_down;
             ctrl_seen = 1;
+            held = ctrl_down;
+        }
+        if (!held) {
+            u8 kv = key_down_val[make];
+            key_down_val[make] = 0;
+            if (kv)
+                kbd_push_release(kv);
         }
         return;
     }
+    kbd_make_sc = canvas_kbd ? sc : 0xFF;
     if (sc == 0x38) {
         alt_left_down = 1;
         alt_down = 1;
+        if (canvas_kbd)
+            kbd_push(KEY_ALT);
         return;
     }
     if (ctrl_down && alt_down && sc >= 0x02 && sc <= 0x05) {
@@ -1031,11 +1133,15 @@ static void keyboard_scancode(u8 sc) {
     if (sc == 0x2A) {
         shift_left_down = 1;
         shift_down = 1;
+        if (canvas_kbd)
+            kbd_push(KEY_SHIFT);
         return;
     }
     if (sc == 0x36) {
         shift_right_down = 1;
         shift_down = 1;
+        if (canvas_kbd)
+            kbd_push(KEY_SHIFT);
         return;
     }
     if (sc == 0x45) {
@@ -1088,6 +1194,8 @@ static void keyboard_scancode(u8 sc) {
         ctrl_left_down = 1;
         ctrl_down = 1;
         ctrl_seen = 1;
+        if (canvas_kbd)
+            kbd_push(KEY_CTRL);
         return;
     }
     if (sc >= 0x3B && sc <= 0x44) {
@@ -1111,7 +1219,11 @@ static void keyboard_scancode(u8 sc) {
     if (!base)
         return;
     char ch = base;
-    if (ctrl_down) {
+    /* A 3D game that owns both keyboard capture and the mouse grab wants raw
+     * Ctrl+W/A/S/D, not the legacy Ctrl+letter control codes.  Apps that only
+     * capture the keyboard keep the old behavior (Ctrl+C still quits). */
+    int game_keys = canvas_kbd && gui_canvas_mouse_locked();
+    if (ctrl_down && !game_keys) {
         if (!gui_canvas_keyboard() && shift_down && base == 'c') {
             gui_special_push(17);
             return;
@@ -1162,17 +1274,23 @@ static void mouse_byte(u8 data) {
         return;
     int dx = (signed char)mouse_packet[1];
     int dy = (signed char)mouse_packet[2];
-    int nx = mouse_x + dx;
-    int ny = mouse_y - dy;
-    int max_y = scr_h - 1;
-    if (nx < 0) nx = 0;
-    if (nx >= scr_w) nx = scr_w - 1;
-    if (ny < 0) ny = 0;
-    if (ny > max_y) ny = max_y;
-    mouse_x = nx;
-    mouse_y = ny;
     mouse_buttons = flags & 7;
-    mouse_q_push(nx, ny, (u8)(mouse_buttons & 7));
+    if (gui_canvas_mouse_locked()) {
+        /* Raw relative mode: leave the absolute cursor frozen and feed the
+         * GUI screen-space deltas (PS/2 +dy points up). */
+        mouse_q_push(mouse_x, mouse_y, dx, -dy, (u8)(mouse_buttons & 7));
+    } else {
+        int nx = mouse_x + dx;
+        int ny = mouse_y - dy;
+        int max_y = scr_h - 1;
+        if (nx < 0) nx = 0;
+        if (nx >= scr_w) nx = scr_w - 1;
+        if (ny < 0) ny = 0;
+        if (ny > max_y) ny = max_y;
+        mouse_x = nx;
+        mouse_y = ny;
+        mouse_q_push(nx, ny, 0, 0, (u8)(mouse_buttons & 7));
+    }
 
     if (mouse_packet_size == 4) {
         int dz = mouse_packet[3] & 0x0F;
@@ -1231,17 +1349,22 @@ void kernel_inject_scancode(u8 sc) {
 
 void kernel_inject_mouse(int dx, int dy, u8 buttons, int wheel) {
     u32 flags = irq_save_flags();
-    int nx = mouse_x + dx;
-    int ny = mouse_y + dy; /* USB HID Boot Mouse: +dy is downward */
-    int max_y = scr_h - 1;
-    if (nx < 0) nx = 0;
-    if (nx >= scr_w) nx = scr_w - 1;
-    if (ny < 0) ny = 0;
-    if (ny > max_y) ny = max_y;
-    mouse_x = nx;
-    mouse_y = ny;
+    if (gui_canvas_mouse_locked()) {
+        /* USB HID boot mice already report screen-space deltas (+dy down). */
+        mouse_q_push(mouse_x, mouse_y, dx, dy, buttons & 7u);
+    } else {
+        int nx = mouse_x + dx;
+        int ny = mouse_y + dy; /* USB HID Boot Mouse: +dy is downward */
+        int max_y = scr_h - 1;
+        if (nx < 0) nx = 0;
+        if (nx >= scr_w) nx = scr_w - 1;
+        if (ny < 0) ny = 0;
+        if (ny > max_y) ny = max_y;
+        mouse_x = nx;
+        mouse_y = ny;
+        mouse_q_push(nx, ny, 0, 0, buttons & 7u);
+    }
     mouse_buttons = buttons & 7u;
-    mouse_q_push(nx, ny, (u8)(mouse_buttons & 7));
     if (wheel)
         mouse_wheel_accum += wheel;
     irq_restore_flags(flags);
@@ -1317,9 +1440,9 @@ static void gui_poll_runtime(void) {
         gui_special(special);
         changed = 1;
     }
-    int mx, my, mb;
-    while (mouse_q_pop(&mx, &my, &mb)) {
-        gui_mouse_event(mx, my, mb);
+    int mx, my, mdx, mdy, mb;
+    while (mouse_q_pop(&mx, &my, &mdx, &mdy, &mb)) {
+        gui_mouse_event_ex(mx, my, mdx, mdy, mb);
         changed = 1;
     }
 
@@ -1332,7 +1455,8 @@ static void gui_poll_runtime(void) {
         while (kbd_tail[cid] != kbd_head[cid]) {
             u16 kev = kbd_buf[cid][kbd_tail[cid]];
             kbd_tail[cid] = (u16)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
-            gui_key_ex((u8)(kev & 0xFFu), (u8)(kev >> 8));
+            gui_key_ex2(KBD_EV_KEY(kev), KBD_EV_MODS(kev),
+                        !KBD_EV_IS_UP(kev));
             changed = 1;
         }
     }
@@ -1969,10 +2093,10 @@ void list_disk_files(void) {
 #define MODULE_MAX  0x00100000u
 #define MODULE_HEAP 0x00200000u
 #define MODULE_HEAP_SIZE 0x00100000u
-/* M15: the 944 KiB staging window is BIG_CODE_PHYS (0x100000), declared with
- * the task layout below.  Mirror the address here so the load helpers above
- * that point can spot big-code loads and inflate out of place. */
-#define UMPZ_STAGE_PHYS 0x00100000u
+/* M15: the staging window is physical 4 MiB, reached through the shared direct
+ * map (see BIG_CODE_STAGE below).  The old out-of-place UMPZ scratch path still
+ * uses MODULE_HEAP when a compressed payload cannot share the window. */
+#define UMPZ_STAGE_PHYS 0xF0000000u
 
 struct module_header {
     u8 magic[4];
@@ -2178,26 +2302,29 @@ int run_module(const char *name) {
 #define WAIT_NONE    0xFFFFFFFFu
 #define TIME_SLICE_TICKS 1
 
-/* One large Ring 3 task for the MicroPython-class layout. */
-#define BIG_CODE_PHYS    0x00100000u
-/* M13b: widen the UMP1 code window to 944 KiB (0x400000..0x4EC000).  The
- * staging zone above stays the existing 1 MiB BIG_CODE_PHYS window, so the
- * extra 432 KiB of user code needs zero additional physical memory.  The
- * 64 KiB user stack moves up to 0x4F0000..0x500000, leaving a 16 KiB
- * unmapped guard page range at 0x4EC000..0x4F0000 and ending exactly at
- * HEAP_VIRT_BASE. */
-#define BIG_CODE_MAX     0x000EC000u
-_Static_assert(UMPZ_STAGE_PHYS == BIG_CODE_PHYS,
-               "UMPZ staging window drifted away from BIG_CODE_PHYS");
+/* The loader's staging window is physical 4 MiB..7.5 MiB, aliased through the
+ * shared direct map at BIG_CODE_STAGE.  It must stay below FRAME_POOL_START
+ * (8 MiB) so the frame allocator never hands these pages out.  The kernel BSS
+ * invariant (__bss_end < 0x400000) guarantees the physical range is free. */
+#define BIG_CODE_PHYS    0x00400000u
+#define BIG_CODE_STAGE   0xF0000000u
+#define BIG_CODE_MAX     0x00380000u
+_Static_assert(DIRECT_BASE + (BIG_CODE_PHYS - DIRECT_PHYS_START) == BIG_CODE_STAGE,
+               "staging alias drifted away from the direct map");
+/* A 3.5 MiB Ring-3 image window (0x400000..0x780000) leaves room for Quake 1's
+ * ~1.2 MiB text+data+bss.  The stack and heap live above it so large images no
+ * longer collide with the fixed 0x4F0000/0x500000 layout. */
+_Static_assert(UMPZ_STAGE_PHYS == BIG_CODE_STAGE,
+               "UMPZ staging window drifted away from BIG_CODE_STAGE");
 #define BIG_USER_CODE    0x00400000u
-#define BIG_USER_STACK   0x004F0000u
-#define BIG_USER_HEAP    0x00500000u
-#define HEAP_VIRT_BASE   0x00500000u
+#define BIG_USER_STACK   0x00800000u
+#define BIG_USER_HEAP    0x00900000u
+#define HEAP_VIRT_BASE   0x00900000u
 #define USER_PAE_PDE_START 2u
 #define USER_PAE_PDE_END   511u
 #define USER_END           0x40000000u
 #define HEAP_VIRT_MAX    USER_END
-#define BIG_STACK_PAGES  16
+#define BIG_STACK_PAGES  64
 #define BIG_HEAP_PAGES   256
 #define BIG_STACK_SIZE   (BIG_STACK_PAGES * 0x1000u)
 #define BIG_HEAP_SIZE    (BIG_HEAP_PAGES * 0x1000u)
@@ -2325,8 +2452,11 @@ static int module_getchar(void) {
         if (cid < 0 || cid >= kbd_console_count)
             cid = 0;
         while (kbd_tail[cid] != kbd_head[cid]) {
-            u8 ch = (u8)(kbd_buf[cid][kbd_tail[cid]] & 0xFFu);
+            u16 kev = kbd_buf[cid][kbd_tail[cid]];
             kbd_tail[cid] = (u16)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
+            if (KBD_EV_IS_UP(kev))
+                continue;
+            u8 ch = KBD_EV_KEY(kev);
             if (ch >= 0xF1 && ch <= 0xF6)
                 continue;
             if (ch == KEY_PGUP || ch == KEY_PGDN)
@@ -3944,14 +4074,14 @@ map_fail:
  * would break their writable data. */
 static int task_create_big(const char *name, u32 image, u32 bss, u32 entry) {
     const struct module_header *mh =
-        (const struct module_header *)BIG_CODE_PHYS;
+        (const struct module_header *)BIG_CODE_STAGE;
     u32 ro = 0;
     if (mh->magic[0] == 'U' && mh->magic[1] == 'M' &&
         mh->magic[2] == 'P' && mh->magic[3] == '1' &&
         mh->entry_offset >= 24 &&
         mh->ro_size > 0 && mh->ro_size <= image)
         ro = mh->ro_size;
-    return task_create_big_ex(name, (const u8 *)BIG_CODE_PHYS, image, bss,
+    return task_create_big_ex(name, (const u8 *)BIG_CODE_STAGE, image, bss,
                               entry, ro);
 }
 
@@ -4028,7 +4158,7 @@ static void sched_switch(int next) {
 
 static void module_wait_key(int cid) {
     __asm__ __volatile__("cli");
-    if (kbd_tail[cid] != kbd_head[cid]) {
+    if (kbd_has_press(cid)) {
         __asm__ __volatile__("sti");
         return;
     }
@@ -4981,7 +5111,7 @@ int task_bg_pid(u32 pid) {
         } else if (tasks[t].wait_kbd != 0) {
             int cid = (int)tasks[t].wait_kbd - 1;
             if (cid >= 0 && cid < kbd_console_count &&
-                kbd_tail[cid] != kbd_head[cid]) {
+                kbd_has_press(cid)) {
                 tasks[t].wait_kbd = 0;
                 tasks[t].state = TASK_READY;
             } else {
@@ -5080,7 +5210,7 @@ static const char *staged_task_name(const struct mex1_header *mx,
 
 static int task_create_staged(const char *name, u32 size, int *out_big,
                               u32 *out_sb, u32 *out_st) {
-    u8 *base = (u8 *)BIG_CODE_PHYS;
+    u8 *base = (u8 *)BIG_CODE_STAGE;
     int big = 1;
     u32 sb = BIG_USER_STACK;
     u32 st = BIG_USER_STACK + BIG_STACK_SIZE;
@@ -5155,7 +5285,7 @@ static int task_spawn_user(const char *name) {
     }
     u32 size = 0;
     int child = -1;
-    u8 *base = (u8 *)BIG_CODE_PHYS;
+    u8 *base = (u8 *)BIG_CODE_STAGE;
     if (!kernel_mod_lock())
         return 0;
     __asm__ __volatile__("sti");
@@ -5494,7 +5624,7 @@ static void warm_store(const char *name, u32 size) {
     if (!phys)
         return;
     u8 *dst = (u8 *)direct_ptr(phys);
-    const u8 *src = (const u8 *)BIG_CODE_PHYS;
+    const u8 *src = (const u8 *)BIG_CODE_STAGE;
     for (u32 i = 0; i < size; i++)
         dst[i] = src[i];
     warm_modules[slot].used = 1;
@@ -5507,7 +5637,7 @@ static void warm_store(const char *name, u32 size) {
 
 static void warm_copy(int slot, u32 size) {
     const u8 *src = (const u8 *)direct_ptr(warm_modules[slot].phys);
-    u8 *dst = (u8 *)BIG_CODE_PHYS;
+    u8 *dst = (u8 *)BIG_CODE_STAGE;
     for (u32 i = 0; i < size; i++)
         dst[i] = src[i];
 }
@@ -5528,7 +5658,7 @@ static int stage_module_for_spawn(const char *name, u32 *out_size) {
     copy_cstr(name, kpath, sizeof(kpath));
     if (is_hd_path(kpath)) {
         __asm__ __volatile__("sti");
-        int ok = fs_load_file_to(kpath, (u8 *)BIG_CODE_PHYS, BIG_CODE_MAX, &size);
+        int ok = fs_load_file_to(kpath, (u8 *)BIG_CODE_STAGE, BIG_CODE_MAX, &size);
         __asm__ __volatile__("cli");
         if (!ok || size == 0)
             return 0;
@@ -5538,7 +5668,7 @@ static int stage_module_for_spawn(const char *name, u32 *out_size) {
     const char *cname = strip_c_drive(kpath);
     if (ramfile_find(cname) >= 0) {
         __asm__ __volatile__("sti");
-        int ok = ramfs_load_file_to(cname, (u8 *)BIG_CODE_PHYS, BIG_CODE_MAX, &size);
+        int ok = ramfs_load_file_to(cname, (u8 *)BIG_CODE_STAGE, BIG_CODE_MAX, &size);
         __asm__ __volatile__("cli");
         if (!ok || size == 0)
             return 0;
@@ -5550,7 +5680,7 @@ static int stage_module_for_spawn(const char *name, u32 *out_size) {
             warm_copy(cache, size);
         } else {
             __asm__ __volatile__("sti");
-            int ok = fs_load_file_to(cname, (u8 *)BIG_CODE_PHYS, BIG_CODE_MAX, &size);
+            int ok = fs_load_file_to(cname, (u8 *)BIG_CODE_STAGE, BIG_CODE_MAX, &size);
             __asm__ __volatile__("cli");
             if (!ok || size == 0)
                 return 0;
@@ -5644,7 +5774,7 @@ static int run_user_module_ex(const char *name, int argc,
     if (ramfile_find(name) >= 0) {
         /* RAMFS wins over the disk copy and the warm cache: never run a
          * stale image after a recompile. */
-        if (!ramfs_load_file_to(name, (u8 *)BIG_CODE_PHYS, BIG_CODE_MAX,
+        if (!ramfs_load_file_to(name, (u8 *)BIG_CODE_STAGE, BIG_CODE_MAX,
                                 &size)) {
             gui_sys_print("[user-mod] load failed.\n");
             return 0;
@@ -5652,7 +5782,7 @@ static int run_user_module_ex(const char *name, int argc,
         from_ramfs = 1;
     } else if (cache >= 0) {
         size = warm_modules[cache].size;
-    } else if (!fs_load_file_to(name, (u8 *)BIG_CODE_PHYS, BIG_CODE_MAX, &size)) {
+    } else if (!fs_load_file_to(name, (u8 *)BIG_CODE_STAGE, BIG_CODE_MAX, &size)) {
         gui_sys_print("[user-mod] load failed.\n");
         return 0;
     }
@@ -5667,7 +5797,7 @@ static int run_user_module_ex(const char *name, int argc,
         cache_hit = 1;
     }
 
-    u8 *base = (u8 *)BIG_CODE_PHYS;
+    u8 *base = (u8 *)BIG_CODE_STAGE;
     if (size == 0 ||
         (!image_is_mex1(base, size) && !image_is_ump1(base, size) &&
          size > FS_MAX_FILE)) {
@@ -5709,11 +5839,11 @@ static int run_user_module_ex(const char *name, int argc,
 
 int run_two_python(const char *a, const char *b) {
     u32 size = 0;
-    if (!fs_load_file_to("MPY.BIN", (u8 *)BIG_CODE_PHYS, BIG_CODE_MAX, &size)) {
+    if (!fs_load_file_to("MPY.BIN", (u8 *)BIG_CODE_STAGE, BIG_CODE_MAX, &size)) {
         gui_sys_print("[py2] MPY.BIN load failed.\n");
         return 0;
     }
-    struct module_header *h = (struct module_header *)BIG_CODE_PHYS;
+    struct module_header *h = (struct module_header *)BIG_CODE_STAGE;
     if (h->magic[0] != 'U' || h->magic[1] != 'M' ||
         h->magic[2] != 'P' || h->magic[3] != '1' ||
         h->image_size > size || h->bss_size > BIG_CODE_MAX - h->image_size) {
@@ -5751,11 +5881,11 @@ int run_two_python(const char *a, const char *b) {
 
 int run_three_python(const char *a, const char *b, const char *c) {
     u32 size = 0;
-    if (!fs_load_file_to("MPY.BIN", (u8 *)BIG_CODE_PHYS, BIG_CODE_MAX, &size)) {
+    if (!fs_load_file_to("MPY.BIN", (u8 *)BIG_CODE_STAGE, BIG_CODE_MAX, &size)) {
         gui_sys_print("[py3] MPY.BIN load failed.\n");
         return 0;
     }
-    struct module_header *h = (struct module_header *)BIG_CODE_PHYS;
+    struct module_header *h = (struct module_header *)BIG_CODE_STAGE;
     if (h->magic[0] != 'U' || h->magic[1] != 'M' ||
         h->magic[2] != 'P' || h->magic[3] != '1' ||
         h->image_size > size || h->bss_size > BIG_CODE_MAX - h->image_size) {
@@ -5796,9 +5926,9 @@ int run_three_python(const char *a, const char *b, const char *c) {
 
 int run_four_python(const char *a, const char *b, const char *c, const char *d) {
     u32 size = 0;
-    if (!fs_load_file_to("MPY.BIN", (u8 *)BIG_CODE_PHYS, BIG_CODE_MAX, &size))
+    if (!fs_load_file_to("MPY.BIN", (u8 *)BIG_CODE_STAGE, BIG_CODE_MAX, &size))
         return 0;
-    struct module_header *h = (struct module_header *)BIG_CODE_PHYS;
+    struct module_header *h = (struct module_header *)BIG_CODE_STAGE;
     if (h->magic[0] != 'U' || h->magic[1] != 'M' ||
         h->magic[2] != 'P' || h->magic[3] != '1' ||
         h->image_size > size || h->bss_size > BIG_CODE_MAX - h->image_size)
@@ -5840,9 +5970,9 @@ int run_n_python(const char *const *names, int n) {
     if (n < 1 || n > 8)
         return 0;
     u32 size = 0;
-    if (!fs_load_file_to("MPY.BIN", (u8 *)BIG_CODE_PHYS, BIG_CODE_MAX, &size))
+    if (!fs_load_file_to("MPY.BIN", (u8 *)BIG_CODE_STAGE, BIG_CODE_MAX, &size))
         return 0;
-    struct module_header *h = (struct module_header *)BIG_CODE_PHYS;
+    struct module_header *h = (struct module_header *)BIG_CODE_STAGE;
     if (h->magic[0] != 'U' || h->magic[1] != 'M' ||
         h->magic[2] != 'P' || h->magic[3] != '1' ||
         h->image_size > size || h->bss_size > BIG_CODE_MAX - h->image_size)
@@ -5895,7 +6025,7 @@ int run_user_module_args(const char *name, int argc, const char *const *argv) {
 
 int exec_file_args(const char *name, int argc, const char *const *argv) {
     u32 size = 0;
-    u8 *base = (u8 *)BIG_CODE_PHYS;
+    u8 *base = (u8 *)BIG_CODE_STAGE;
 
     if (!vfs_load_file_to(name, base, BIG_CODE_MAX, &size, 0)) {
         gui_sys_print("[disk] file not found or read failed.\n");
@@ -8755,7 +8885,8 @@ static void sys_poll_ctrl_c(u32 arg, u32 frame) {
         cid = 0;
     u16 t = kbd_tail[cid];
     while (t != kbd_head[cid]) {
-        if ((u8)(kbd_buf[cid][t] & 0xFFu) == 3) {
+        u16 kev = kbd_buf[cid][t];
+        if (!KBD_EV_IS_UP(kev) && KBD_EV_KEY(kev) == 3) {
             kbd_tail[cid] = (u16)((t + 1u) & KBD_BUF_MASK);
             found = 1;
             break;
@@ -8790,13 +8921,17 @@ static void sys_poll_key(u32 arg, u32 frame) {
         int cid = current_console_id();
         if (cid < 0 || cid >= kbd_console_count)
             cid = 0;
-        if (kbd_tail[cid] == kbd_head[cid]) {
-            SYS_RET(frame) = 0xFFFFFFFFu;
-        } else {
-            u8 ch = (u8)(kbd_buf[cid][kbd_tail[cid]] & 0xFFu);
-            kbd_tail[cid] = (u16)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
-            SYS_RET(frame) = ch;
+        u16 t = kbd_tail[cid];
+        while (t != kbd_head[cid]) {
+            u16 kev = kbd_buf[cid][t];
+            t = (u16)((t + 1u) & KBD_BUF_MASK);
+            kbd_tail[cid] = t;
+            if (KBD_EV_IS_UP(kev))
+                continue;
+            SYS_RET(frame) = KBD_EV_KEY(kev);
+            return;
         }
+        SYS_RET(frame) = 0xFFFFFFFFu;
     }
 }
 
@@ -9756,14 +9891,15 @@ void kmain(void) {
             while (kbd_tail[cid] != kbd_head[cid]) {
                 u16 kev = kbd_buf[cid][kbd_tail[cid]];
                 kbd_tail[cid] = (u16)((kbd_tail[cid] + 1u) & KBD_BUF_MASK);
-                gui_key_ex((u8)(kev & 0xFFu), (u8)(kev >> 8));
+                gui_key_ex2(KBD_EV_KEY(kev), KBD_EV_MODS(kev),
+                            !KBD_EV_IS_UP(kev));
                 event = 1;
             }
         }
 
-        int mx, my, mb;
-        while (mouse_q_pop(&mx, &my, &mb)) {
-            gui_mouse_event(mx, my, mb);
+        int mx, my, mdx, mdy, mb;
+        while (mouse_q_pop(&mx, &my, &mdx, &mdy, &mb)) {
+            gui_mouse_event_ex(mx, my, mdx, mdy, mb);
             event = 1;
         }
         int mdz = mouse_wheel_pop();

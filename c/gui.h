@@ -10,8 +10,10 @@ void gui_alloc_fb(void);
 void gui_redraw(void);
 void gui_key(char ch);
 void gui_key_ex(u8 ch, u8 mods);
+void gui_key_ex2(u8 ch, u8 mods, int down);
 void gui_special(int key);
 void gui_mouse_event(int x, int y, int buttons);
+void gui_mouse_event_ex(int x, int y, int dx, int dy, int buttons);
 void gui_mouse_wheel(int dz);
 void gui_theme(int dark);
 void gui_sys_print(const char *s);
@@ -28,7 +30,8 @@ void gui_open_syswin(int which);
 int gui_runtime_keyboard_wanted(void);
 int gui_canvas_keyboard(void);
 int gui_canvas_is_open(void);
-void gui_canvas_capture(int on);
+int gui_canvas_mouse_locked(void);
+void gui_canvas_capture(int flags);
 int kernel_pipe_reset(int id);
 int kernel_pipe_ls(int id);
 void gui_request_py(const char *name);
@@ -55,6 +58,11 @@ struct gui_canvas_cmd {
 #define GUI_EV_CLOSE      5
 #define GUI_EV_RESIZE     6
 #define GUI_EV_WHEEL      7
+#define GUI_EV_KEY_UP     8
+
+/* gui_canvas_capture(flags) bits. */
+#define GUI_CAPTURE_KEYBOARD  1
+#define GUI_CAPTURE_MOUSE     2
 
 #define GUI_CANVAS_FIXED_SIZE    1u
 #define GUI_CANVAS_CLOSE_CONFIRM 2u

@@ -152,7 +152,7 @@ struct canvas_state {
     int w, h;
     int buf_w, buf_h;
     u32 buf_pages;
-    int open, batch, key_capture;
+    int open, batch, key_capture, mouse_lock;
     int win_id;
     u32 owner_pid;
     char title[32];
@@ -234,6 +234,7 @@ static void canvas_tables_grow(void);
 #define canvas_open      (canvas_active->open)
 #define canvas_batch     (canvas_active->batch)
 #define canvas_key_capture (canvas_active->key_capture)
+#define canvas_mouse_lock  (canvas_active->mouse_lock)
 #define canvas_title     (canvas_active->title)
 
 static u8 *fb;
@@ -939,9 +940,37 @@ static void bring_front(int id) {
     zorder[win_live - 1] = id;
 }
 
+/* Drop a relative-mouse grab.  The cursor was hidden while grabbed, so any
+ * change of grab state has to repaint the saved cursor rectangle. */
+static void canvas_mouse_unlock_all(void) {
+    int changed = 0;
+    for (int i = 0; i < canvas_live; i++) {
+        if (canvases[i].mouse_lock) {
+            canvases[i].mouse_lock = 0;
+            changed = 1;
+        }
+    }
+    if (changed)
+        gui_mark_cursor_dirty();
+}
+
+static void canvas_mouse_unlock_window(int wid) {
+    int changed = 0;
+    for (int i = 0; i < canvas_live; i++) {
+        if (canvases[i].win_id == wid && canvases[i].mouse_lock) {
+            canvases[i].mouse_lock = 0;
+            changed = 1;
+        }
+    }
+    if (changed)
+        gui_mark_cursor_dirty();
+}
+
 static void focus_window(int id) {
     if (id < 0 || id >= win_live)
         return;
+    if (focus_win != id)
+        canvas_mouse_unlock_all();
     wins[id].visible = 1;
     wins[id].minimized = 0;
     focus_win = id;
@@ -963,7 +992,8 @@ int gui_runtime_keyboard_wanted(void) {
         return 1;
     int ci = canvas_slot_for_window(focus_win);
     if (ci >= 0)
-        return canvases[ci].open && canvases[ci].key_capture;
+        return canvases[ci].open &&
+               (canvases[ci].key_capture || canvases[ci].mouse_lock);
     return 0;
 }
 
@@ -981,6 +1011,19 @@ static int canvas_slot_for_owner(u32 pid) {
         if (canvases[i].open && canvases[i].owner_pid == pid)
             return i;
     return -1;
+}
+
+/* A mouse grab is only honoured for the focused canvas.  Focus changes clear
+ * the flag (see focus_window), so a background app can never keep grabbing. */
+static int canvas_mouse_lock_slot(void) {
+    int s = canvas_slot_for_window(focus_win);
+    if (s >= 0 && canvases[s].open && canvases[s].mouse_lock)
+        return s;
+    return -1;
+}
+
+int gui_canvas_mouse_locked(void) {
+    return canvas_mouse_lock_slot() >= 0;
 }
 
 static int __attribute__((unused)) canvas_first_window(void) {
@@ -1034,10 +1077,25 @@ int gui_canvas_is_open(void) {
     return 0;
 }
 
-void gui_canvas_capture(int on) {
+void gui_canvas_capture(int flags) {
     if (canvas_current_slot() < 0)
         return;
-    canvas_key_capture = on;
+    int old_lock = canvas_mouse_lock;
+    int new_lock = ((flags & GUI_CAPTURE_MOUSE) != 0) &&
+                   (canvas_active->win_id == focus_win);
+    canvas_key_capture = (flags & GUI_CAPTURE_KEYBOARD) ? 1 : 0;
+    int changed = 0;
+    if (new_lock) {
+        for (int i = 0; i < canvas_live; i++) {
+            if (&canvases[i] != canvas_active && canvases[i].mouse_lock) {
+                canvases[i].mouse_lock = 0;
+                changed = 1;
+            }
+        }
+    }
+    canvas_mouse_lock = new_lock;
+    if (old_lock != new_lock || changed)
+        gui_mark_cursor_dirty();
 }
 
 static void focus_fallback(void) {
@@ -1048,10 +1106,12 @@ static void focus_fallback(void) {
             return;
         }
     }
+    canvas_mouse_unlock_all();
     focus_win = -1;
 }
 
 static void hide_window(int id) {
+    canvas_mouse_unlock_window(id);
     mark_window(id);
     wins[id].visible = 0;
     wins[id].minimized = 0;
@@ -1063,6 +1123,7 @@ static void hide_window(int id) {
 }
 
 static void minimize_window(int id) {
+    canvas_mouse_unlock_window(id);
     mark_window(id);
     wins[id].visible = 0;
     wins[id].minimized = 1;
@@ -4032,6 +4093,7 @@ int gui_canvas_open(const char *title) {
     canvas_open = 1;
     canvas_batch = 0;
     canvas_key_capture = 0;
+    canvas_mouse_lock = 0;
     canvas_target = canvas_buf;
     canvas_qhead = canvas_qtail = 0;
     canvas_active->unpublished.count = 0;
@@ -4169,6 +4231,10 @@ void gui_canvas_release_owner(u32 pid) {
         canvas_active = &canvases[i];
         canvas_open = 0;
         canvas_key_capture = 0;
+        if (canvas_mouse_lock) {
+            canvas_mouse_lock = 0;
+            gui_mark_cursor_dirty();
+        }
         hide_window(canvas_active->win_id);
         if (canvas_buf)
             kernel_free_pages_ptr(canvas_buf, canvas_active->buf_pages);
@@ -4193,6 +4259,10 @@ void gui_canvas_close(void) {
     canvas_active = &canvases[slot];
     canvas_open = 0;
     canvas_key_capture = 0;
+    if (canvas_mouse_lock) {
+        canvas_mouse_lock = 0;
+        gui_mark_cursor_dirty();
+    }
     canvas_push_event(GUI_EV_CLOSE, 0, 0, 0, 0);
     canvas_queue[(u8)((canvas_qhead + 31) & 31)].closed = 1;
     hide_window(canvas_active->win_id);
@@ -4905,7 +4975,8 @@ static void gui_compose_rect(struct rect r) {
     draw_list();
     draw_vol_popup();
     draw_context();
-    cursor_draw_art();
+    if (!gui_canvas_mouse_locked())
+        cursor_draw_art();
     compose_active = 0;
 }
 
@@ -5482,6 +5553,12 @@ static void activate_hit(int hit) {
 }
 
 void gui_mouse_wheel(int dz) {
+    int lock_slot = canvas_mouse_lock_slot();
+    if (lock_slot >= 0) {
+        canvas_active = &canvases[lock_slot];
+        canvas_push_event(GUI_EV_WHEEL, 0, dz, 0, 0);
+        return;
+    }
     if (list_open) {
         list_sel = list_step(list_sel, -dz);
         mark_list_area(list_y(), list_height());
@@ -5517,8 +5594,24 @@ void gui_mouse_wheel(int dz) {
     }
 }
 
-void gui_mouse_event(int x, int y, int buttons) {
+void gui_mouse_event_ex(int x, int y, int dx, int dy, int buttons) {
     perf_mouse_events++;
+    int lock_slot = canvas_mouse_lock_slot();
+    if (lock_slot >= 0) {
+        /* Relative mode: keep the desktop pointer frozen, feed the focused
+         * canvas unclamped deltas and route every button there. */
+        canvas_active = &canvases[lock_slot];
+        int down = (buttons & ~last_buttons) & 7;
+        int up = (last_buttons & ~buttons) & 7;
+        if (dx || dy)
+            canvas_push_event(GUI_EV_MOUSE_MOVE, dx, dy, (u32)buttons, 0);
+        if (down)
+            canvas_push_event(GUI_EV_MOUSE_DOWN, 0, 0, (u32)buttons, 0);
+        if (up)
+            canvas_push_event(GUI_EV_MOUSE_UP, 0, 0, (u32)buttons, 0);
+        last_buttons = buttons;
+        return;
+    }
     pointer_x = x;
     pointer_y = y;
     int press = (buttons & 1) && !(last_buttons & 1);
@@ -5896,10 +5989,27 @@ void gui_mouse_event(int x, int y, int buttons) {
     last_buttons = buttons;
 }
 
+void gui_mouse_event(int x, int y, int buttons) {
+    gui_mouse_event_ex(x, y, 0, 0, buttons);
+}
+
 /* -----------------------------------------------------------------------------
  * Keyboard
  * ----------------------------------------------------------------------------- */
-void gui_key_ex(u8 key, u8 mods) {
+void gui_key_ex2(u8 key, u8 mods, int down) {
+    if (!down) {
+        int slot = canvas_slot_for_window(focus_win);
+        if (slot >= 0) {
+            canvas_active = &canvases[slot];
+            if (canvas_key_capture)
+                canvas_push_event(GUI_EV_KEY_UP, 0, 0, (u32)mods, (u32)key);
+        }
+        return;
+    }
+    /* Esc always releases a mouse grab, even if a menu was opened while the
+     * game owned the input focus.  The key itself is still delivered below. */
+    if (key == 27 && canvas_mouse_lock_slot() >= 0)
+        canvas_mouse_unlock_all();
     if (ctx_open) {
         if (key == 27)
             ctx_open = 0;
@@ -5968,6 +6078,10 @@ void gui_key_ex(u8 key, u8 mods) {
             return;
         }
     }
+}
+
+void gui_key_ex(u8 key, u8 mods) {
+    gui_key_ex2(key, mods, 1);
 }
 
 void gui_key(char ch) {

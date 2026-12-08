@@ -1,22 +1,24 @@
-; Extend the heap to 0x508000, write/read it, then shrink.
+; Grow the heap by 32 KiB from wherever the kernel placed it, write/read it,
+; then shrink back to the original brk.
         BITS 32
         ORG 0x400000
 start:
         mov     eax, 20
         xor     ebx, ebx
-        int     0x80                ; current brk
+        int     0x80                ; current brk -> eax
+        mov     edi, eax            ; keep the original heap base
 
+        lea     ebx, [eax + 0x8000]
         mov     eax, 20
-        mov     ebx, 0x508000
         int     0x80
-        cmp     eax, 0x508000
+        cmp     eax, ebx
         jne     fail
 
-        mov     byte [0x500800], 'H'
-        mov     byte [0x500801], 'I'
-        cmp     byte [0x500800], 'H'
+        mov     byte [edi + 0x800], 'H'
+        mov     byte [edi + 0x801], 'I'
+        cmp     byte [edi + 0x800], 'H'
         jne     fail
-        cmp     byte [0x500801], 'I'
+        cmp     byte [edi + 0x801], 'I'
         jne     fail
 
         mov     eax, 4
@@ -25,7 +27,7 @@ start:
         int     0x80
 
         mov     eax, 20
-        mov     ebx, 0x500000
+        mov     ebx, edi
         int     0x80
         mov     eax, 2
         int     0x80
