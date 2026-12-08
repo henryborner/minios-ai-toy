@@ -263,6 +263,14 @@ int main(void)
         CHECK(va[2] == 15 && j == 3, 90);
     }
 
+    /* 32-bit bit-field + 64-bit RHS: the divisor must not be truncated */
+    {
+        struct B32 b;
+        b.s = 31;
+        b.s /= (1LL << 32);
+        CHECK(b.s == 0, 91);
+    }
+
     /* aggregate assignment expression */
     {
         struct S s1 = {1};
