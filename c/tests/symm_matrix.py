@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import difflib
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -115,6 +116,21 @@ def gen_source() -> tuple[str, list[str]]:
         "#include <complex.h>",
         "#define MC_CMPLX(x, y) __builtin_complex((double)(x), (double)(y))",
         "#define MC_CMPLXF(x, y) __builtin_complex((float)(x), (float)(y))",
+        "#ifdef MINICC_GUEST_MATRIX",
+        "#include <stdarg.h>",
+        "#include <string.h>",
+        "#include <minios.h>",
+        "static void mprintf(const char *fmt, ...)",
+        "{",
+        "    char buf[160];",
+        "    va_list ap;",
+        "    va_start(ap, fmt);",
+        "    vsnprintf(buf, sizeof buf, fmt, ap);",
+        "    va_end(ap);",
+        "    minios_serial_write(buf, (unsigned int)strlen(buf));",
+        "}",
+        "#define printf mprintf",
+        "#endif",
         "struct B32S { int f : 8; };",
         "struct B32U { unsigned int f : 8; };",
         "struct B64S { long long f : 40; };",
@@ -288,6 +304,30 @@ def _opt_argv(argv: list[str]) -> list[str]:
     return out
 
 
+def run_qemu_matrix(src: Path, minicc: Path, work: Path,
+                    golden: str, expected: int, first_id: str,
+                    last_id: str) -> None:
+    """Compile the matrix to UMP1, boot MiniOS once and compare COM1 output."""
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    from minicc_test import IMAGE, inject, run_qemu  # noqa: E402
+
+    if not IMAGE.is_file():
+        raise MatrixError("missing MiniOS image: %s" % IMAGE)
+    bin_path = work / "T_MATRIX.BIN"
+    must_run([str(minicc), "-DMINICC_GUEST_MATRIX", "-o", str(bin_path), str(src)],
+             "MiniCC UMP1 matrix", cwd=work, timeout=180)
+    image = inject(IMAGE, [("T_MATRIX.BIN", bin_path)], work)
+    log = work / "matrix-serial.log"
+    run_qemu(image, work, log,
+             [("T_MATRIX.BIN", "MATRIX-COUNT %d" % expected)])
+    text = log.read_text(encoding="ascii", errors="replace")
+    lines = [ln for ln in text.splitlines()
+             if re.match(r"^(c\d{4} |MATRIX-COUNT )", ln)]
+    got = "\n".join(lines) + "\n"
+    if not compare("QEMU", got, golden, expected, first_id, last_id):
+        raise MatrixError("QEMU matrix output differs from golden")
+
+
 # ---------------------------------------------------------------------------
 # Main
 # ---------------------------------------------------------------------------
@@ -309,6 +349,8 @@ def main(argv: list[str] | None = None) -> int:
                     help="MiniCC optimization flag, repeatable (e.g. -O0 -O1)")
     ap.add_argument("--update-golden", action="store_true",
                     help="rewrite the golden from the GCC oracle output")
+    ap.add_argument("--qemu", action="store_true",
+                    help="compile to UMP1 and run the matrix in MiniOS/QEMU")
     ap.add_argument("--keep", action="store_true", help="keep the work directory")
     args = ap.parse_args(_opt_argv(sys.argv[1:] if argv is None else argv))
 
@@ -336,6 +378,18 @@ def main(argv: list[str] | None = None) -> int:
     expected = len(ids)
     first_id, last_id = ids[0], ids[-1]
     print("[symm] %d cases, %s..%s" % (expected, first_id, last_id))
+
+    if args.qemu:
+        if args.update_golden:
+            raise SystemExit("--qemu cannot update the golden")
+        if not golden_path.is_file():
+            raise SystemExit("symm_matrix: missing golden %s" % golden_path)
+        golden = golden_path.read_text(encoding="ascii")
+        run_qemu_matrix(src, minicc, work, golden, expected, first_id, last_id)
+        print("[symm] PASS (%d cases, QEMU)" % expected)
+        if not args.keep:
+            shutil.rmtree(work, ignore_errors=True)
+        return 0
 
     rt_objs = build_rt_objects(work, rt_dir, args.clang)
 
