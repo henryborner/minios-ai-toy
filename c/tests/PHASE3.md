@@ -4,7 +4,7 @@ Commits: `7111da7` (volatile RMW), `08a99e2` (discarded assignments through
 the unified entry), `0bc9835` (32-bit scalar simple/trunc through CgLvRef),
 `e7c7817` (byte/short/`_Bool` direct-local parity), `f5833bc` (32-bit
 bit-field simple/compound through CgLvRef), `0b7d406` (64-bit bit-field
-simple/compound through CgLvRef).
+simple/compound through CgLvRef), `ead74d1` (32-bit bit-field FP RHS).
 
 ## Landed
 
@@ -26,7 +26,9 @@ simple/compound through CgLvRef).
 - `0b7d406`: 64-bit-common bit-field simple and non-div compound assignments
   use `cg_gen_bf_i64_binop_ref` (`i64_binop_stack`) through `CgLvRef`; FP,
   complex, wide-RHS and shift bit-fields remain on the legacy path.
-- CC.BIN: 518,672 B (limit 520,192).
+- `ead74d1`: 32-bit bit-field FP RHS (`= += -= *= /=`) uses
+  `cg_gen_bf_fp_ref`; the old `cg_gen_bf_fp_assign32` helper is deleted.
+- CC.BIN: 518,112 B (limit 520,192).
 
 ## Gates
 
@@ -36,7 +38,7 @@ simple/compound through CgLvRef).
 
 ## Remaining Phase 3
 
-- Bit-field FP/complex and shift paths through `CgLvRef`.
+- 64-bit bit-field FP RHS; 32/64-bit bit-field complex RHS and shifts.
 - `char`/`short`/`_Bool` scalar simple/trunc (non-direct-local) and
   pointer/VLA edge cases.
 - FP LHS simple/compound remaining on `cg_fp_gen_assign` until Phase 4.
