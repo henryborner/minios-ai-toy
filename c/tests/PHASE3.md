@@ -2,7 +2,8 @@
 
 Commits: `7111da7` (volatile RMW), `08a99e2` (discarded assignments through
 the unified entry), `0bc9835` (32-bit scalar simple/trunc through CgLvRef),
-`e7c7817` (byte/short/`_Bool` direct-local parity).
+`e7c7817` (byte/short/`_Bool` direct-local parity), `f5833bc` (32-bit
+bit-field simple/compound through CgLvRef).
 
 ## Landed
 
@@ -18,7 +19,10 @@ the unified entry), `0bc9835` (32-bit scalar simple/trunc through CgLvRef),
   the standard result location.  `char`/`short`/`_Bool` still use the legacy
   byte/word direct-local forms so the M18 `-O1` shape checks stay green;
   `e7c7817` adds that parity guard.
-- CC.BIN: 517,984 B (limit 520,192).
+- `f5833bc`: 32-bit-common bit-field simple and non-div compound assignments
+  use `cg_gen_bf_binop_ref`; 64-bit-common/FP/complex/shift bit-fields stay on
+  `i64_gen_bf_assign`/`cg_gen_bf_assign32` until the next slice.
+- CC.BIN: 518,352 B (limit 520,192).
 
 ## Gates
 
@@ -28,10 +32,9 @@ the unified entry), `0bc9835` (32-bit scalar simple/trunc through CgLvRef),
 
 ## Remaining Phase 3
 
-- Bit-field simple / non-div compound assignments through `CgLvRef`; then
-  delete the corresponding legacy branches in `cg_gen_bf_assign32` and
-  `i64_gen_bf_assign`.
+- 64-bit-common bit-field simple/compound assignments; then delete the
+  corresponding legacy branches in `i64_gen_bf_assign`.
 - Bit-field FP/complex paths through `CgLvRef`.
-- `char`/`short`/`_Bool` and pointer/VLA edge cases; direct-local fast-path
-  parity for the new scalar core.
+- `char`/`short`/`_Bool` scalar simple/trunc (non-direct-local) and
+  pointer/VLA edge cases.
 - FP LHS simple/compound remaining on `cg_fp_gen_assign` until Phase 4.
