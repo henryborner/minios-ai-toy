@@ -302,6 +302,14 @@ int main(void)
         CHECK((p.b %= 3) == -1 && p.b == -1 && p.a == 1, 96);
     }
 
+    /* volatile RMW must not be optimized away at -O1 */
+    {
+        volatile int v = 5;
+        v += 0;
+        v ^= 0;
+        CHECK(v == 5, 97);
+    }
+
     /* aggregate assignment expression */
     {
         struct S s1 = {1};
