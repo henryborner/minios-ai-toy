@@ -61,6 +61,24 @@ CASES = [
         "void f(double d) { d %= 2.0; }\n",
         "compound assignment requires integer operands, not floating-point",
     ),
+    (
+        "atomic_complex",
+        "_Atomic(double _Complex) az;\n"
+        "void f(double _Complex z) { az = z; }\n",
+        "unsupported atomic complex/wide assignment",
+    ),
+    (
+        "atomic_wide",
+        "_Atomic(_BitInt(65)) aw;\n"
+        "void f(void) { aw = 1; }\n",
+        "unsupported atomic complex/wide assignment",
+    ),
+    (
+        "atomic_fp_add",
+        "_Atomic float af = 1.0f;\n"
+        "void f(void) { af += 1.0f; }\n",
+        "unsupported atomic floating-point compound assignment",
+    ),
 ]
 
 
