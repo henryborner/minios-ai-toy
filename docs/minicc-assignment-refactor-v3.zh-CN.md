@@ -47,12 +47,15 @@ v3 的原则：
 
 测试策略：
 
-- 只把 `p_byte_load_ecx` 这一条寄存器基址形状改为语义/canary 断言；
-- 保留 1/2 字节 store 宽度断言，并新增“相邻 char/short 对象 canary”用例
-  （写后读邻居），这比 opcode 形状更强；
+- `test_frontend.c` 是**编译期文本断言**，不能放执行型 canary。
+- 在 `test_frontend.c` 里把 `p_byte_load_ecx` 替换为一条**新的 EAX 基址
+  byte-load 形状断言**，并把它隔离到 `addc(char *p)` 的专用函数/片段，
+  避免与 `ld()` 已有的 `0F BE 00` 混淆；该断言仍然守护“load 是 1 字节”。
+- 1/2 字节 store 宽度断言（`p_byte_store`/`p_word_store`）保留。
+- 执行侧 canary（相邻 char/short 对象、写后读邻居）放到
+  `T_ASSIGN.C` / `symm_matrix.py`，不放进 `test_frontend.c`。
 - `asm_diff_test.py --no-guest` 是汇编语料编码差分，不编译 C 赋值语句，
-  **不能**替代 C codegen 形状/语义门禁；M18 仍保留 `p_rmw`/`p_store` 等
-  关键折叠检查。
+  **不能**替代 C codegen 形状/语义门禁。
 
 验收：
 
@@ -68,6 +71,7 @@ v3 的原则：
 设计：新增 `cg_gen_pointer_ref`：
 
 ```
+if (cg_direct_rmw(g, n, 1)) return;   /* 保留直接局部 + 纯 RHS 的 -O1 折叠 */
 Type *base = lt->base;
 int scale = (base && base->size > 0) ? base->size : 1;  /* void* / incomplete */
 int scale_off = (base && base->is_vla) ? base->vla_size_off : 0;
@@ -76,7 +80,7 @@ if rhs type is wide _BitInt: cg_bi_to_scalar(rhs, lt)   /* low bits in EAX */
 else if rhs type is i64:     cg_i64_eval_any(rhs)       /* low 32 in EAX */
 else:                        cg_gen_expr(rhs) + cg_convert_to(ptrdiff_t, rhs type)
 stride = scale_off ? load [ebp+scale_off] : scale
-addr = load lhs pointer
+addr = cg_lv_load_int(ref, lt)   /* 指针值，不是 cg_lv_addr 的对象地址 */
 addr += rhs * stride（-= 取负；scale_off 优先）
 store pointer
 ```
@@ -157,9 +161,11 @@ store pointer
 
 - 它是非 direct-local `addc(char *p)` 的 byte load 基址形状（ECX → EAX 是
   寄存器分配细节）；
-- 改为“写后读 + 相邻对象 canary”语义断言；
+- 在 `test_frontend.c` 里替换为一条**隔离到 `addc` 的 EAX 基址 byte-load
+  形状断言**（不要与 `ld()` 的 `0F BE 00` 混在一起）；
+- 执行型 canary（相邻对象、写后读）放到 `T_ASSIGN.C` / `symm_matrix.py`；
 - 保留 `p_store`/`p_rmw`/`p_inc`/`p_byte_store`/`p_word_store` 等
-  direct-local 形状检查（B 步保留快路径，它们不会变）；
+  direct-local 形状检查；
 - 不用 `asm_diff_test.py --no-guest` 替代 C codegen 检查：它只比较汇编语料
   的编码，不编译赋值语句。
 
@@ -169,7 +175,7 @@ store pointer
 |---|---|---|
 | A | 更新 M18 ECX-base 一条 + 加宽度/pointer 矩阵 | 无 |
 | B | `cg_gen_scalar_ref` 放宽到 1/2 字节；direct-local 仍走快速路径 | 无独立 1/2 分支可删；只去掉宽度 guard |
-| C | `cg_gen_pointer_ref` + VLA stride | 提取后删 `cg_gen_assign` 的 pointer-only 块 |
+| C | `cg_gen_pointer_ref` + VLA stride；core 内先调 `cg_direct_rmw` 保留 -O1 折叠 | 提取后删 `cg_gen_assign` 的 pointer-only 块 |
 | D | 64 位位域移位：**保持现状**，不做 | 无 |
 | E | 把 `cg_gen_assign` 明确标为“direct-local 快路径 + aggregate + 标量残余”的 dispatcher；更新 CODE_MAP | 不删除该函数；只删确认无调用者的旧分支 |
 
@@ -182,7 +188,9 @@ store pointer
 2. `char/short/_Bool` 迁移，但 direct-local 快速路径保留；M18 只放宽
    `p_byte_load_ecx` 一条，保留 store 宽度断言并加 canary。
 3. pointer/VLA 单独 core，RHS 显式按 `ptrdiff_t`；VLA 用
-   `lt->base->vla_size_off`；`base->size == 0` 时 stride 退化为 1。
+   `lt->base->vla_size_off`；`base->size == 0` 时 stride 退化为 1；
+   core 内先调 `cg_direct_rmw` 保留 direct-local + 纯 RHS 的 -O1 折叠；
+   旧值用 `cg_lv_load_int(ref, lt)` 读指针值，不是 `cg_lv_addr`。
 4. 64 位位域移位**保持现状**，不做纯尺寸重写。
 5. stage3 容量问题独立处理，不阻塞赋值重构。
 6. 每步 CC.BIN ≤520,192；超限先删确认无用的旧分支。
@@ -195,7 +203,9 @@ store pointer
   store 宽度检查，并补相邻对象 canary。`asm_diff_test.py` 是汇编语料
   编码差分，不能替代 C codegen 形状/语义门禁。
 - **pointer/VLA**：VLA stride 槽在 `lt->base->vla_size_off`，不是
-  `n->scale_off`；`base->size == 0` 时 stride 必须退化为 1，不能乘 0。
+  `n->scale_off`；`base->size == 0` 时 stride 必须退化为 1，不能乘 0；
+  core 内先调 `cg_direct_rmw`，否则 direct-local + 纯 RHS 的 -O1 折叠会丢；
+  旧值用 `cg_lv_load_int(ref, lt)` 读指针值，不是 `cg_lv_addr`。
 - **尺寸**：1/2 字节 core 和 pointer core 都会增代码；必须按阶段只删
   确认无调用者的旧分支。
 - **wide/complex**：保留 type core 是有意决定，不是遗漏；在 CODE_MAP
