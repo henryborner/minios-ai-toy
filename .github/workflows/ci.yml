@@ -62,6 +62,9 @@ jobs:
       - name: Check all SDK/runtime headers, builtin_inc.c, and FS_LBA are in sync
         run: python3 tools/check_header_sync.py
 
+      - name: Run C++ SDK header linkage test
+        run: python3 c/tests/cxx_sdk_test.py
+
       - name: Run host-side allocator & E820 unit tests
         run: python3 tools/host_tests.py
 
