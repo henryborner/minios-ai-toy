@@ -223,6 +223,17 @@ int main(void)
         CHECK(w == ((_BitInt(65))1wb << 40), 82);
     }
 
+    /* FP LHS + complex RHS: simple assignment result must stay in ST0 */
+    {
+        double _Complex z = MC_CMPLX(2.5, 1.0);
+        double d = 0.0;
+        double r = (d = z) + 1.0;
+        CHECK(r == 3.5 && d == 2.5, 85);
+        float f = 0.0f;
+        float rf = (f = z) + 1.0f;
+        CHECK(rf == 3.5f && f == 2.5f, 86);
+    }
+
     /* _BitInt(33..64) assignment-expression result normalization */
     {
         _BitInt(40) b = 0;
