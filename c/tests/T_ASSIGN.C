@@ -271,6 +271,37 @@ int main(void)
         CHECK(b.s == 0, 91);
     }
 
+    /* long-running divmod loop: catches stack drift that one-shot cases miss */
+    {
+        long long q = 1000000;
+        int i;
+        for (i = 0; i < 100000; i++)
+            q /= 3;
+        CHECK(q == 0, 92);
+    }
+
+    /* signed 64-bit divmod result/EDX high half */
+    {
+        long long q = -10;
+        CHECK((q /= 3) == -3 && q == -3, 93);
+        q = -10;
+        CHECK((q %= 3) == -1 && q == -1, 94);
+    }
+
+    /* signed 64-bit bit-field and packed 5-byte-unit %= */
+    {
+        struct { long long w : 40; } b;
+        struct __attribute__((packed)) {
+            unsigned int a : 20;
+            int b : 20;
+        } p;
+        b.w = -7;
+        CHECK((b.w %= 3) == -1 && b.w == -1, 95);
+        p.a = 1;
+        p.b = -7;
+        CHECK((p.b %= 3) == -1 && p.b == -1 && p.a == 1, 96);
+    }
+
     /* aggregate assignment expression */
     {
         struct S s1 = {1};
