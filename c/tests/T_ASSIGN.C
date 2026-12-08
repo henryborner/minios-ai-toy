@@ -215,12 +215,16 @@ int main(void)
         unsigned int u = 0x80000000u;
         long long ll = -8;
         _BitInt(65) w = 1;
+        struct B32 b;
         u >>= 4;
         CHECK(u == 0x08000000u, 80);
         ll >>= 1;
         CHECK(ll == -4, 81);
         w <<= 40;
         CHECK(w == ((_BitInt(65))1wb << 40), 82);
+        b.u = 0x80;
+        b.u >>= 4;
+        CHECK(b.u == 8, 98);
     }
 
     /* FP LHS + complex RHS: simple assignment result must stay in ST0 */
