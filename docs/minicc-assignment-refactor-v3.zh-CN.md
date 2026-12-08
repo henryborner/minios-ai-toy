@@ -48,14 +48,26 @@ v3 的原则：
 测试策略：
 
 - `test_frontend.c` 是**编译期文本断言**，不能放执行型 canary。
-- 在 `test_frontend.c` 里把 `p_byte_load_ecx` 替换为一条**新的 EAX 基址
-  byte-load 形状断言**，并把它隔离到 `addc(char *p)` 的专用函数/片段，
-  避免与 `ld()` 已有的 `0F BE 00` 混淆；该断言仍然守护“load 是 1 字节”。
-- 1/2 字节 store 宽度断言（`p_byte_store`/`p_word_store`）保留。
-- 执行侧 canary（相邻 char/short 对象、写后读邻居）放到
-  `T_ASSIGN.C` / `symm_matrix.py`，不放进 `test_frontend.c`。
+- `buf_has` 是整段 `.text` 子串搜索；`ld()` 已经产生 `0F BE 00`，所以
+  **不能**把 `p_byte_load_ecx` 直接换成全局 `p_byte_load`（会恒真）。
+  必须二选一：
+  - 单独 `make_cc + 只含 addc 的源 + cg_generate`，断言有 `0F BE 00`、
+    无 `0F BE 01`；或
+  - 用 `cc_find_global("addc")` + `cg_find_sym()` 取函数 off/size，
+    在区间内断言。
+- 1/2 字节 store 宽度断言（`p_byte_store`/`p_word_store`）保留；它们来自
+  `st1()` 的 direct-local，B 步保留快路径，不会变。
+- load 宽度只能靠形状断言（canary 测不到“读宽了但低字节碰巧对”）；
+  signed/unsigned/16 位分别用 `0F BE/0F B6/0F BF/0F B7` 断言。
+- 执行侧 canary（相邻 char/short 对象、写后读、volatile 单次访问）放到
+  `symm_matrix.py` 的 case 行内（不能新增输出行，否则 `check_output`
+  行数校验会红）；`T_ASSIGN` 只覆盖 -O0，不能单独当 -O1 门禁。
 - `asm_diff_test.py --no-guest` 是汇编语料编码差分，不编译 C 赋值语句，
   **不能**替代 C codegen 形状/语义门禁。
+
+**A/B 提交耦合**：A 阶段只能“先加新断言并保留旧 ECX 断言”，等 B 切换后
+再删旧断言；或者 A+B 同一个 commit。不能出现“A 只改期望、代码还没改”
+的中间红状态。
 
 验收：
 
@@ -141,16 +153,32 @@ store pointer
 
 - 标量宽度：1/2/4/8 字节 + `_Bool` + enum 32/64。
 - 左值种类：global、array、`*p`、`*p++`、`a[i++]`。
+- **char/short 必须放非 direct-local 左值**（global / `*p` / `a[i]`）；
+  direct-local 仍走旧快路径，碰不到新 core。
 - pointer：`p += n`、`p -= n`、`p += 1LL`、`p += (_BitInt(65))w`、
-  VLA `p += n`、`p = q`。
+  VLA `p += n`、`p = q`；RHS 必须是变量（`long long q=1; _BitInt(65) w=3;`），
+  常量测不到 `cg_bi_to_scalar`/`cg_i64_eval_any` 的 load 路径。
+- pointer 打印 `(long)(p - base)`，不打印原始指针；数组至少 8 元素，
+  避免 UBSan 的越界指针算术。
+- pointer op 只允许 `=`/`+=`/`-=`，RHS 只允许整数；需要新的
+  `valid(lid, op, rid)` 谓词，不能只过滤 `%=`。
+- 新 LHSS/RHS 追加到列表末尾，保持 `c%04d` ID 和 971 基线不变；
+  新增 ID 从 `c0972` 起，golden 必须用 GCC16 oracle 重新生成。
 - wide/complex：所有 op、嵌套赋值、赋值表达式的值。
 - 位域：宽度 1..64、unit 1..8、packed 3/5/6/7、64 位移位。
 - aggregate：链式赋值、成员访问、union、volatile。
 
 ### 门禁
 
-- 971 例矩阵保持 0 diff。
-- 新增宽度/pointer/VLA 组，host `-O0/-O1` + GCC16 oracle。
+- 971 例矩阵保持 0 diff；新增组从 `c0972` 起，不能重排旧 ID。
+- host `-O0/-O1` + GCC16 oracle 在 **Linux/服务器/WSL** 跑：
+  `symm_matrix.py --minicc ... --oracle gcc-16 --opt -O0 --opt -O1`；
+  脚本没有 `--host` 参数，Windows 本机也没有 32 位 gcc 链接链。
+- QEMU 自校验矩阵只按 **-O0** 编 UMP1，不能当 -O1 门禁；-O1 由 host oracle
+  覆盖。
+- 每次新增/修改矩阵都要 `--update-golden` 并 review；`check_output` 要求
+  行数、首尾 ID、`MATRIX-COUNT` 精确匹配，canary 必须并入 case 行，
+  不能新增输出行。
 - QEMU 自校验矩阵、`T_ASSIGN`、30 个 host 用例。
 - stage2、kernel_minicc、build_c、smoke。
 - CC.BIN 每个 commit ≤ 520,192；超过就删旧分支或拆 slice。
@@ -162,8 +190,11 @@ store pointer
 - 它是非 direct-local `addc(char *p)` 的 byte load 基址形状（ECX → EAX 是
   寄存器分配细节）；
 - 在 `test_frontend.c` 里替换为一条**隔离到 `addc` 的 EAX 基址 byte-load
-  形状断言**（不要与 `ld()` 的 `0F BE 00` 混在一起）；
-- 执行型 canary（相邻对象、写后读）放到 `T_ASSIGN.C` / `symm_matrix.py`；
+  形状断言**（独立 TU 或函数区间；不要用全局 `buf_has`，会与 `ld()` 的
+  `0F BE 00` 混淆而恒真）；
+- 执行型 canary（相邻对象、写后读、volatile）放到 `symm_matrix.py` 的
+  case 行内；`T_ASSIGN` 只能覆盖 -O0；
+- A 先加新断言并保留旧 ECX 断言，B 切换后再删旧断言，或 A+B 同一 commit；
 - 保留 `p_store`/`p_rmw`/`p_inc`/`p_byte_store`/`p_word_store` 等
   direct-local 形状检查；
 - 不用 `asm_diff_test.py --no-guest` 替代 C codegen 检查：它只比较汇编语料
@@ -178,6 +209,16 @@ store pointer
 | C | `cg_gen_pointer_ref` + VLA stride；core 内先调 `cg_direct_rmw` 保留 -O1 折叠 | 提取后删 `cg_gen_assign` 的 pointer-only 块 |
 | D | 64 位位域移位：**保持现状**，不做 | 无 |
 | E | 把 `cg_gen_assign` 明确标为“direct-local 快路径 + aggregate + 标量残余”的 dispatcher；更新 CODE_MAP | 不删除该函数；只删确认无调用者的旧分支 |
+
+补充：
+
+- **A/B 必须同 commit 或 A 先加新断言、保留旧 ECX 断言**；不能先改期望再改代码。
+- B 只改 `codegen_x86.c` 的 `lt->size == 4` guard（放宽到 1/2/4），
+  `rt`/`cast_ty` 排除和 direct-local guard 原样保留；`cg_load_base`/
+  `cg_store_ecx`/`cg_convert_to` 已覆盖 1/2 字节。
+- C 只处理 `OP_ADD_ASSIGN`/`OP_SUB_ASSIGN`；`OP_ASSIGN` 指针简单赋值不走
+  该 core。旧指针值要跨 RHS 求值保存，使用 `cg_emit_binop(..., ptr_lhs=1)`
+  处理 `-=`/scale_off；`cg_direct_rmw` 返回 0 前不发射字节，先调安全。
 
 每步 A（加新路径）→ B（切换）→ C（删旧代码），矩阵/QEMU/stage2 绿后才删。
 
