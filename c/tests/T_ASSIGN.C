@@ -243,6 +243,16 @@ int main(void)
         CHECK(r == 123 && b == 123, 84);
     }
 
+    /* 64-bit divmod assignment-expression result, and narrow LHS + i64 RHS */
+    {
+        long long q = 10;
+        long long r = 10;
+        int n = 10;
+        CHECK((q /= 3) == 3 && q == 3, 87);
+        CHECK((r %= 3) == 1 && r == 1, 88);
+        CHECK((n /= 3LL) == 3 && n == 3, 89);
+    }
+
     /* VLA side-effecting index */
     {
         int n = 4;
