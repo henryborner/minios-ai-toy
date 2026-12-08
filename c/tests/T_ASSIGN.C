@@ -10,6 +10,7 @@
 #include <string.h>
 #include <complex.h>
 #include <math.h>
+#include <float.h>
 
 #define MC_CMPLX(x, y) __builtin_complex((double)(x), (double)(y))
 #define MC_CMPLXF(x, y) __builtin_complex((float)(x), (float)(y))
@@ -320,6 +321,17 @@ int main(void)
         float f = 1.5f;
         CHECK((d += 2.25) == 3.75 && d == 3.75, 74);
         CHECK((f *= 2.0f) == 3.0f && f == 3.0f, 75);
+    }
+
+    /* FP special values through assignment operators */
+    {
+        double d = INFINITY;
+        d += 1.0;
+        CHECK(isinf(d), 76);
+        d = NAN;
+        d *= 2.0;
+        CHECK(isnan(d), 77);
+        CHECK(FLT_EVAL_METHOD == 0, 78);
     }
 
     /* aggregate assignment expression */
