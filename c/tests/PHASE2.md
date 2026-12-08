@@ -3,7 +3,8 @@
 Commits: `9475e3a` (2-A slots), `907647f` (2-B1 lvalue refs + 32-bit
 divmod), `3fd07ec` (2-B2 64-bit divmod + dead-code slimming), `0814a67`
 (2-B3 32/64-bit bit-field divmod), `346f9c3` (2-C wide-common divmod and
-deletion of the old push/pop helpers).
+deletion of the old push/pop helpers), `40b5829` (i64 divmod stack balance
+fix + loop regressions).
 
 ## Landed
 
@@ -21,6 +22,9 @@ deletion of the old push/pop helpers).
   `b /= -1LL` high-half truncation and the `b /= (1LL<<32)` SIGFPE path.
 - Removed the dead scalar i64 divmod branch, the divmod-only normalization
   block, and the old wide helper call sites.
+- `40b5829`: `cg_gen_i64_divmod_lv` pushed 24 B but only released 16 B after
+  `__divdi3`; a 100,000-iteration loop would exhaust the guest stack. Fixed
+  to 24 B and added loop, negative-divmod and packed signed-bit-field tests.
 
 ## Results
 
