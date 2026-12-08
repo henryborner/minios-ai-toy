@@ -800,6 +800,11 @@ TESTS = [
     # at +-0 instead of Inf * 0 = NaN (csinh/ccosh/csin/ccos).
     ("T_CXOVF.BIN", "M23:CXOVF:PASS",
      [("T_CX_OVERFLOW.C", load_test_source("T_CX_OVERFLOW.C"))], []),
+    # Assignment-semantics regression (Phase 0 of the assignment refactor):
+    # assignment expression values, side-effecting lvalues, bit-field/wide/
+    # complex/FP compound assignments, VLA and aggregate assignment.
+    ("T_ASSIGN.BIN", "ASSIGN:PASS",
+     [("T_ASSIGN.C", load_test_source("T_ASSIGN.C"))], []),
 ]
 
 

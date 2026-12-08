@@ -83,7 +83,8 @@ RHS = [
     ("b128", "((_BitInt(128))3wb)"),
     ("f", "2.5f"),
     ("d", "2.5"),
-    ("cx", "CMPLX(1.5, 2.0)"),
+    ("cx", "MC_CMPLX(1.5, 2.0)"),
+    ("cxf", "MC_CMPLXF(1.5f, 2.0f)"),
 ]
 
 OPS = ["=", "+=", "-=", "*=", "/=", "%="]
@@ -112,6 +113,8 @@ def gen_source() -> tuple[str, list[str]]:
         "#include <string.h>",
         "#include <stdint.h>",
         "#include <complex.h>",
+        "#define MC_CMPLX(x, y) __builtin_complex((double)(x), (double)(y))",
+        "#define MC_CMPLXF(x, y) __builtin_complex((float)(x), (float)(y))",
         "struct B32S { int f : 8; };",
         "struct B32U { unsigned int f : 8; };",
         "struct B64S { long long f : 40; };",
