@@ -5,7 +5,8 @@ the unified entry), `0bc9835` (32-bit scalar simple/trunc through CgLvRef),
 `e7c7817` (byte/short/`_Bool` direct-local parity), `f5833bc` (32-bit
 bit-field simple/compound through CgLvRef), `0b7d406` (64-bit bit-field
 simple/compound through CgLvRef), `ead74d1` (32-bit bit-field FP RHS),
-`5602b5c` (complex bit-field RHS), `0e3b69f` (64-bit bit-field FP RHS).
+`5602b5c` (complex bit-field RHS), `0e3b69f` (64-bit bit-field FP RHS),
+`7c1c363` (32-bit scalar/bit-field shifts).
 
 ## Landed
 
@@ -33,7 +34,9 @@ simple/compound through CgLvRef), `ead74d1` (32-bit bit-field FP RHS),
   push/pop `cg_cx_gen_bf_assign` body is gone.
 - `0e3b69f`: 64-bit bit-field FP RHS uses `cg_gen_bf_i64_fp_ref`; the
   duplicate FP block in `i64_gen_bf_assign` is deleted.
-- CC.BIN: 518,256 B (limit 520,192).
+- `7c1c363`: 32-bit scalar and bit-field `<<=`/`>>=` use the same
+  `CgLvRef` binop cores; 64-bit shifts keep `i64_binop_stack`.
+- CC.BIN: 518,304 B (limit 520,192).
 
 ## Gates
 
@@ -43,7 +46,8 @@ simple/compound through CgLvRef), `ead74d1` (32-bit bit-field FP RHS),
 
 ## Remaining Phase 3
 
-- 32/64-bit bit-field shift assignments through `CgLvRef`.
 - `char`/`short`/`_Bool` scalar simple/trunc (non-direct-local) and
-  pointer/VLA edge cases.
+  pointer/VLA edge cases; these still use the legacy `cg_gen_assign`.
 - FP LHS simple/compound remaining on `cg_fp_gen_assign` until Phase 4.
+- The legacy `cg_gen_assign`/`cg_gen_bf_assign32`/`i64_gen_bf_assign` bodies
+  are kept for those residual cases; delete them in Phase 6 after Phase 4/5.
