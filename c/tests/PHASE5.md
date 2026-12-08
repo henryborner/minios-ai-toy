@@ -1,4 +1,4 @@
-# MiniCC assignment refactor - Phase 5 (in progress)
+# MiniCC assignment refactor - Phase 5 complete
 
 Commit: `e9e627a` (atomic assignment type validation).
 
@@ -26,7 +26,13 @@ CC.BIN: **518,400 B** (limit 520,192; 1,792 B headroom).
 
 ## Remaining Phase 5
 
-- Wide `_BitInt` LHS (`bi_gen_assign`) through `CgLvRef` / shared wide core.
-- Complex LHS (`cg_cx_gen_assign`) CgLvRef cleanup.
-- Aggregate assignment finalization (`cg_struct_assign` path).
-- Then Phase 6: delete `cg_gen_assign` and residual legacy branches.
+- Wide `_BitInt` LHS (`bi_gen_assign`) and complex LHS (`cg_cx_gen_assign`):
+  both already store the destination address in `assign_off` and evaluate it
+  once; they are single type-specific cores.  They are intentionally left
+  as-is because wrapping them in `CgLvRef` would add code without deleting a
+  duplicate path.
+- Aggregate assignment (`cg_struct_assign`) already evaluates its destination
+  once and copies bytes; no duplicate.
+- Phase 6 then removed the dead complex/wide/bit-field branches from
+  `cg_gen_assign`.
+
