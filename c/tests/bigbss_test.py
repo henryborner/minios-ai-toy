@@ -109,6 +109,11 @@ def main() -> int:
         p, h = s.boot(test_img, serial, "MiniOS-bigbss")
         try:
             time.sleep(2.0)
+            h.type("metrics\n")
+            time.sleep(0.5)
+            before = s.parse_metrics(serial)
+            if before is None:
+                raise AssertionError("baseline metrics missing")
             h.type("BIGBSS10.BIN\n")
             deadline = time.time() + 20.0
             data = b""
@@ -131,12 +136,15 @@ def main() -> int:
             if b"HEAP96 PASS" not in data:
                 raise AssertionError(f"96 MiB heap probe failed: {data[-500:]!r}")
 
-            time.sleep(0.3)
+            time.sleep(1.0)
             h.type("metrics\n")
             time.sleep(0.5)
-            data = serial.read_bytes()
-            if b"[metrics]" not in data:
+            after = s.parse_metrics(serial)
+            if after is None:
                 raise AssertionError("probe exit did not return to the shell")
+            if before[0] != after[0]:
+                raise AssertionError(
+                    f"frame leak after probes: {before[0]} -> {after[0]}")
         finally:
             h.cmd("quit")
             try:

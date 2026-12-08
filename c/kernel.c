@@ -3841,6 +3841,55 @@ static int task_create(const char *name, const u8 *src, const u8 *end) {
     return slot;
 }
 
+/* Map image/BSS pages in 64-page contiguous batches.  A failed batch is
+ * halved down to one page, so fragmentation degrades instead of failing the
+ * whole load; teardown still frees page by page. */
+#define BIG_MAP_BATCH 64u
+static int map_alloc_pages(int slot, u32 va, u32 first_page, u32 count,
+                           const u8 *src, u32 image, int copy_image) {
+    u32 i = 0;
+    while (i < count) {
+        u32 req = count - i;
+        if (req > BIG_MAP_BATCH)
+            req = BIG_MAP_BATCH;
+        u32 got = 0;
+        u32 base = 0;
+        while (req > 0) {
+            base = frame_alloc_pages(req);
+            if (base) {
+                got = req;
+                break;
+            }
+            req >>= 1;
+        }
+        if (!base)
+            return 0;
+        frame_zero(base, got);
+        for (u32 j = 0; j < got; j++) {
+            u32 page = first_page + i + j;
+            u8 *dst = (u8 *)direct_ptr(base + j * 0x1000u);
+            if (copy_image) {
+                u32 off = page * 0x1000u;
+                if (off < image) {
+                    u32 n = image - off;
+                    if (n > 0x1000u)
+                        n = 0x1000u;
+                    for (u32 k = 0; k < n; k++)
+                        dst[k] = src[off + k];
+                }
+            }
+            if (!user_map_page(slot, va + (i + j) * 0x1000u,
+                               (u64)(base + j * 0x1000u), 0x007)) {
+                for (u32 k = j; k < got; k++)
+                    frame_free_pages64((u64)(base + k * 0x1000u), 1);
+                return 0;
+            }
+        }
+        i += got;
+    }
+    return 1;
+}
+
 /* Phase 2A: create a large Ring-3 task from an explicit image pointer.  `src`
  * points at the first loadable byte (the UMP1 image or the MEX1 payload), so
  * MEX1 can share the exact UMP1 mapping/sharing machinery. */
@@ -3966,35 +4015,15 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
     }
 
     /* Private image pages (and all pages when shared RO was disabled). */
-    for (u32 i = ro_pages; i < image_pages; i++) {
-        u64 phys = frame_alloc_any_pages(1);
-        if (!phys)
-            goto map_fail;
-        frame_zero64(phys, 1);
-        u8 *dst = (u8 *)direct_ptr((u32)phys);
-        u32 off = i * 0x1000u;
-        u32 n = image - off;
-        if (n > 0x1000u)
-            n = 0x1000u;
-        for (u32 j = 0; j < n; j++)
-            dst[j] = src[off + j];
-        if (!user_map_page(slot, BIG_USER_CODE + off, phys, 0x007)) {
-            frame_free_pages64(phys, 1);
-            goto map_fail;
-        }
-    }
+    if (!map_alloc_pages(slot, BIG_USER_CODE + ro_pages * 0x1000u, ro_pages,
+                         image_pages - ro_pages, src, image, 1))
+        goto map_fail;
 
     /* .bss is never staged: allocate zero pages directly in the task window. */
-    for (u32 i = image_pages; i < code_pages; i++) {
-        u64 phys = frame_alloc_any_pages(1);
-        if (!phys)
-            goto map_fail;
-        frame_zero64(phys, 1);
-        if (!user_map_page(slot, BIG_USER_CODE + i * 0x1000u, phys, 0x007)) {
-            frame_free_pages64(phys, 1);
-            goto map_fail;
-        }
-    }
+    if (!map_alloc_pages(slot, BIG_USER_CODE + image_pages * 0x1000u,
+                         image_pages, code_pages - image_pages,
+                         (const u8 *)0, 0, 0))
+        goto map_fail;
 
     for (u32 i = 0; i < BIG_STACK_PAGES; i++) {
         u64 sp = frame_alloc_any_pages(1);
@@ -4028,8 +4057,12 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
     frame[8] = BIG_USER_CODE + entry;
     frame[9] = 0x1B;
     frame[10] = 0x202;
-    frame[11] = BIG_USER_STACK + BIG_STACK_PAGES * 0x1000;
+    /* ESP points one past the last mapped stack byte; rt_start reads argc at
+     * [esp].  Put an explicit argc=0 four bytes below the top so no-argument
+     * launches do not fault on an unmapped page. */
+    frame[11] = BIG_USER_STACK + BIG_STACK_PAGES * 0x1000 - 4;
     frame[12] = 0x23;
+    (void)user_write_u32(slot, frame[11], 0);
 
     task_init_kernel_context(slot, frame);
     tasks[slot].kstack_top = top;
@@ -8299,6 +8332,39 @@ static inline void brk_invlpg(u32 va) {
     __asm__ __volatile__("invlpg (%0)" : : "r"(va) : "memory");
 }
 
+#define HEAP_MAP_BATCH 64u
+static u32 map_heap_pages(int slot, u32 va, u32 count) {
+    u32 mapped = 0;
+    while (mapped < count) {
+        u32 req = count - mapped;
+        if (req > HEAP_MAP_BATCH)
+            req = HEAP_MAP_BATCH;
+        u64 base = 0;
+        u32 got = 0;
+        while (req > 0) {
+            base = frame_alloc_any_pages(req);
+            if (base) {
+                got = req;
+                break;
+            }
+            req >>= 1;
+        }
+        if (!base)
+            return mapped;
+        frame_zero64(base, got);
+        for (u32 j = 0; j < got; j++) {
+            if (!user_map_page(slot, va + (mapped + j) * 0x1000u,
+                               base + (u64)j * 0x1000u, 0x007)) {
+                for (u32 k = j; k < got; k++)
+                    frame_free_pages64(base + (u64)k * 0x1000u, 1);
+                return mapped + j;
+            }
+        }
+        mapped += got;
+    }
+    return mapped;
+}
+
 static u32 task_brk(u32 addr) {
     if (current_task < 0 || current_task >= task_cap)
         return 0xFFFFFFFFu;
@@ -8323,23 +8389,19 @@ static u32 task_brk(u32 addr) {
         return HEAP_VIRT_BASE + pages * 0x1000u;
     }
 
-    for (u32 i = old_pages; i < pages; i++) {
-        u64 phys = frame_alloc_any_pages(1);
-        if (!phys || !user_map_page(current_task, HEAP_VIRT_BASE + i * 0x1000u,
-                                    phys, 0x007)) {
-            if (phys)
-                frame_free_pages64(phys, 1);
-            for (u32 j = old_pages; j < i; j++) {
-                u32 va = HEAP_VIRT_BASE + j * 0x1000u;
-                u64 p = user_unmap_page(current_task, va);
-                if (p)
-                    frame_free_pages64(p, 1);
-                user_maybe_free_table(current_task, va);
-            }
-            tasks[current_task].heap_pages = old_pages;
-            return 0xFFFFFFFFu;
+    u32 added = map_heap_pages(current_task,
+                               HEAP_VIRT_BASE + old_pages * 0x1000u,
+                               pages - old_pages);
+    if (added != pages - old_pages) {
+        for (u32 j = old_pages; j < old_pages + added; j++) {
+            u32 va = HEAP_VIRT_BASE + j * 0x1000u;
+            u64 p = user_unmap_page(current_task, va);
+            if (p)
+                frame_free_pages64(p, 1);
+            user_maybe_free_table(current_task, va);
         }
-        frame_zero64(phys, 1);
+        tasks[current_task].heap_pages = old_pages;
+        return 0xFFFFFFFFu;
     }
     tasks[current_task].heap_pages = pages;
     tasks[current_task].heap_phys = 0;
