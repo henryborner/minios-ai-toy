@@ -223,6 +223,15 @@ int main(void)
         CHECK(w == ((_BitInt(65))1wb << 40), 82);
     }
 
+    /* _BitInt(33..64) assignment-expression result normalization */
+    {
+        _BitInt(40) b = 0;
+        long long r = (b = -1);
+        CHECK(r == -1 && b == -1, 83);
+        r = (b = 123);
+        CHECK(r == 123 && b == 123, 84);
+    }
+
     /* VLA side-effecting index */
     {
         int n = 4;
