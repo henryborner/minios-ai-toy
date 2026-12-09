@@ -162,6 +162,8 @@ struct canvas_state {
     u8  closed;        /* open=0 and waiting for refs to hit zero */
     u8  close_pending;  /* WM asked; app decides when to destroy/hide */
     u8  modal_saved;    /* hidden modal restores its modal bit on show */
+    u8  deferred_close; /* owner exit: task0 finishes hide/focus/wake */
+    u8  reaping;        /* task0 is freeing this slot's buffers */
     u8  type;          /* GUI_WIN_* kind */
     u32 key_bits[8];   /* keys currently delivered down to this canvas */
     int fs_active;     /* window is currently expanded to the whole screen */
@@ -1186,6 +1188,8 @@ static void canvas_free_bufs(int slot) {
 
 static u32 gui_irq_save(void);
 static void gui_irq_restore(u32 flags);
+static void gui_lock(void);
+static void gui_unlock(void);
 
 /* Release one compositor/draw borrow.  When the last borrow goes away after
  * close, the buffers are safe to free. */
@@ -1203,9 +1207,24 @@ static void canvas_put(int slot) {
  * 0 context, never in IRQ context. */
 void gui_reap_canvases(void) {
     for (int i = 0; i < canvas_live; i++) {
+        if (canvases[i].deferred_close && canvases[i].open)
+            canvas_close_slot(i, 0);
+    }
+    for (int i = 0; i < canvas_live; i++) {
         struct canvas_state *cs = &canvases[i];
-        if (!cs->open && cs->refs == 0 && (cs->buf || cs->back))
-            canvas_free_bufs(i);
+        if (cs->open || cs->refs != 0 || (!cs->buf && !cs->back))
+            continue;
+        gui_lock();
+        if (cs->reaping || cs->open || cs->refs != 0) {
+            gui_unlock();
+            continue;
+        }
+        cs->reaping = 1;
+        gui_unlock();
+        canvas_free_bufs(i);
+        gui_lock();
+        cs->reaping = 0;
+        gui_unlock();
     }
 }
 
@@ -1294,7 +1313,7 @@ static int __attribute__((unused)) canvas_first_window(void) {
 static int canvas_alloc_slot(void) {
     for (int i = 0; i < canvas_live; i++) {
         if (!canvases[i].open && canvases[i].owner_pid == 0 &&
-            canvases[i].refs == 0) {
+            canvases[i].refs == 0 && !canvases[i].reaping) {
             /* Reuse a closed slot: release any buffers still held, then clear
              * all per-window state so a new handle cannot inherit stale
              * focus/capture/queue data. */
@@ -3641,9 +3660,14 @@ static void draw_fullscreen_canvas_rect(struct rect r) {
     if (slot < 0)
         return;
     struct canvas_state *cs = &canvases[slot];
+    u32 borrow = gui_irq_save();
+    cs->refs++;
+    gui_irq_restore(borrow);
     int ox, oy, scale;
-    if (!canvas_fullscreen_geom(cs, &ox, &oy, &scale))
+    if (!canvas_fullscreen_geom(cs, &ox, &oy, &scale)) {
+        canvas_put(slot);
         return;
+    }
 
     int ix0 = ox;
     int iy0 = oy;
@@ -3668,15 +3692,19 @@ static void draw_fullscreen_canvas_rect(struct rect r) {
         if (rx0 < r.x1)
             fs_black_rect(rx0, vy0, r.x1 - rx0, vy1 - vy0);
     }
-    if (!cs->buf)
+    if (!cs->buf) {
+        canvas_put(slot);
         return;
+    }
 
     int x0 = (r.x0 > ix0) ? r.x0 : ix0;
     int y0 = (r.y0 > iy0) ? r.y0 : iy0;
     int x1 = (r.x1 < ix1) ? r.x1 : ix1;
     int y1 = (r.y1 < iy1) ? r.y1 : iy1;
-    if (x0 >= x1 || y0 >= y1)
+    if (x0 >= x1 || y0 >= y1) {
+        canvas_put(slot);
         return;
+    }
 
     /* One division per source row, none per pixel.  Each source row is
      * expanded once and copied scale-1 times instead of re-expanding it. */
@@ -3714,6 +3742,7 @@ static void draw_fullscreen_canvas_rect(struct rect r) {
                     row[dx] = first[dx];
             }
         }
+        canvas_put(slot);
         return;
     }
 
@@ -3741,6 +3770,7 @@ static void draw_fullscreen_canvas_rect(struct rect r) {
                 row[dx] = first[dx];
         }
     }
+    canvas_put(slot);
 }
 
 static void draw_menu(void) {
@@ -5002,6 +5032,7 @@ static void canvas_close_slot(int slot, int notify) {
     cs->closed = 1;
     cs->close_pending = 0;
     cs->modal_saved = 0;
+    cs->deferred_close = 0;
     u32 self = cs->handle;
     u32 owner = cs->owner_pid;
     if (self) {
@@ -5032,12 +5063,16 @@ static void canvas_close_slot(int slot, int notify) {
 }
 
 void gui_canvas_release_owner(u32 pid) {
+    /* IRQ-safe part: only mark ownership gone.  The hide/focus/wake/console
+     * work is finished by gui_reap_canvases() in task 0. */
+    gui_lock();
     for (int i = 0; i < canvas_live; i++) {
         if (!canvases[i].open || canvases[i].owner_pid != pid)
             continue;
-        canvas_close_slot(i, 0);
+        canvases[i].deferred_close = 1;
+        canvases[i].owner_pid = 0;
     }
-    canvas_active = &canvases[0];
+    gui_unlock();
 }
 
 void gui_canvas_close(void) {

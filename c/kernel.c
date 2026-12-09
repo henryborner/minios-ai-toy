@@ -4608,6 +4608,23 @@ static void task_release_io_owners(u32 pid) {
     sb16_release_owner(pid);
 }
 
+static u8 console_prompt_pending[8];
+
+static void request_console_prompt(int cid) {
+    if (cid >= 0 && cid < 8)
+        console_prompt_pending[cid] = 1;
+}
+
+static void flush_console_prompts(void) {
+    extern void gui_prompt_console(int cid);
+    for (int i = 0; i < 8; i++) {
+        if (!console_prompt_pending[i])
+            continue;
+        console_prompt_pending[i] = 0;
+        gui_prompt_console(i);
+    }
+}
+
 static void task_exit(u32 status) {
     int me = current_task;
     int cid = tasks[me].console_id;
@@ -4621,13 +4638,12 @@ static void task_exit(u32 status) {
     wake_parent(me);
     /* The current kernel stack must stay mapped until we switch away. */
     set_cr3((u32)sched_safe_pdpt);
-    extern void gui_prompt_console(int cid);
     extern void gui_canvas_release_owner(u32 pid);
     tasks[me].canvas_handle = 0;
     tasks[me].modal_depth = 0;
     gui_canvas_release_owner(tasks[me].pid);
     if (cid >= 0 && !console_has_live_task(cid))
-        gui_prompt_console(cid);
+        request_console_prompt(cid);
     if (me != 0) {
         for (;;) {
             int next = (tasks[0].state == TASK_READY) ? 0 : next_ready();
@@ -5158,10 +5174,9 @@ int task_kill_pid(u32 pid) {
         wake_parent(target);
     }
     extern void gui_canvas_release_owner(u32 pid);
-    extern void gui_prompt_console(int cid);
     gui_canvas_release_owner(tpid);
     if (!console_has_live_task(cid))
-        gui_prompt_console(cid);
+        request_console_prompt(cid);
     return 1;
 }
 
@@ -10200,6 +10215,7 @@ void kmain(void) {
         int event = 0;
         task_reap_done();
         gui_reap_canvases();
+        flush_console_prompts();
         gui_shell_poll();
         kernel_keyboard_led_poll();
         if (kernel_net_trylock()) {
