@@ -1,116 +1,174 @@
-# stage-3 自举容量设计（XF-BOOTSTRAP-002，v1 草案）
+# stage-3 自举容量设计（v2）
 
-状态：**设计草案，未实现**。Phase 0 的可行性 spike 通过后再冻结。
+状态：**设计草案（v2），未实现**。Phase 0 spike 通过后冻结。
+
+---
+
+## 0. 相对 v1 的变化
+
+v1 只比较了"压缩 / 换编译器 / 借 SAVEFS 区"，默认测试载荷必须塞进 MiniFS。
+v2 引入**零售盘原则**，把"第二块 FAT32 数据盘"列为首选方案，压缩降为 fallback。
 
 ---
 
 ## 1. 结论先行
 
-stage-3 fixed point 需要 **1,279,488 B** MiniFS，超出 1,011,712 B 区域
-**267,776 B**。逐项拆下来，**唯一足够大的杠杆是把 851,638 B 的拍平源码压缩**
-（raw deflate 实测 4.91×，只剩 **171,077 B**），其余方案单独都不够：
-
-- 换用镜像自带的压缩编译器：省 73,753 B；
-- 占用 SAVEFS 区域（仅测试镜像）：省 133,120 B；
-- 两者相加仍差 60,903 B。
-
-所以目标是**压缩源码 + guest 侧解压到 RAMFS**，预计 FS 降到约 607 KB，余量
-约 400 KB。前提是 Phase 0 验证"用户态能写 RAMFS 且 `cc` 能从 RAMFS 读源码"。
+1. **出货软盘是零售产品**：`MiniOS-C.img` 必须保持 1,474,560 B 且内容就是产品
+   本身，任何测试专用文件都不进 MiniFS。
+2. stage-3 改为**软盘 + 第二块 FAT32 数据盘**：源码、头文件、运行时 blob 全部放在
+   40 MB 数据盘上，内核启动时自动挂成 `D:`，`cc` 直接读 `D:/S01.C`。
+3. 出货镜像**逐字节不变**，不需要压缩、不需要 guest 侧解压工具、不碰 RAMFS。
+4. 若 Phase 0 发现 `cc` 读不了 `D:` 路径，再回退到 v1 的压缩方案。
 
 ---
 
-## 2. 现状（实测，2026-12-09）
+## 2. 零售盘原则
+
+**约束**：`MiniOS-C.img` 是交付物。测试可以读它、可以拿它当启动盘，但不得往它的
+MiniFS 里塞测试文件。
+
+**理由**：
+
+- 出货验证与测试解耦：改测试不再改产品镜像，产品镜像的大小/内容不再被测试需求
+  反向绑架；
+- MiniFS 预算只服务产品：`build_c.py` 的 128-sector 红线就是产品自己的余量；
+- 出问题时边界清晰：镜像里出现的东西，一定是产品。
+
+**现状偏差（登记，不在本设计范围内）**：`minicc_test.py` 仍会把 `T_*.BIN` 注入
+MiniFS 再启动。它可以工作（有 `keep`/`projected()` 保护），但同样违反零售盘原则；
+后续可以迁到数据盘，作为独立工作项。
+
+---
+
+## 3. 现状与数据（v1 实测，保留）
 
 stage-3 的 floppy 文件集（`bootstrap_stage3_test.py:assemble_floppy`）：
 
 | 项 | 字节 |
 |---|---|
 | S01–S13 拍平源码 | **851,638** |
-| 3 个头文件（MINICC.H / CODEGEN_X86.H / CG_INTERNAL.H） | 18,158 |
+| 3 个头文件 | 18,158 |
 | RT_BLOB.BIN | 55,996 |
 | RT_SLIM.BIN | 11,552 |
 | RT_EMBED.H | 21,256 |
 | CC2.UMPZ（stage-2 编译器） | 299,699 |
 | SHELL.MEX | 26,690 |
 | HELLO.C + SHA256.C | 7,205 |
-| 目录 + 扇区对齐 | ≈5,452 |
-| **合计** | **1,279,488** |
+| 目录 + 对齐 | ≈5,452 |
+| **合计** | **1,279,488**（超 1,011,712 区域 267,776） |
 
-数据大头是源码（66%），其中 S02 198,918、S12 167,247、S07 101,008、
-S01 94,034、S13 79,177。
+压缩口径（v1 实测，fallback 用）：13 个源码 raw deflate 后 **171,077 B（4.91×）**。
 
-## 3. 压缩能省多少（实测）
+---
 
-用 `zlib.compressobj(9, DEFLATED, -15)`（与 UMPZ 的 payload 完全同格式）逐个压缩：
+## 4. 方案对比（v2）
 
-| 组 | 原始 | deflate | 压缩比 |
-|---|---|---|---|
-| 13 个源码 | 839,188 | **171,077** | 4.91× |
-| 3 个头文件 | 39,414 | 9,894 | 3.98× |
-| RT_BLOB + RT_SLIM | 67,548 | 36,803 | 1.84× |
-
-只压源码：FS 从 1,279,488 降到约 **598,927 B**，余量约 413 KB。加上 3 个头文件
-一起压：约 569 KB，余量约 440 KB。
-
-## 4. 方案对比
-
-| 方案 | 做法 | 省 | 成本/风险 | 判断 |
+| 方案 | 做法 | 需要新写 | 风险 | 判断 |
 |---|---|---|---|---|
-| **A 源码压缩 + guest 解压** | 盘上存 `S01.C` 等 UMPZ 文件；启动后由一个小工具解压到 RAMFS；`cc` 从 RAMFS 编译 | **680,561**（仅源码） | 中：需要 user-space inflate + RAMFS 写入；新工具约 5–10 KB | **推荐** |
-| B 换自带编译器 | 用镜像里已压缩的 CC.MEX（225,946）替代 CC2.UMPZ（299,699） | 73,753 | 低，但削弱"用刚构建的 stage-2 编译"这一测试语义 | 只作补充 |
-| C 借 SAVEFS 区 | 仅测试镜像把文件放到 LBA 2560..2819 | 133,120 | 中：依赖内核不校验上界；与 SaveFS 语义冲突 | 只作补充 |
-| D 裁剪 fixed point 源集 | 少编几个 TU / 关特性 | 不定 | 高：改变测试含义 | 不做 |
-| E 拆两次启动 | 分阶段编译并持久化 | — | 高：MiniCC 没有分离编译，RAMFS 掉电即失 | 不可行 |
+| **F FAT32 数据盘** | 40 MB FAT32 镜像装源码等；`-drive if=ide`；内核 boot 自动挂 `D:`；`cc D:/S01.C ...` | 测试 harness：复用现成 FAT32 镜像构造器 + `GuestSession` 加一个 `drives` 参数 | 低：FAT32 读写已有 `fat32_test.py` 覆盖；待验证 `cc` 的盘符路径 | **首选** |
+| A 源码压缩 + RAMFS 解压 | UMPZ 存源码，guest 解压到 RAMFS | guest inflate 工具（复用 `c/umpz.c`）+ RAMFS 写入 | 中：端口、16 文件上限 | fallback |
+| B 换自带编译器 | 用镜像 CC.MEX 替 CC2.UMPZ | 无 | 低，但省 73,753 不够 | 仅补充 |
+| C 借 SAVEFS 区 | 测试镜像越界用 2560..2819 | 无 | 与 SaveFS 语义冲突，省 133,120 不够 | 不做 |
+| D 裁源集 | 少编 TU | — | 改变测试语义 | 不做 |
+| E 拆两次启动 | 分阶段编译 | — | MiniCC 无分离编译 | 不可行 |
 
-A 单独就够，所以 B/C/D/E 都不启用；设计上保留 B 作为"A 落地前的临时降级"。
+F 的关键事实（已核对代码）：
 
-## 5. 方案 A 的实现轮廓
+- `fat32_test.py` 有纯 Python 的 `create_seeded_fat32_disk()`，40 MB、MBR 分区、
+  可预置文件；FAT32 要求 ≥65525 簇，spc=1 时 40 MB 即可；
+- `fat32_test.py` 的 QEMU 参数是 `-drive file=...,if=ide,format=raw`，可直接照抄；
+- 内核在 boot 时 `blk_init()` 枚举块设备并逐个 `fat32_mount_at()`，挂成 `D:`、
+  `E:`…（`c/kernel.c:9995-10009`），不需要测试触发；
+- `rt_stdio.c` 的路径规范化保留 `D:/...` 大写盘符，`fopen("D:/S01.C")` 走内核 VFS；
+- 执行路径也支持盘符（`stage_module_for_spawn` 的 `is_hd_path` 分支），必要时可以
+  `exec D:/CC2.BIN`。
 
-1. **宿主侧**：`assemble_floppy` 把 13 个 `S*.C` 用 `zlib` raw deflate 包成 UMPZ
-   （复用 `c/build_c.py` 的容器格式：magic + orig/comp/adler32），文件名不变。
-2. **guest 侧**：新增 `UNPACK.BIN`（用 MiniCC 编译，链接 rt）：
-   - 遍历固定名单，`fopen` 读 UMPZ，解压到 `malloc` 缓冲；
-   - 以 `O_CREAT|O_WRONLY` 写到 `C:`（RAMFS），文件名不变；
-   - inflate 逻辑复用 `c/umpz.c` 的 `umpz_maybe_inflate()`（11.8 KB C，MIT，
-     无第三方代码），必要时裁掉 kernel 依赖。
-3. **测试流程**：shell 先跑 `UNPACK.BIN`，再执行原来的
-   `cc S01.C ... S13.C -o CC3.BIN`；因为 16 个文件（13 源 + 3 头）都在 RAMFS 的
-   同一目录，引用式 include 仍然成立。
-4. **校验不变**：CC3 的 SHA-256 必须等于宿主侧记录的 CC2 哈希。
+---
 
-预计新 FS：569–607 KB，余量 400 KB 以上；`UNPACK.BIN` 本身 5–10 KB 可忽略。
+## 5. 方案 F 细节
 
-## 6. Phase 0 spike（冻结前必须先做）
+### 5.1 宿主侧
 
-只验证三件事，不写正式代码：
+- 用 `create_seeded_fat32_disk()`（抽到共享模块或直接 import）造 40 MB、spc=1 的
+  数据盘，预置：
+  - `S01.C`…`S13.C`（当前拍平/去注释后的字节，保持不变）；
+  - `MINICC.H` / `CODEGEN_X86.H` / `CG_INTERNAL.H`；
+  - `RT_BLOB.BIN` / `RT_SLIM.BIN` / `RT_EMBED.H`；
+  - `HELLO.C` / `SHA256.C`；
+  - 视 Phase 0 结果决定是否放 `CC2.BIN`（若零售 `CC.BIN` 与 CC2 同哈希则不放）。
+- 软盘侧：直接使用 `MiniOS-C.img`（`build_c.py` 的产物），**不注入任何文件**。
 
-1. 用户态程序能否在 `C:` 上 `O_CREAT` 创建文件并回读（RAMFS 写入路径是否对
-   普通程序开放，还是只有 shell 内建）；
-2. RAMFS 能否同时容纳 16 个文件、约 860 KB 数据（内核 RAMFS 条目上限是否就是
-   SAVEFS 的 16 个）；
-3. `cc` 以 `C:/` 为 cwd 时，能否从 RAMFS 读到 `S01.C` 与 `MINICC.H`（include
-   搜索路径是否只看 cwd）。
+### 5.2 QEMU
 
-任何一条不成立，就退回到"压缩 + B/C 组合"或单独立项重新设计。
+`GuestSession` 增加可选参数，追加：
+
+```
+-drive file=<stage3_data.img>,if=ide,format=raw
+```
+
+与 `fat32_test.py:635-636` 完全一致。
+
+### 5.3 guest 侧
+
+- 启动后 `D:` 已挂载；编译命令改为：
+
+```
+cc D:/S01.C D:/S02.C ... D:/S13.C -o D:/CC3.BIN
+```
+
+- 引用式 include 全部在 `D:/` 同目录，保持原有解析语义；
+- 编译产物写回 `D:/CC3.BIN`（FAT32 写入路径已被 `fat32_test` 覆盖）。
+
+### 5.4 校验
+
+- 优先：guest 里编译 `D:/SHA256.C` 为 `D:/HASH.BIN`，对 `D:/CC3.BIN` 求哈希并打印，
+  宿主与记录的 CC2 哈希比对（链路与现在一致）；
+- 备选：冷关机后宿主用纯 Python FAT32 读取器从镜像里取出 `CC3.BIN` 再算哈希。
+
+### 5.5 保真
+
+测试验证的是"零售盘 + 数据盘"这个组合，而不是"为了测试改造过的盘"——这正好符合
+零售盘原则。
+
+---
+
+## 6. Phase 0 spike（冻结前必须做）
+
+不写正式代码，只验证四条：
+
+1. **编译器等价性**：`sha256(CC2.BIN) == sha256(MiniOS-C.img 里的 CC.BIN)`？
+   若相等，数据盘连编译器都不用带，直接用零售盘里的 `cc`；不等则把 `CC2.BIN`
+   放数据盘并确认 `exec D:/CC2.BIN` 或等价入口可用。
+2. **盘符路径**：`cc D:/S01.C -o D:/X.BIN` 能否编译（含 `#include "MINICC.H"`
+   从同目录解析）。
+3. **自动挂载**：零售镜像 + 数据盘启动后，`D:` 在 `hdinfo`/`df` 里可见。
+4. **写回**：guest 能写 `D:/CC3.BIN`，宿主能读回或哈希一致。
+
+任何一条不成立：退回方案 A（压缩），或针对失败点补设计。
+
+---
 
 ## 7. 验收标准
 
-- `python c/tests/bootstrap_stage3_test.py` PASS，且打印的 MiniFS 用量
-  < 1,011,712 B（目标 ≤ 700 KB，留出后续增长）；
-- CC3 哈希与宿主 CC2 一致；
-- 不改变 kernel/布局常量，不影响普通镜像（`build_c.py` 仍 1,474,560 B）；
-- `--test-frontend`、host corpus、smoke 不变。
+- `python c/tests/bootstrap_stage3_test.py` PASS；
+- 启动用的软盘与 `build_c.py` 产出的 `MiniOS-C.img` **逐字节相同**；
+- 镜像仍是 1,474,560 B，MiniFS 用量不变（688,128 B）；
+- 不新增 guest 工具、不改 kernel、不改布局常量；
+- `--test-frontend`、host corpus、smoke 不受影响。
 
 ## 8. 风险
 
-- **RAMFS 写入受限于内核条目表**：16 个文件正好卡在 SaveFS 上限，若 RAMFS 更小
-  则要改设计（例如只解压源码、头文件用绝对路径）。
-- **解压缓冲**：最大源 199 KB，`malloc` 足够，但要确认 rt 堆在 guest 里可用。
-- **工具体积**：inflate 移入用户态可能因为 rt 依赖增多而变大；5–10 KB 量级可接受。
-- **测试语义**：压缩只改变"文件如何上盘"，编译输入字节不变，fixed point 语义不动。
+- **`cc` 的路径处理**：编译器自己的文件名处理可能只认 `C:/` 或裸名；spike 第 2 条
+  专门验证，失败则改用 `exec D:/CC2.BIN` + 相对路径（cwd 切到 `D:/`）。
+- **FAT32 驱动依赖**：数据盘走 ATA/IDE，SSD 场景不涉及；`fat32_test`/`ahci_test`
+  已覆盖读写。
+- **40 MB 镜像构建时间**：纯 Python 写 40 MB 稀疏文件很快，可接受；若嫌大，可用
+  spc=8 的更大簇，但镜像需 ~270 MB（不划算），保持 40 MB。
+- **零售盘里没有测试钩子**：这正是目标，不是风险。
 
 ## 9. 决策（待冻结）
 
-1. 采用方案 A（源码 UMPZ + guest 解压到 RAMFS）。
-2. B/C/D/E 不启用，B 仅作为 A 落地前的临时降级选项。
-3. Phase 0 spike 通过后才进入实现；spike 失败则回到本文件改设计。
+1. 采用**方案 F（FAT32 数据盘）**为首选，方案 A（压缩）为 fallback。
+2. 出货镜像零改动；测试不得向 MiniFS 注入任何文件。
+3. Phase 0 四条全部通过才进入实现。
+4. `minicc_test` 的 `T_*.BIN` 注入迁到数据盘，登记为后续独立工作项，不阻塞本设计。
