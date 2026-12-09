@@ -18,6 +18,7 @@
 > - 已补：`UiApp` owner close 递归销毁子窗口并回退 focus；FileDialog 在扫描期间保持 dirty 直到完成。
 > - 已补：**TreeView / Toast / PropertyGrid**（`sdk/include/ui_widgets_extra.h`）；`WDEMO.MEX` 跑通树、属性表、Toast。
 > - 已补：**嵌套 modal**（`struct task.modal_stack[4]`，创建 push、destroy/hide pop，焦点始终回栈顶）；owner close 在 `UiApp` 层递归销毁子窗口，并由 `on_close` 决定是否放行。
+> - 已补：Notepad 的 `Properties` 工具窗与 **真正的 Find/Replace modal 窗口**；Ctrl+F / Ctrl+H 打开，主编辑区被阻塞，键盘输入进入 Find 文本框。
 > - 尚未实现：`gui_lock` 对全部窗口表写入的覆盖、TreeView 懒加载/滚动条细节、自动化 [x]/modal 点击回归。字体仍按 Phase F 延后。
 
 ---
