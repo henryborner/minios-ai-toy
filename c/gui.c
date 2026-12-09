@@ -4652,7 +4652,9 @@ u32 gui_win_open(const char *title, int w, int h, u32 flags, u32 parent) {
     if (flags & GUI_CANVAS_DESKTOP)
         return 0; /* only the kernel desktop canvas may use this bit */
     if (flags & (GUI_WIN_TOOL | GUI_WIN_MODAL | GUI_WIN_DIALOG | GUI_WIN_POPUP)) {
-        if (parent == 0u)
+        /* A legacy owner has no handle, so allow a parentless tool window.
+         * Modal/dialog still require a real owner. */
+        if (parent == 0u && !(flags & GUI_WIN_TOOL))
             return 0;
     }
     if (parent) {

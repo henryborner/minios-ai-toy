@@ -19,6 +19,7 @@
 #include <string.h>
 #include <minios.h>
 #include <ui_kit.h>
+#include <ui_app.h>
 
 #define MAX_LINES  384
 #define LINE_CAP   160
@@ -73,6 +74,9 @@ static int g_auto_indent = 1;
 static int g_syntax = 1;
 static char g_status[256] = "Ready";
 static int g_truncated = 0;
+static minios_win_t g_props_win;
+static UiCtx g_props_ui;
+static int g_props_dirty;
 
 #define UNDO_MAX 16
 #define UNDO_MEM_CAP (256 * 1024)
@@ -1482,6 +1486,31 @@ static void handle_editor_key(UiCtx *u, int k, int vis_rows, int vis_cols) {
     }
 }
 
+static void draw_props_window(void) {
+    if (!g_props_win)
+        return;
+    (void)minios_canvas_bind(g_props_win);
+    ui_ctx_begin_frame(&g_props_ui);
+    minios_canvas_clear(ui_bg());
+    ui_text_clip(8, 8, "Properties", g_props_ui.w - 16, ui_pri());
+    char buf[64];
+    snprintf(buf, sizeof(buf), "File: %s", g_name);
+    ui_text_clip(8, 28, buf, g_props_ui.w - 16, ui_sec());
+    snprintf(buf, sizeof(buf), "Line %d, Col %d", g_row + 1, g_col + 1);
+    ui_text_clip(8, 46, buf, g_props_ui.w - 16, ui_pri());
+    snprintf(buf, sizeof(buf), "Lines: %d", g_nlines);
+    ui_text_clip(8, 64, buf, g_props_ui.w - 16, ui_sec());
+    snprintf(buf, sizeof(buf), "Modified: %s", g_mod ? "yes" : "no");
+    ui_text_clip(8, 82, buf, g_props_ui.w - 16, g_mod ? UI_COL_WARN : ui_sec());
+    snprintf(buf, sizeof(buf), "Syntax: %s", g_syntax ? "on" : "off");
+    ui_text_clip(8, 100, buf, g_props_ui.w - 16, ui_sec());
+    snprintf(buf, sizeof(buf), "Line numbers: %s", g_show_ln ? "on" : "off");
+    ui_text_clip(8, 118, buf, g_props_ui.w - 16, ui_sec());
+    ui_ctx_end_frame(&g_props_ui);
+    g_props_dirty = 0;
+    (void)minios_canvas_bind(0);
+}
+
 int main(int argc, char **argv) {
     const char *init_path = (argc >= 2 && argv[1][0]) ? argv[1] : "NOTES.TXT";
     load_file(init_path);
@@ -1492,6 +1521,14 @@ int main(int argc, char **argv) {
     minios_canvas_batch(1);
     minios_canvas_capture(1);
 
+    g_props_win = minios_win_create("Properties", 240, 180,
+                                    MINIOS_WIN_TOOL, 0);
+    if (g_props_win) {
+        ui_ctx_init_win(&g_props_ui, g_props_win);
+        g_props_dirty = 1;
+    }
+    (void)minios_canvas_bind(0);
+
     UiCtx ui;
     ui_ctx_init(&ui);
     int last_theme = minios_get_theme();
@@ -1499,8 +1536,24 @@ int main(int argc, char **argv) {
 
     while (!ui.closed) {
         struct minios_canvas_event ev;
+        (void)minios_canvas_bind(0);
+        if (g_props_win) {
+            struct minios_canvas_event pev;
+            while (minios_win_event(g_props_win, &pev) > 0) {
+                if (pev.closed || pev.type == MINIOS_EV_CLOSE) {
+                    minios_win_destroy(g_props_win);
+                    g_props_win = 0;
+                    break;
+                }
+                ui_ctx_event(&g_props_ui, &pev);
+                g_props_dirty = 1;
+            }
+            (void)minios_canvas_bind(0);
+        }
         while (minios_canvas_event(&ev) > 0)
             ui_ctx_event(&ui, &ev);
+        if (g_props_win && ui.dirty)
+            g_props_dirty = 1;
 
         int tnow = minios_get_theme();
         if (tnow != last_theme) {
@@ -1508,10 +1561,15 @@ int main(int argc, char **argv) {
             ui.dirty = 1;
         }
 
-        if (!ui.dirty) {
-            (void)minios_canvas_wait(250u);
+        if (!ui.dirty && !g_props_dirty) {
+            if (g_props_win)
+                minios_sleep_ms(30);
+            else
+                (void)minios_canvas_wait(250u);
             continue;
         }
+        if (g_props_win && g_props_dirty)
+            draw_props_window();
 
         if (ui.close_requested)
             request_action(&ui, PEND_EXIT);
@@ -2057,6 +2115,11 @@ int main(int argc, char **argv) {
     }
 
     ed_undo_clear();
+    if (g_props_win) {
+        minios_win_destroy(g_props_win);
+        g_props_win = 0;
+    }
+    (void)minios_canvas_bind(0);
     minios_canvas_capture(0);
     minios_canvas_batch(0);
     minios_canvas_close();
