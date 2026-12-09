@@ -289,7 +289,7 @@ Refresh with `python tools/codemap.py map`.
 - `L879:struct parsed_hid` | `L887:xhci_enumerate_port()` | `L1260:xhci_probe_controller()` | `L1419:xhci_init()` | `L1434:xhci_active()`
 - `L1441:xhci_poll()`
 
-## `sdk/include/assert.h` (30 lines)
+## `sdk/include/assert.h` (34 lines)
 - (no top-level definitions parsed)
 
 ## `sdk/include/complex.h` (120 lines)
@@ -310,7 +310,7 @@ Refresh with `python tools/codemap.py map`.
 ## `sdk/include/float.h` (77 lines)
 - (no top-level definitions parsed)
 
-## `sdk/include/inttypes.h` (261 lines)
+## `sdk/include/inttypes.h` (265 lines)
 - (no top-level definitions parsed)
 
 ## `sdk/include/iso646.h` (24 lines)
@@ -319,11 +319,11 @@ Refresh with `python tools/codemap.py map`.
 ## `sdk/include/limits.h` (54 lines)
 - (no top-level definitions parsed)
 
-## `sdk/include/locale.h` (64 lines)
-- `L30:struct lconv`
+## `sdk/include/locale.h` (68 lines)
+- `L34:struct lconv`
 
-## `sdk/include/math.h` (225 lines)
-- `L215:lrintl()` | `L217:lroundl()`
+## `sdk/include/math.h` (229 lines)
+- `L219:lrintl()` | `L221:lroundl()`
 
 ## `sdk/include/minios.h` (458 lines)
 - `L108:struct minios_stat` | `L116:struct minios_diskinfo` | `L136:struct minios_dirent` | `L145:struct minios_sysinfo` | `L153:struct minios_rtc`
@@ -333,7 +333,7 @@ Refresh with `python tools/codemap.py map`.
 - `L395:struct minios_tcp_req` | `L410:struct minios_audio_info` | `L424:minios_audio_info()` | `L431:minios_audio_config()` | `L438:minios_audio_write()`
 - `L445:minios_audio_ctl()`
 
-## `sdk/include/setjmp.h` (30 lines)
+## `sdk/include/setjmp.h` (34 lines)
 - (no top-level definitions parsed)
 
 ## `sdk/include/signal.h` (36 lines)
@@ -370,31 +370,31 @@ Refresh with `python tools/codemap.py map`.
 ## `sdk/include/stdckdint.h` (23 lines)
 - (no top-level definitions parsed)
 
-## `sdk/include/stddef.h` (44 lines)
+## `sdk/include/stddef.h` (48 lines)
 - (no top-level definitions parsed)
 
 ## `sdk/include/stdint.h` (157 lines)
 - (no top-level definitions parsed)
 
-## `sdk/include/stdio.h` (108 lines)
+## `sdk/include/stdio.h` (112 lines)
 - (no top-level definitions parsed)
 
-## `sdk/include/stdlib.h` (127 lines)
+## `sdk/include/stdlib.h` (131 lines)
 - (no top-level definitions parsed)
 
 ## `sdk/include/stdnoreturn.h` (11 lines)
 - (no top-level definitions parsed)
 
-## `sdk/include/string.h` (84 lines)
+## `sdk/include/string.h` (88 lines)
 - (no top-level definitions parsed)
 
 ## `sdk/include/tgmath.h` (125 lines)
 - (no top-level definitions parsed)
 
-## `sdk/include/time.h` (73 lines)
-- `L33:struct timespec` | `L38:struct tm`
+## `sdk/include/time.h` (77 lines)
+- `L37:struct timespec` | `L42:struct tm`
 
-## `sdk/include/uchar.h` (49 lines)
+## `sdk/include/uchar.h` (53 lines)
 - (no top-level definitions parsed)
 
 ## `sdk/include/ui_card.h` (373 lines)
@@ -413,7 +413,7 @@ Refresh with `python tools/codemap.py map`.
 ## `sdk/include/unistd.h` (31 lines)
 - (no top-level definitions parsed)
 
-## `sdk/include/wchar.h` (73 lines)
+## `sdk/include/wchar.h` (77 lines)
 - (no top-level definitions parsed)
 
 ## `sdk/include/wctype.h` (57 lines)
@@ -534,7 +534,7 @@ Refresh with `python tools/codemap.py map`.
 - `L358:os_stat_fn()` | `L383:os_unlink_fn()` | `L393:os_mkdir_fn()` | `L403:os_rmdir_fn()` | `L413:os_rename_fn()`
 - `L424:os_sync_fn()` | `L431:os_uname_fn()`
 
-## `c/minicc/rt/include/assert.h` (30 lines)
+## `c/minicc/rt/include/assert.h` (34 lines)
 - (no top-level definitions parsed)
 
 ## `c/minicc/rt/include/complex.h` (120 lines)
@@ -555,7 +555,7 @@ Refresh with `python tools/codemap.py map`.
 ## `c/minicc/rt/include/float.h` (77 lines)
 - (no top-level definitions parsed)
 
-## `c/minicc/rt/include/inttypes.h` (261 lines)
+## `c/minicc/rt/include/inttypes.h` (265 lines)
 - (no top-level definitions parsed)
 
 ## `c/minicc/rt/include/iso646.h` (24 lines)
@@ -564,11 +564,11 @@ Refresh with `python tools/codemap.py map`.
 ## `c/minicc/rt/include/limits.h` (54 lines)
 - (no top-level definitions parsed)
 
-## `c/minicc/rt/include/locale.h` (64 lines)
-- `L30:struct lconv`
+## `c/minicc/rt/include/locale.h` (68 lines)
+- `L34:struct lconv`
 
-## `c/minicc/rt/include/math.h` (225 lines)
-- `L215:lrintl()` | `L217:lroundl()`
+## `c/minicc/rt/include/math.h` (229 lines)
+- `L219:lrintl()` | `L221:lroundl()`
 
 ## `c/minicc/rt/include/minios.h` (458 lines)
 - `L108:struct minios_stat` | `L116:struct minios_diskinfo` | `L136:struct minios_dirent` | `L145:struct minios_sysinfo` | `L153:struct minios_rtc`
@@ -578,7 +578,7 @@ Refresh with `python tools/codemap.py map`.
 - `L395:struct minios_tcp_req` | `L410:struct minios_audio_info` | `L424:minios_audio_info()` | `L431:minios_audio_config()` | `L438:minios_audio_write()`
 - `L445:minios_audio_ctl()`
 
-## `c/minicc/rt/include/setjmp.h` (30 lines)
+## `c/minicc/rt/include/setjmp.h` (34 lines)
 - (no top-level definitions parsed)
 
 ## `c/minicc/rt/include/signal.h` (36 lines)
@@ -615,31 +615,31 @@ Refresh with `python tools/codemap.py map`.
 ## `c/minicc/rt/include/stdckdint.h` (23 lines)
 - (no top-level definitions parsed)
 
-## `c/minicc/rt/include/stddef.h` (44 lines)
+## `c/minicc/rt/include/stddef.h` (48 lines)
 - (no top-level definitions parsed)
 
 ## `c/minicc/rt/include/stdint.h` (157 lines)
 - (no top-level definitions parsed)
 
-## `c/minicc/rt/include/stdio.h` (108 lines)
+## `c/minicc/rt/include/stdio.h` (112 lines)
 - (no top-level definitions parsed)
 
-## `c/minicc/rt/include/stdlib.h` (127 lines)
+## `c/minicc/rt/include/stdlib.h` (131 lines)
 - (no top-level definitions parsed)
 
 ## `c/minicc/rt/include/stdnoreturn.h` (11 lines)
 - (no top-level definitions parsed)
 
-## `c/minicc/rt/include/string.h` (84 lines)
+## `c/minicc/rt/include/string.h` (88 lines)
 - (no top-level definitions parsed)
 
 ## `c/minicc/rt/include/tgmath.h` (125 lines)
 - (no top-level definitions parsed)
 
-## `c/minicc/rt/include/time.h` (73 lines)
-- `L33:struct timespec` | `L38:struct tm`
+## `c/minicc/rt/include/time.h` (77 lines)
+- `L37:struct timespec` | `L42:struct tm`
 
-## `c/minicc/rt/include/uchar.h` (49 lines)
+## `c/minicc/rt/include/uchar.h` (53 lines)
 - (no top-level definitions parsed)
 
 ## `c/minicc/rt/include/ui_card.h` (373 lines)
@@ -658,7 +658,7 @@ Refresh with `python tools/codemap.py map`.
 ## `c/minicc/rt/include/unistd.h` (31 lines)
 - (no top-level definitions parsed)
 
-## `c/minicc/rt/include/wchar.h` (73 lines)
+## `c/minicc/rt/include/wchar.h` (77 lines)
 - (no top-level definitions parsed)
 
 ## `c/minicc/rt/include/wctype.h` (57 lines)
@@ -731,7 +731,7 @@ Refresh with `python tools/codemap.py map`.
 ## `c/minicc/src/codegen_i64.c` (945 lines)
 - (no top-level definitions parsed)
 
-## `c/minicc/src/codegen_x86.c` (5277 lines)
+## `c/minicc/src/codegen_x86.c` (5317 lines)
 - `L27:struct CgName` | `L34:struct CgAddr` | `L42:struct CgCase` | `L265:emit_push_eax()` | `L266:emit_pop_eax()`
 - `L267:emit_push_esi()` | `L268:emit_pop_esi()` | `L269:emit_push_edi()` | `L270:emit_pop_edi()` | `L271:emit_pop_ecx()`
 - `L272:emit_pop_edx()` | `L298:emit_cdq()`

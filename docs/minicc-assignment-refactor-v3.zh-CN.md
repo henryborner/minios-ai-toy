@@ -222,6 +222,10 @@ store pointer
 
 每步 A（加新路径）→ B（切换）→ C（删旧代码），矩阵/QEMU/stage2 绿后才删。
 
+进度：A+B 已落地（`44d8274`，见 `c/tests/PHASE_AB.md`）；C 已落地（见
+`c/tests/PHASE_C.md`，指针 `+=`/`-=` 独立 core，旧 pointer 残余已删）；
+D 按设计跳过；E 仅剩注释/CODE_MAP 维护。
+
 ## 5. 决策（不再问用户）
 
 1. wide/complex LHS **保留类型 core**，不强行 `CgLvRef`；`=` 的 setjmp

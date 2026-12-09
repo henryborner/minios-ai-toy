@@ -355,5 +355,34 @@ int main(void)
         CHECK((s2 = s3 = s1).x == 1 && s2.x == 1, 102);
     }
 
+    /* pointer compound assignment: element stride, RHS side effect once */
+    {
+        int arr[8];
+        int *p = &arr[1];
+        int calls = 0;
+        for (int i = 0; i < 8; i++) arr[i] = i * 10;
+        p += 2;
+        CHECK(p == &arr[3] && *p == 30, 103);
+        p -= 1;
+        CHECK(p == &arr[2] && *p == 20, 104);
+        p += (calls++, 2);
+        CHECK(p == &arr[4] && calls == 1, 105);
+        {
+            char *cp = (char *)arr;
+            cp += 1;
+            CHECK((void *)cp == (void *)((char *)arr + 1), 106);
+        }
+        {
+            int n = 6;
+            int vla[n];
+            int (*vp)[n] = &vla;
+            int *before = &vla[0];
+            vp += 1;                    /* stride comes from the VLA size slot */
+            CHECK((char *)vp - (char *)before == n * (int)sizeof(int), 107);
+            vp -= 2;
+            CHECK((char *)vp - (char *)before == -(n * (int)sizeof(int)), 108);
+        }
+    }
+
     return finish(ok, "ASSIGN:PASS\n", "ASSIGN:FAIL\n");
 }
