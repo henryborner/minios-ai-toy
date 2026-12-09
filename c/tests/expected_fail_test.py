@@ -79,6 +79,22 @@ CASES = [
         "void f(void) { af += 1.0f; }\n",
         "unsupported atomic floating-point compound assignment",
     ),
+    (
+        # XF-ASSIGN-001: the bit-field contract only understands 32/64-bit
+        # storage units; accepting a wider _BitInt silently copied the whole
+        # object and ignored the bit position.
+        "wide_bitfield",
+        "struct S { _BitInt(65) b : 8; };\n"
+        "struct S g;\n"
+        "void f(void) { g.b = 3; }\n",
+        "bit-field of _BitInt wider than 64 bits is not supported",
+    ),
+    (
+        "atomic_bitint128",
+        "_Atomic(_BitInt(128)) a;\n"
+        "void f(void) { a = 1; }\n",
+        "unsupported atomic complex/wide assignment",
+    ),
 ]
 
 
