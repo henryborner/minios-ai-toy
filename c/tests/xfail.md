@@ -18,7 +18,7 @@ compile checks + `objdump`, plus a QEMU probe for XF-ASSIGN-006).
 
 | ID | Pattern | Current behavior | Detection / reproducer | Closes when |
 |---|---|---|---|---|
-| XF-BOOTSTRAP-002 | `bootstrap_stage3_test.py` fixed point | stage-3 prepares 13 stripped sources + headers + `RT_BLOB` + `CC2.UMPZ` ≈ **1,279,488 B**, over the 1,011,712-byte MiniFS by **267,776 B**.  `build_c.py`'s `build_minifs` raises first, so the test reports `SystemExit: MiniFS too large` before its own assert | `python c/tests/bootstrap_stage3_test.py` | an independent MiniFS/minification project (compress the ~850 KB of stripped sources, move `RT_BLOB`/`RT_EMBED` out of the test FS, or extend the layout) — **not** part of the assignment refactor |
+| XF-BOOTSTRAP-002 | `bootstrap_stage3_test.py` fixed point | stage-3 prepares 13 stripped sources + headers + `RT_BLOB` + `CC2.UMPZ` ≈ **1,279,488 B**, over the 1,011,712-byte MiniFS by **267,776 B**.  `build_c.py`'s `build_minifs` raises first, so the test reports `SystemExit: MiniFS too large` before its own assert | `python c/tests/bootstrap_stage3_test.py` | `docs/minicc-stage3-capacity-design.zh-CN.md` (v1): compress the 851,638 B of sources (deflate 4.91× → 171,077 B) and unpack to RAMFS in the guest; Phase 0 spike must first confirm user-space RAMFS writes |
 
 ## Closed (verified, do not re-add)
 
