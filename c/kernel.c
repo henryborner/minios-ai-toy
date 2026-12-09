@@ -2789,16 +2789,32 @@ static void kernel_modal_push(int slot, u32 handle) {
 }
 
 static void kernel_modal_remove(u32 handle) {
-    for (int t = 1; t < task_cap; t++) {
-        int d = tasks[t].modal_depth;
-        for (int i = 0; i < d; i++) {
-            if (tasks[t].modal_stack[i] != handle)
-                continue;
-            for (int j = i; j + 1 < d; j++)
-                tasks[t].modal_stack[j] = tasks[t].modal_stack[j + 1];
-            tasks[t].modal_depth--;
-            return;
-        }
+    int t = current_task;
+    if (t <= 0 || t >= task_cap)
+        return;
+    int d = tasks[t].modal_depth;
+    for (int i = 0; i < d; i++) {
+        if (tasks[t].modal_stack[i] != handle)
+            continue;
+        for (int j = i; j + 1 < d; j++)
+            tasks[t].modal_stack[j] = tasks[t].modal_stack[j + 1];
+        tasks[t].modal_depth--;
+        return;
+    }
+}
+
+/* A parent destroy recursively closes child modal windows; drop any handles
+ * whose canvas is no longer open so the modal stack cannot keep blocking. */
+static void kernel_modal_prune_current(void) {
+    int t = current_task;
+    if (t <= 0 || t >= task_cap)
+        return;
+    for (int i = (int)tasks[t].modal_depth - 1; i >= 0; i--) {
+        if (gui_canvas_handle_ok(tasks[t].modal_stack[i]))
+            continue;
+        for (int j = i; j + 1 < (int)tasks[t].modal_depth; j++)
+            tasks[t].modal_stack[j] = tasks[t].modal_stack[j + 1];
+        tasks[t].modal_depth--;
     }
 }
 
@@ -8976,6 +8992,7 @@ static void sys_win_ctl(u32 arg, u32 frame) {
         if (current_task > 0 && current_task < task_cap &&
             !gui_canvas_handle_ok(tasks[current_task].canvas_handle))
             tasks[current_task].canvas_handle = 0;
+        kernel_modal_prune_current();
         if (r == 0) {
             u32 top = kernel_current_modal_handle();
             if (top)

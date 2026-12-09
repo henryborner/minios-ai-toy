@@ -1393,12 +1393,24 @@ void gui_canvas_capture(int flags) {
 }
 
 static void focus_fallback(void) {
+    int fallback = -1;
     for (int i = win_live - 1; i >= 0; i--) {
         int id = zorder[i];
-        if (wins[id].visible && !(wins[id].flags & GUI_CANVAS_DESKTOP)) {
-            focus_window(id);
-            return;
+        if (!wins[id].visible || (wins[id].flags & GUI_CANVAS_DESKTOP))
+            continue;
+        /* Tool windows created with NO_FOCUS must not steal keyboard focus
+         * when a modal/find/confirm window closes. */
+        if (wins[id].flags & GUI_WIN_NO_FOCUS) {
+            if (fallback < 0)
+                fallback = id;
+            continue;
         }
+        focus_window(id);
+        return;
+    }
+    if (fallback >= 0) {
+        focus_window(fallback);
+        return;
     }
     canvas_focus_leave();
     focus_win = -1;
@@ -4768,7 +4780,10 @@ int gui_win_close_owner(u32 handle, u32 owner_pid) {
     cs->close_pending = 1;
     canvas_active = cs;
     canvas_push_event(GUI_EV_CLOSE, 0, 0, 0, 0);
-    cs->queue[(u8)((cs->qhead + 31) & 31)].closed = 1;
+    /* v2 app-owned lifetime: CLOSE is a request, not a terminal `closed=1`.
+     * ui_ctx_event() turns type==CLOSE into close_requested, letting the app
+     * run its confirm/hide/destroy flow. Legacy canvas_close still sets
+     * closed=1 separately. */
     gui_unlock();
     return 0;
 }
