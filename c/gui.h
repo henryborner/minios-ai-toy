@@ -75,6 +75,14 @@ struct gui_canvas_cmd {
 #define GUI_CANVAS_DESKTOP       4u
 #define GUI_CANVAS_FULLSCREEN    8u
 
+/* v2.1 window-kind bits (match sdk/include/minios.h MINIOS_WIN_*). */
+#define GUI_WIN_RESIZABLE  0x00000100u
+#define GUI_WIN_TOOL       0x00000200u
+#define GUI_WIN_MODAL      0x00000400u
+#define GUI_WIN_POPUP      0x00000800u
+#define GUI_WIN_NO_TASKBAR 0x00001000u
+#define GUI_WIN_DIALOG     0x00008000u
+
 struct gui_canvas_cfg {
     u32 w, h, min_w, min_h, flags;
 };
@@ -89,6 +97,15 @@ struct gui_canvas_event {
 };
 
 int gui_canvas_open(const char *title);
+u32 gui_win_open(const char *title, int w, int h, u32 flags, u32 parent);
+int gui_win_close(u32 handle);
+int gui_win_close_owner(u32 handle, u32 owner_pid);
+int gui_win_hide(u32 handle);
+int gui_win_show(u32 handle);
+int gui_win_destroy(u32 handle);
+int gui_win_focus(u32 handle);
+int gui_canvas_handle_ok(u32 handle);
+void gui_reap_canvases(void);
 int gui_canvas_config(const struct gui_canvas_cfg *cfg);
 int gui_canvas_set_title(const char *title);
 int gui_clip_set(const char *buf, u32 len);

@@ -2378,6 +2378,9 @@ struct task {
     u32 sleep_until;
     u32 exit_code;
     u32 cpu_ticks;
+    u32 canvas_handle;     /* v2.1 bound canvas; 0 = legacy default */
+    u32 modal_stack[4];    /* v2.1 app-modal stack; top is blocking */
+    u8  modal_depth;
     u8 console_id;
     u8 reap_pending;
     u8 stop_prev_state;
@@ -2751,6 +2754,52 @@ u32 kernel_current_pid(void) {
     if (scheduler_active && current_task >= 0 && current_task < task_cap)
         return tasks[current_task].pid;
     return 0;
+}
+
+u32 kernel_current_canvas_handle(void) {
+    if (scheduler_active && current_task >= 0 && current_task < task_cap)
+        return tasks[current_task].canvas_handle;
+    return 0;
+}
+
+u32 kernel_current_modal_handle(void) {
+    if (scheduler_active && current_task >= 0 && current_task < task_cap &&
+        tasks[current_task].modal_depth > 0)
+        return tasks[current_task].modal_stack[tasks[current_task].modal_depth - 1];
+    return 0;
+}
+
+u32 kernel_modal_for_pid(u32 pid) {
+    if (!pid)
+        return 0;
+    for (int t = 1; t < task_cap; t++) {
+        if (tasks[t].state != TASK_FREE && tasks[t].state != TASK_DONE &&
+            tasks[t].pid == pid && tasks[t].modal_depth > 0)
+            return tasks[t].modal_stack[tasks[t].modal_depth - 1];
+    }
+    return 0;
+}
+
+static void kernel_modal_push(int slot, u32 handle) {
+    if (slot <= 0 || slot >= task_cap)
+        return;
+    if (tasks[slot].modal_depth >= 4u)
+        return;
+    tasks[slot].modal_stack[tasks[slot].modal_depth++] = handle;
+}
+
+static void kernel_modal_remove(u32 handle) {
+    for (int t = 1; t < task_cap; t++) {
+        int d = tasks[t].modal_depth;
+        for (int i = 0; i < d; i++) {
+            if (tasks[t].modal_stack[i] != handle)
+                continue;
+            for (int j = i; j + 1 < d; j++)
+                tasks[t].modal_stack[j] = tasks[t].modal_stack[j + 1];
+            tasks[t].modal_depth--;
+            return;
+        }
+    }
 }
 
 int kernel_task_console(void) {
@@ -3464,8 +3513,10 @@ static int task_alloc_slot(void) {
     for (int t = 1; t < task_cap; t++)
         if (tasks[t].state == TASK_FREE ||
             (tasks[t].state == TASK_DONE && !tasks[t].reap_pending &&
-             !tasks[t].freeing && tasks[t].frames_freed))
+             !tasks[t].freeing && tasks[t].frames_freed)) {
+            tasks[t].canvas_handle = 0;
             return t;
+        }
     int old = task_cap;
     task_tables_grow();
     return task_cap > old ? old : -1;
@@ -4307,6 +4358,8 @@ static void task_free_frames(int slot) {
         return;
     }
     tasks[slot].freeing = 1;
+    tasks[slot].canvas_handle = 0;
+    tasks[slot].modal_depth = 0;
     irq_restore_flags(flags);
     if (fs_sync_owner == slot) {
         fs_sync_owner = -1;
@@ -4554,6 +4607,8 @@ static void task_exit(u32 status) {
     set_cr3((u32)sched_safe_pdpt);
     extern void gui_prompt_console(int cid);
     extern void gui_canvas_release_owner(u32 pid);
+    tasks[me].canvas_handle = 0;
+    tasks[me].modal_depth = 0;
     gui_canvas_release_owner(tasks[me].pid);
     if (cid >= 0 && !console_has_live_task(cid))
         gui_prompt_console(cid);
@@ -5068,6 +5123,8 @@ int task_kill_pid(u32 pid) {
     u32 tpid = tasks[target].pid;
     adopt_children(target);
     tasks[target].state = TASK_DONE;
+    tasks[target].canvas_handle = 0;
+    tasks[target].modal_depth = 0;
     /* Keep reap_pending=1 until task_free_frames() finishes so no other task
      * can reuse or double-free this slot while kernel_ata_lock() blocks. */
     tasks[target].reap_pending = 1;
@@ -5533,12 +5590,15 @@ void kernel_wake_canvas_owner(u32 pid) {
 }
 
 static void task_canvas_wait_block(u32 ms, u32 frame) {
+    u32 flags = irq_save_flags();
     if (gui_canvas_has_event()) {
+        irq_restore_flags(flags);
         SYS_RET(frame) = 1u;
         return;
     }
     if (ms == 0u || !scheduler_active ||
         current_task <= 0 || current_task >= task_cap) {
+        irq_restore_flags(flags);
         SYS_RET(frame) = 0u;
         return;
     }
@@ -5547,10 +5607,14 @@ static void task_canvas_wait_block(u32 ms, u32 frame) {
     tasks[current_task].wait_canvas = 1;
     tasks[current_task].sleep_until = ticks + ms / 10u + 1u;
     tasks[current_task].state = TASK_BLOCKED;
+    irq_restore_flags(flags);
     sched_yield();
+    flags = irq_save_flags();
     tasks[current_task].wait_canvas = 0;
     tasks[current_task].sleep_until = 0;
-    SYS_RET(frame) = gui_canvas_has_event() ? 1u : 0u;
+    int has = gui_canvas_has_event();
+    irq_restore_flags(flags);
+    SYS_RET(frame) = has ? 1u : 0u;
 }
 
 int run_pack_program(const char *name) {
@@ -8868,6 +8932,90 @@ static void sys_sysinfo_call(u32 arg, u32 frame) {
     SYS_RET(frame) = copy_to_user(out, &si, sizeof(si)) ? 0u : 0xFFFFFFFFu;
 }
 
+struct user_win_create {
+    const char *title;
+    u32 w, h;
+    u32 flags;
+    u32 parent;
+};
+
+/* v2.1: explicit multi-window control.  The actual drawing/event path still
+ * uses the legacy Canvas primitives after the task is bound to a handle. */
+static void sys_win_ctl(u32 arg, u32 frame) {
+    (void)arg;
+    u32 op = SYS_ARG1(frame);
+    u32 a1 = SYS_ARG2(frame);
+    u32 a2 = SYS_ARG3(frame);
+    int r = -1;
+    if (op == 0) {
+        struct user_win_create req;
+        if (copy_from_user(&req, a1, sizeof(req)) &&
+            (!req.title || user_str_ok((u32)req.title, 64))) {
+            if ((req.flags & 0x400u) && current_task > 0 &&
+                current_task < task_cap && tasks[current_task].modal_depth >= 4u) {
+                r = 0;
+            } else {
+                u32 h = gui_win_open((const char *)req.title,
+                                     (int)req.w, (int)req.h, req.flags, req.parent);
+                if (h && (req.flags & 0x400u) &&
+                    current_task > 0 && current_task < task_cap) {
+                    kernel_modal_push(current_task, h);
+                    gui_win_focus(h);
+                }
+                r = (int)h;
+            }
+        } else {
+            r = 0;
+        }
+    } else if (op == 1) {
+        if (current_task > 0 && current_task < task_cap &&
+            tasks[current_task].canvas_handle == a1)
+            tasks[current_task].canvas_handle = 0;
+        kernel_modal_remove(a1);
+        r = gui_win_destroy(a1);
+        if (current_task > 0 && current_task < task_cap &&
+            !gui_canvas_handle_ok(tasks[current_task].canvas_handle))
+            tasks[current_task].canvas_handle = 0;
+        if (r == 0) {
+            u32 top = kernel_current_modal_handle();
+            if (top)
+                gui_win_focus(top);
+        }
+    } else if (op == 2) {
+        r = gui_win_focus(a1);
+    } else if (op == 3) {
+        if (gui_canvas_handle_ok(a1)) {
+            if (current_task > 0 && current_task < task_cap)
+                tasks[current_task].canvas_handle = a1;
+            r = 0;
+        }
+    } else if (op == 4) {
+        /* reserved (was a stub "info"); return EINVAL until a real struct is
+         * added with a size field. */
+        (void)a2;
+        r = -1;
+    } else if (op == 5) {
+        r = gui_win_close(a1);
+    } else if (op == 6) {
+        kernel_modal_remove(a1);
+        r = gui_win_hide(a1);
+        if (r == 0) {
+            u32 top = kernel_current_modal_handle();
+            if (top)
+                gui_win_focus(top);
+        }
+    } else if (op == 7) {
+        r = gui_win_show(a1);
+        if (r == 2) {
+            if (current_task > 0 && current_task < task_cap)
+                kernel_modal_push(current_task, a1);
+            gui_win_focus(a1);
+            r = 0;
+        }
+    }
+    SYS_RET(frame) = (u32)r;
+}
+
 static void sys_canvas(u32 arg, u32 frame) {
     (void)arg;
     u32 op = SYS_ARG1(frame);
@@ -8876,8 +9024,11 @@ static void sys_canvas(u32 arg, u32 frame) {
         gui_canvas_close();
         SYS_RET(frame) = 0;
     } else if (op == 1) {
-        SYS_RET(frame) = user_str_ok(title, 64)
+        u32 r = user_str_ok(title, 64)
             ? (u32)gui_canvas_open((const char *)title) : 0xFFFFFFFFu;
+        if (r == 0u && current_task > 0 && current_task < task_cap)
+            tasks[current_task].canvas_handle = 0;
+        SYS_RET(frame) = r;
     } else if (op == 2) {
         SYS_RET(frame) = ((u32)gui_canvas_w() << 16) | (u32)gui_canvas_h();
     } else if (op == 3) {
@@ -9816,7 +9967,7 @@ static void sys_net(u32 arg, u32 frame) {
     }
 }
 
-static const syscall_fn_t k_syscalls[46] = {
+static const syscall_fn_t k_syscalls[47] = {
     0,                      /*  0: unused */
     sys_print,              /*  1: print C string */
     sys_exit_now,           /*  2: exit(0) */
@@ -9862,7 +10013,8 @@ static const syscall_fn_t k_syscalls[46] = {
     sys_rmdir_call,         /* 42: rmdir */
     sys_readdir_path,       /* 43: readdir path */
     sys_disk_info,          /* 44: disk info */
-    sys_net                 /* 45: net ctl */
+    sys_net,                /* 45: net ctl */
+    sys_win_ctl             /* 46: v2.1 multi-window ctl */
 };
 
 void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
@@ -9876,7 +10028,7 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
     }
     if (!(number == 38u && arg == 15u))
         task_set_errno(0);
-    if (number < 46u && k_syscalls[number]) {
+    if (number < 47u && k_syscalls[number]) {
         k_syscalls[number](arg, frame);
     } else {
         task_set_errno(K_ENOSYS);
@@ -10030,6 +10182,7 @@ void kmain(void) {
     for (;;) {
         int event = 0;
         task_reap_done();
+        gui_reap_canvases();
         gui_shell_poll();
         kernel_keyboard_led_poll();
         if (kernel_net_trylock()) {

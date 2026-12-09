@@ -395,6 +395,12 @@ def main() -> int:
     net_mex = BUILD / "net.mex"
     web_mex = BUILD / "web.mex"
     play_mex = BUILD / "play.mex"
+    multiwin_mex = BUILD / "multiwin.mex"
+    uidemo_mex = BUILD / "uidemo.mex"
+    fdemo_mex = BUILD / "fdemo.mex"
+    wdemo_mex = BUILD / "wdemo.mex"
+    closetest_mex = BUILD / "closetest.mex"
+    modaltest_mex = BUILD / "modaltest.mex"
     for src_rel, out_path, app_name, extra in [
         ("sdk/apps/edit/main.c", edit_mex, "MiniOS Edit", []),
         ("sdk/apps/xxd/main.c", xxd_mex, "MiniOS Hex", []),
@@ -411,6 +417,12 @@ def main() -> int:
         ("sdk/apps/net/main.c", net_mex, "MiniOS Net", []),
         ("sdk/apps/web/main.c", web_mex, "MiniOS Web", ["--gui"]),
         ("sdk/apps/play/main.c", play_mex, "MiniOS Play", ["--gui"]),
+        ("sdk/apps/multiwin/main.c", multiwin_mex, "MiniOS MultiWin", ["--gui"]),
+        ("sdk/apps/uidemo/main.c", uidemo_mex, "MiniOS UiApp", ["--gui"]),
+        ("sdk/apps/fdemo/main.c", fdemo_mex, "MiniOS FileDialog", ["--gui"]),
+        ("sdk/apps/wdemo/main.c", wdemo_mex, "MiniOS Widgets", ["--gui"]),
+        ("sdk/apps/closetest/main.c", closetest_mex, "MiniOS CloseTest", ["--gui"]),
+        ("sdk/apps/modaltest/main.c", modaltest_mex, "MiniOS ModalTest", ["--gui"]),
     ]:
         run([
             sys.executable, str(ROOT / "sdk" / "minios-sdk.py"), "build",
@@ -488,6 +500,12 @@ def main() -> int:
         ("NET.MEX", net_mex),
         ("WEB.MEX", web_mex),
         ("PLAY.MEX", play_mex),
+        ("MULTIWIN.MEX", multiwin_mex),
+        ("UIDEMO.MEX", uidemo_mex),
+        ("FDEMO.MEX", fdemo_mex),
+        ("WDEMO.MEX", wdemo_mex),
+        ("CLOSETEST.MEX", closetest_mex),
+        ("MODALTEST.MEX", modaltest_mex),
         ("CC.MEX", cc_mex),
         ("HELLO.C", CDIR / "minicc" / "examples" / "HELLO.C"),
         ("DRAW.C", CDIR / "minicc" / "examples" / "DRAW.C"),

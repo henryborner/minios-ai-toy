@@ -155,6 +155,14 @@ struct canvas_state {
     int open, batch, key_capture, mouse_lock;
     int win_id;
     u32 owner_pid;
+    u32 handle;        /* v2.1 multi-window handle; 0 = legacy default */
+    u32 parent;        /* owner window handle; 0 = top-level */
+    u16 gen;           /* generation for handle validation */
+    u16 refs;          /* compositor/draw borrow count */
+    u8  closed;        /* open=0 and waiting for refs to hit zero */
+    u8  close_pending;  /* WM asked; app decides when to destroy/hide */
+    u8  modal_saved;    /* hidden modal restores its modal bit on show */
+    u8  type;          /* GUI_WIN_* kind */
     u32 key_bits[8];   /* keys currently delivered down to this canvas */
     int fs_active;     /* window is currently expanded to the whole screen */
     int fs_x, fs_y, fs_w, fs_h; /* normal-window rect to restore on exit */
@@ -175,6 +183,9 @@ static int canvas_slot_for_window(int id);
 
 static int list_show(int id) {
     if (id < 0 || id >= win_live || (wins[id].flags & GUI_CANVAS_DESKTOP))
+        return 0;
+    if (wins[id].flags & (GUI_WIN_TOOL | GUI_WIN_DIALOG | GUI_WIN_POPUP |
+                          GUI_WIN_MODAL | GUI_WIN_NO_TASKBAR))
         return 0;
     if (console_index_for_window(id) >= 0)
         return 1;
@@ -995,9 +1006,84 @@ static void canvas_focus_leave(void) {
     canvas_mouse_unlock_all(0);
 }
 
+static int canvas_slot_for_handle(u32 h, u32 pid);
+extern u32 kernel_current_pid(void);
+extern u32 kernel_current_modal_handle(void);
+
+static int canvas_handle_descends_pid(u32 h, u32 ancestor, u32 pid) {
+    for (int depth = 0; h && depth < 8; depth++) {
+        if (h == ancestor)
+            return 1;
+        int s = canvas_slot_for_handle(h, pid);
+        if (s < 0)
+            break;
+        h = canvases[s].parent;
+    }
+    return 0;
+}
+
+extern u32 kernel_modal_for_pid(u32 pid);
+
+static int modal_slot_for_owner(u32 pid) {
+    u32 h = kernel_modal_for_pid(pid);
+    if (h == 0u)
+        return -1;
+    return canvas_slot_for_handle(h, pid);
+}
+
+static int hit_window_id(int hit) {
+    if (hit >= HIT_TITLE_BASE && hit < HIT_TITLE_BASE + win_live)
+        return hit - HIT_TITLE_BASE;
+    if (hit >= HIT_BODY_BASE && hit < HIT_BODY_BASE + win_live)
+        return hit - HIT_BODY_BASE;
+    if (hit >= HIT_SCROLL_BASE && hit < HIT_SCROLL_BASE + win_live)
+        return hit - HIT_SCROLL_BASE;
+    if (hit >= HIT_CLOSE_BASE && hit < HIT_CLOSE_BASE + win_live)
+        return hit - HIT_CLOSE_BASE;
+    if (hit >= HIT_MIN_BASE && hit < HIT_MIN_BASE + win_live)
+        return hit - HIT_MIN_BASE;
+    if (hit >= HIT_MAX_BASE && hit < HIT_MAX_BASE + win_live)
+        return hit - HIT_MAX_BASE;
+    if (hit >= HIT_RESIZE_BASE && hit < HIT_RESIZE_BASE + win_live * 9) {
+        int id = (hit - HIT_RESIZE_BASE) / 9;
+        if (id >= 0 && id < win_live)
+            return id;
+    }
+    if (hit >= HIT_TB_WINDOW_BASE && hit < HIT_TB_WINDOW_BASE + win_live)
+        return hit - HIT_TB_WINDOW_BASE;
+    return -1;
+}
+
+static int window_blocked_by_modal(int id) {
+    if (id < 0 || id >= win_live)
+        return 0;
+    int ts = canvas_slot_for_window(id);
+    if (ts < 0 || !canvases[ts].open)
+        return 0; /* consoles/desktop are not app-modal targets */
+    u32 owner = canvases[ts].owner_pid;
+    int ms = modal_slot_for_owner(owner);
+    if (ms < 0 || ms == ts)
+        return 0;
+    if (canvases[ms].win_id == id)
+        return 0;
+    return !canvas_handle_descends_pid(canvases[ts].handle,
+                                      canvases[ms].handle, owner);
+}
+
 static void focus_window(int id) {
     if (id < 0 || id >= win_live)
         return;
+    int ts0 = canvas_slot_for_window(id);
+    if (ts0 >= 0) {
+        u32 owner = canvases[ts0].owner_pid;
+        int ms = modal_slot_for_owner(owner);
+        if (ms >= 0) {
+            u32 target = canvases[ts0].handle;
+            u32 modal = canvases[ms].handle;
+            if (!canvas_handle_descends_pid(target, modal, owner))
+                id = canvases[ms].win_id;
+        }
+    }
     int was_fs = canvas_fullscreen_slot() >= 0;
     if (focus_win != id)
         canvas_focus_leave();
@@ -1037,6 +1123,8 @@ int gui_runtime_keyboard_wanted(void) {
 }
 
 extern u32 kernel_current_pid(void);
+extern u32 kernel_current_canvas_handle(void);
+extern void kernel_free_pages_ptr(void *p, u32 pages);
 
 static int canvas_slot_for_window(int id) {
     for (int i = 0; i < canvas_live; i++)
@@ -1046,10 +1134,79 @@ static int canvas_slot_for_window(int id) {
 }
 
 static int canvas_slot_for_owner(u32 pid) {
+    /* Legacy default canvas only: v2 windows carry a handle and must never be
+     * reused/reset by an old minios_canvas_open()/close() call. */
     for (int i = 0; i < canvas_live; i++)
-        if (canvases[i].open && canvases[i].owner_pid == pid)
+        if (canvases[i].open && canvases[i].owner_pid == pid &&
+            canvases[i].handle == 0u)
             return i;
     return -1;
+}
+
+/* v2.1 handle -> slot.  A handle is (gen << 16) | (slot + 1); slot 0 is
+ * valid, so 0 is never a handle. */
+static int canvas_slot_for_handle(u32 h, u32 pid) {
+    if (h == 0u || h == 0xFFFFFFFFu)
+        return -1;
+    u32 s = (h & 0xFFFFu) - 1u;
+    u16 g = (u16)(h >> 16);
+    if (s >= (u32)canvas_live || g == 0u)
+        return -1;
+    if (!canvases[s].open || canvases[s].gen != g)
+        return -1;
+    if (canvases[s].handle != h)
+        return -1;
+    if (canvases[s].owner_pid != pid)
+        return -1;
+    return (int)s;
+}
+
+/* Kernel bind validation: current task may only bind its own live canvas. */
+int gui_canvas_handle_ok(u32 h) {
+    u32 pid = kernel_current_pid();
+    if (h == 0u)
+        return 1;
+    return canvas_slot_for_handle(h, pid) >= 0;
+}
+
+static void canvas_close_slot(int slot, int notify);
+static void canvas_free_bufs(int slot) {
+    if (slot < 0 || slot >= canvas_live)
+        return;
+    struct canvas_state *cs = &canvases[slot];
+    if (cs->buf)
+        kernel_free_pages_ptr(cs->buf, cs->buf_pages);
+    if (cs->back)
+        kernel_free_pages_ptr(cs->back, cs->buf_pages);
+    cs->buf = cs->back = cs->target = 0;
+    cs->buf_w = cs->buf_h = 0;
+    cs->buf_pages = 0;
+    cs->batch = 0;
+}
+
+static u32 gui_irq_save(void);
+static void gui_irq_restore(u32 flags);
+
+/* Release one compositor/draw borrow.  When the last borrow goes away after
+ * close, the buffers are safe to free. */
+static void canvas_put(int slot) {
+    if (slot < 0 || slot >= canvas_live)
+        return;
+    u32 flags = gui_irq_save();
+    struct canvas_state *cs = &canvases[slot];
+    if (cs->refs)
+        cs->refs--;
+    gui_irq_restore(flags);
+}
+
+/* Close/exit paths only mark the slot closed; page frees happen here in task
+ * 0 context, never in IRQ context. */
+void gui_reap_canvases(void) {
+    for (int i = 0; i < canvas_live; i++) {
+        struct canvas_state *cs = &canvases[i];
+        if (!cs->open && cs->refs == 0 && (cs->buf || cs->back))
+            canvas_free_bufs(i);
+    }
 }
 
 static int canvas_fullscreen_slot(void) {
@@ -1135,9 +1292,25 @@ static int __attribute__((unused)) canvas_first_window(void) {
 }
 
 static int canvas_alloc_slot(void) {
-    for (int i = 0; i < canvas_live; i++)
-        if (!canvases[i].open && canvases[i].owner_pid == 0)
+    for (int i = 0; i < canvas_live; i++) {
+        if (!canvases[i].open && canvases[i].owner_pid == 0 &&
+            canvases[i].refs == 0) {
+            /* Reuse a closed slot: release any buffers still held, then clear
+             * all per-window state so a new handle cannot inherit stale
+             * focus/capture/queue data. */
+            canvas_free_bufs(i);
+            struct canvas_state *cs = &canvases[i];
+            u16 gen = cs->gen;
+            int wid = cs->win_id;
+            for (u32 k = 0; k < sizeof(*cs); k++)
+                ((u8 *)cs)[k] = 0;
+            cs->gen = gen;
+            cs->win_id = wid;
+            cs->w = UI_HI ? 480 : ((scr_w >= 640) ? 300 : 180);
+            cs->h = UI_HI ? 320 : ((scr_w >= 640) ? 200 : 120);
             return i;
+        }
+    }
     if (canvas_live >= canvas_cap)
         canvas_tables_grow();
     if (canvas_live >= canvas_cap)
@@ -1157,9 +1330,17 @@ static int canvas_alloc_slot(void) {
 }
 
 static int canvas_current_slot(void) {
-    int s = canvas_slot_for_owner(kernel_current_pid());
-    if (s < 0)
-        return -1;
+    u32 h = kernel_current_canvas_handle();
+    int s;
+    if (h) {
+        s = canvas_slot_for_handle(h, kernel_current_pid());
+        if (s < 0)
+            return -1;
+    } else {
+        s = canvas_slot_for_owner(kernel_current_pid());
+        if (s < 0)
+            return -1;
+    }
     canvas_active = &canvases[s];
     return s;
 }
@@ -1268,6 +1449,24 @@ static u32 gui_irq_save(void) {
 
 static void gui_irq_restore(u32 flags) {
     __asm__ __volatile__("pushl %0; popfl" : : "r"(flags) : "memory");
+}
+
+/* Recursive IRQ-off lock for window table / event queue / focus state.  It is
+ * a leaf lock: never sleep, allocate, free pages or copy user memory while
+ * holding it. */
+static int gui_lock_depth;
+static u32 gui_lock_flags;
+
+static void gui_lock(void) {
+    u32 flags;
+    __asm__ __volatile__("pushfl; popl %0; cli" : "=r"(flags) : : "memory");
+    if (gui_lock_depth++ == 0)
+        gui_lock_flags = flags;
+}
+
+static void gui_unlock(void) {
+    if (--gui_lock_depth == 0)
+        gui_irq_restore(gui_lock_flags);
 }
 
 static void win_tables_grow(void) {
@@ -2853,6 +3052,9 @@ static void draw_desktop(void) {
 static int taskbar_show(int id) {
     if (wins[id].flags & GUI_CANVAS_DESKTOP)
         return 0;
+    if (wins[id].flags & (GUI_WIN_TOOL | GUI_WIN_DIALOG | GUI_WIN_POPUP |
+                          GUI_WIN_MODAL | GUI_WIN_NO_TASKBAR))
+        return 0;
     return wins[id].visible || wins[id].minimized;
 }
 
@@ -3358,8 +3560,11 @@ static void draw_canvas(int id) {
     int slot = canvas_slot_for_window(id);
     if (slot < 0)
         return;
-    const struct canvas_state *cs = &canvases[slot];
+    struct canvas_state *cs = &canvases[slot];
     struct window *w = &wins[id];
+    u32 borrow = gui_irq_save();
+    cs->refs++;
+    gui_irq_restore(borrow);
     if (!(w->flags & GUI_CANVAS_DESKTOP))
         window_frame(id);
     int cx = canvas_content_x(w);
@@ -3368,6 +3573,7 @@ static void draw_canvas(int id) {
              min_i(cs->h, canvas_content_h(w)));
     if (!cs->buf) {
         fill_rect(cx, cy, cs->w, cs->h, 0);
+        canvas_put(slot);
         return;
     }
     int sx0 = 0, sx1 = cs->w;
@@ -3390,6 +3596,7 @@ static void draw_canvas(int id) {
                 for (int i = 0; i < span; i++)
                     dst[i] = src[i];
             }
+            canvas_put(slot);
             return;
         }
         for (int y = sy0; y < sy1; y++) {
@@ -3405,6 +3612,7 @@ static void draw_canvas(int id) {
             }
         }
     }
+    canvas_put(slot);
 }
 
 static void fs_black_rect(int x, int y, int w, int h) {
@@ -3968,6 +4176,10 @@ static int canvas_ensure_buf(struct canvas_state *cs, int nw, int nh) {
     extern void kernel_free_pages_ptr(void *p, u32 pages);
     if (!cs || nw <= 0 || nh <= 0)
         return 0;
+    /* The compositor may be reading the current front buffer after being
+     * preempted; never reallocate underneath a live borrow. */
+    if (cs->refs)
+        return 0;
     if (cs->buf && cs->buf_w >= nw && cs->buf_h >= nh)
         return 1;
     int aw = (cs->buf_w > nw) ? cs->buf_w : nw;
@@ -4135,6 +4347,7 @@ static void canvas_pixel(int x, int y, u32 color) {
 extern void kernel_wake_canvas_owner(u32 pid);
 
 static void canvas_push_event(u32 type, int x, int y, u32 buttons, u32 key) {
+    gui_lock();
     u8 next = (u8)((canvas_qhead + 1) & 31);
     if (next == canvas_qtail)
         canvas_qtail = (u8)((canvas_qtail + 1) & 31);
@@ -4148,8 +4361,10 @@ static void canvas_push_event(u32 type, int x, int y, u32 buttons, u32 key) {
     e->width = (u32)canvas_w;
     e->height = (u32)canvas_h;
     canvas_qhead = next;
-    if (canvas_active && canvas_active->owner_pid)
-        kernel_wake_canvas_owner(canvas_active->owner_pid);
+    u32 owner = canvas_active ? canvas_active->owner_pid : 0u;
+    gui_unlock();
+    if (owner)
+        kernel_wake_canvas_owner(owner);
 }
 
 static int canvas_key_down(const struct canvas_state *cs, u8 key) {
@@ -4207,7 +4422,10 @@ static void canvas_notify_capture_lost(struct canvas_state *cs) {
 int gui_canvas_has_event(void) {
     if (canvas_current_slot() < 0)
         return 0;
-    return (canvas_qhead != canvas_qtail) ? 1 : 0;
+    gui_lock();
+    int has = (canvas_qhead != canvas_qtail) ? 1 : 0;
+    gui_unlock();
+    return has;
 }
 
 int gui_canvas_w(void) {
@@ -4398,6 +4616,17 @@ int gui_canvas_open(const char *title) {
     canvas_title[i] = 0;
     wins[id].title = canvas_title;
     canvas_active->owner_pid = pid;
+    canvas_active->gen++;
+    if (canvas_active->gen == 0 || canvas_active->gen == 0xFFFFu)
+        canvas_active->gen = 1;
+    /* Legacy default canvas deliberately has no handle: the WM keeps the old
+     * "CONFIRM sends event / otherwise hide immediately" behaviour. */
+    canvas_active->handle = 0u;
+    canvas_active->closed = 0;
+    canvas_active->close_pending = 0;
+    canvas_active->modal_saved = 0;
+    canvas_active->parent = 0;
+    canvas_active->type = 1;
     canvas_open = 1;
     canvas_batch = 0;
     canvas_key_capture = 0;
@@ -4412,6 +4641,187 @@ int gui_canvas_open(const char *title) {
     mark_taskbar();
     if (list_open)
         mark_rect(LIST_X, list_y(), LIST_W + SHADOW_PX, list_height() + SHADOW_PX);
+    return 0;
+}
+
+/* v2.1 multi-window: create a canvas owned by the current process without
+ * reusing the legacy "one canvas per owner" default slot.  The returned handle
+ * is (generation << 16) | (slot + 1). */
+u32 gui_win_open(const char *title, int w, int h, u32 flags, u32 parent) {
+    u32 pid = kernel_current_pid();
+    if (flags & GUI_CANVAS_DESKTOP)
+        return 0; /* only the kernel desktop canvas may use this bit */
+    if (flags & (GUI_WIN_TOOL | GUI_WIN_MODAL | GUI_WIN_DIALOG | GUI_WIN_POPUP)) {
+        if (parent == 0u)
+            return 0;
+    }
+    if (parent) {
+        int ps = canvas_slot_for_handle(parent, pid);
+        if (ps < 0)
+            return 0;
+        u32 walk = parent;
+        for (int depth = 0; depth < 8 && walk; depth++) {
+            int s = canvas_slot_for_handle(walk, pid);
+            if (s < 0)
+                return 0;
+            walk = canvases[s].parent;
+        }
+        if (walk)
+            return 0; /* parent chain too deep */
+    }
+    int slot = canvas_alloc_slot();
+    if (slot < 0)
+        return 0;
+    struct canvas_state *cs = &canvases[slot];
+    canvas_active = cs;
+    int nw = (w > 0) ? w : cs->w;
+    int nh = (h > 0) ? h : cs->h;
+    if (nw < 160) nw = 160;
+    if (nh < 110) nh = 110;
+    if (nw > CANVAS_MAX_W) nw = CANVAS_MAX_W;
+    if (nh > CANVAS_MAX_H) nh = CANVAS_MAX_H;
+    if (nw + 4 > scr_w) nw = scr_w - 4;
+    if (nh + TITLE_H + 2 > TASKBAR_Y - UI_TOP_Y)
+        nh = TASKBAR_Y - UI_TOP_Y - TITLE_H - 2;
+    if (nw < 160 || nh < 110) {
+        cs->owner_pid = 0;
+        return 0;
+    }
+    cs->w = nw;
+    cs->h = nh;
+    if (!canvas_ensure_buf(cs, nw, nh)) {
+        cs->owner_pid = 0;
+        return 0;
+    }
+    int id = cs->win_id;
+    int bx = UI_HI ? (180 + slot * 28) : ((scr_w >= 640) ? (120 + slot * 24) : (50 + slot * 8));
+    int by = UI_HI ? (72 + slot * 26) : ((scr_w >= 640) ? (34 + slot * 22) : (30 + slot * 6));
+    if (bx + nw + 4 > scr_w) bx = scr_w - nw - 4;
+    if (by + nh + TITLE_H + 2 > TASKBAR_Y) by = TASKBAR_Y - nh - TITLE_H - 2;
+    if (bx < 0) bx = 0;
+    if (by < UI_TOP_Y) by = UI_TOP_Y;
+    wins[id].x = bx;
+    wins[id].y = by;
+    wins[id].w = nw + 4;
+    wins[id].h = nh + TITLE_H + 2;
+    /* MVP only honours the legacy flag bits; tool/modal bits are accepted but
+     * treated as a normal top-level window until Phase 3. */
+    wins[id].flags = flags & (GUI_CANVAS_FIXED_SIZE | GUI_CANVAS_CLOSE_CONFIRM |
+                              GUI_CANVAS_DESKTOP | GUI_CANVAS_FULLSCREEN |
+                              GUI_WIN_RESIZABLE | GUI_WIN_TOOL | GUI_WIN_MODAL |
+                              GUI_WIN_POPUP | GUI_WIN_NO_TASKBAR | GUI_WIN_DIALOG);
+    wins[id].min_w = 0;
+    wins[id].min_h = 0;
+    wins[id].maximized = 0;
+    int i = 0;
+    if (title) {
+        while (i < 31 && title[i]) {
+            cs->title[i] = title[i];
+            i++;
+        }
+    }
+    cs->title[i] = 0;
+    wins[id].title = cs->title;
+    cs->owner_pid = pid;
+    cs->gen++;
+    if (cs->gen == 0 || cs->gen == 0xFFFFu)
+        cs->gen = 1;
+    cs->handle = ((u32)cs->gen << 16) | (u32)(slot + 1);
+    cs->parent = parent;
+    cs->type = (flags & GUI_WIN_TOOL) ? 2u :
+               ((flags & (GUI_WIN_MODAL | GUI_WIN_DIALOG)) ? 3u :
+                ((flags & GUI_WIN_POPUP) ? 4u : 1u));
+    cs->closed = 0;
+    cs->close_pending = 0;
+    cs->modal_saved = 0;
+    cs->open = 1;
+    cs->batch = 0;
+    cs->key_capture = 0;
+    cs->mouse_lock = 0;
+    cs->target = cs->buf;
+    cs->qhead = cs->qtail = 0;
+    for (int k = 0; k < 8; k++)
+        cs->key_bits[k] = 0;
+    cs->unpublished.count = 0;
+    focus_window(id);
+    mark_window(id);
+    mark_taskbar();
+    if (list_open)
+        mark_rect(LIST_X, list_y(), LIST_W + SHADOW_PX, list_height() + SHADOW_PX);
+    return cs->handle;
+}
+
+int gui_win_close_owner(u32 handle, u32 owner_pid) {
+    int slot = canvas_slot_for_handle(handle, owner_pid);
+    if (slot < 0)
+        return -1;
+    struct canvas_state *cs = &canvases[slot];
+    gui_lock();
+    if (cs->close_pending) {
+        gui_unlock();
+        return 0;
+    }
+    cs->close_pending = 1;
+    canvas_active = cs;
+    canvas_push_event(GUI_EV_CLOSE, 0, 0, 0, 0);
+    cs->queue[(u8)((cs->qhead + 31) & 31)].closed = 1;
+    gui_unlock();
+    return 0;
+}
+
+int gui_win_close(u32 handle) {
+    return gui_win_close_owner(handle, kernel_current_pid());
+}
+
+int gui_win_hide(u32 handle) {
+    int slot = canvas_slot_for_handle(handle, kernel_current_pid());
+    if (slot < 0)
+        return -1;
+    gui_lock();
+    struct canvas_state *cs = &canvases[slot];
+    if (wins[cs->win_id].flags & GUI_WIN_MODAL) {
+        cs->modal_saved = 1;
+        wins[cs->win_id].flags &= ~GUI_WIN_MODAL;
+    }
+    cs->close_pending = 0;
+    hide_window(cs->win_id);
+    gui_unlock();
+    return 0;
+}
+
+int gui_win_show(u32 handle) {
+    int slot = canvas_slot_for_handle(handle, kernel_current_pid());
+    if (slot < 0)
+        return -1;
+    gui_lock();
+    struct canvas_state *cs = &canvases[slot];
+    cs->close_pending = 0;
+    int restored_modal = 0;
+    if (cs->modal_saved) {
+        cs->modal_saved = 0;
+        wins[cs->win_id].flags |= GUI_WIN_MODAL;
+        restored_modal = 1;
+    }
+    focus_window(cs->win_id);
+    gui_unlock();
+    return restored_modal ? 2 : 0;
+}
+
+int gui_win_destroy(u32 handle) {
+    int slot = canvas_slot_for_handle(handle, kernel_current_pid());
+    if (slot < 0)
+        return -1;
+    canvas_close_slot(slot, 1);
+    return 0;
+}
+
+int gui_win_focus(u32 handle) {
+    int slot = canvas_slot_for_handle(handle, kernel_current_pid());
+    if (slot < 0)
+        return -1;
+    gui_lock();
+    focus_window(canvases[slot].win_id);
+    gui_unlock();
     return 0;
 }
 
@@ -4563,63 +4973,59 @@ int gui_clip_get(char *buf, u32 max) {
     return (int)n;
 }
 
+static void canvas_close_slot(int slot, int notify) {
+    if (slot < 0 || slot >= canvas_live || !canvases[slot].open)
+        return;
+    gui_lock();
+    struct canvas_state *cs = &canvases[slot];
+    canvas_active = cs;
+    cs->open = 0;
+    cs->closed = 1;
+    cs->close_pending = 0;
+    cs->modal_saved = 0;
+    u32 self = cs->handle;
+    u32 owner = cs->owner_pid;
+    if (self) {
+        for (int i = 0; i < canvas_live; i++) {
+            if (i != slot && canvases[i].open &&
+                canvases[i].owner_pid == owner &&
+                canvases[i].parent == self)
+                canvas_close_slot(i, 0);
+        }
+        canvas_active = cs;
+    }
+    cs->key_capture = 0;
+    if (cs->mouse_lock) {
+        cs->mouse_lock = 0;
+        gui_mark_cursor_dirty();
+    }
+    if (notify) {
+        canvas_push_event(GUI_EV_CLOSE, 0, 0, 0, 0);
+        cs->queue[(u8)((cs->qhead + 31) & 31)].closed = 1;
+    }
+    hide_window(cs->win_id);
+    cs->qhead = cs->qtail = 0;
+    for (int k = 0; k < 8; k++)
+        cs->key_bits[k] = 0;
+    cs->unpublished.count = 0;
+    cs->owner_pid = 0;
+    gui_unlock();
+}
+
 void gui_canvas_release_owner(u32 pid) {
-    extern void kernel_free_pages_ptr(void *p, u32 pages);
     for (int i = 0; i < canvas_live; i++) {
         if (!canvases[i].open || canvases[i].owner_pid != pid)
             continue;
-        canvas_active = &canvases[i];
-        canvas_open = 0;
-        canvas_key_capture = 0;
-        if (canvas_mouse_lock) {
-            canvas_mouse_lock = 0;
-            gui_mark_cursor_dirty();
-        }
-        hide_window(canvas_active->win_id);
-        if (canvas_buf)
-            kernel_free_pages_ptr(canvas_buf, canvas_active->buf_pages);
-        if (canvas_back)
-            kernel_free_pages_ptr(canvas_back, canvas_active->buf_pages);
-        canvas_buf = canvas_back = canvas_target = 0;
-        canvas_active->buf_w = canvas_active->buf_h = 0;
-        canvas_active->buf_pages = 0;
-        canvas_qhead = canvas_qtail = 0;
-        for (int k = 0; k < 8; k++)
-            canvas_active->key_bits[k] = 0;
-        canvases[i].unpublished.count = 0;
-        canvases[i].owner_pid = 0;
+        canvas_close_slot(i, 0);
     }
     canvas_active = &canvases[0];
 }
 
 void gui_canvas_close(void) {
-    extern u32 kernel_current_pid(void);
-    extern void kernel_free_pages_ptr(void *p, u32 pages);
     int slot = canvas_slot_for_owner(kernel_current_pid());
     if (slot < 0)
         return;
-    canvas_active = &canvases[slot];
-    canvas_open = 0;
-    canvas_key_capture = 0;
-    if (canvas_mouse_lock) {
-        canvas_mouse_lock = 0;
-        gui_mark_cursor_dirty();
-    }
-    canvas_push_event(GUI_EV_CLOSE, 0, 0, 0, 0);
-    canvas_queue[(u8)((canvas_qhead + 31) & 31)].closed = 1;
-    hide_window(canvas_active->win_id);
-    if (canvas_buf)
-        kernel_free_pages_ptr(canvas_buf, canvas_active->buf_pages);
-    if (canvas_back)
-        kernel_free_pages_ptr(canvas_back, canvas_active->buf_pages);
-    canvas_buf = canvas_back = canvas_target = 0;
-    canvas_active->buf_w = canvas_active->buf_h = 0;
-    canvas_active->buf_pages = 0;
-    canvas_qhead = canvas_qtail = 0;
-    for (int k = 0; k < 8; k++)
-        canvas_active->key_bits[k] = 0;
-    canvas_active->unpublished.count = 0;
-    canvas_active->owner_pid = 0;
+    canvas_close_slot(slot, 1);
 }
 
 void gui_canvas_batch(int on) {
@@ -4847,10 +5253,14 @@ int gui_canvas_cmd(const struct gui_canvas_cmd *cmd) {
 int gui_canvas_event(struct gui_canvas_event *out) {
     if (canvas_current_slot() < 0)
         return 0;
-    if (!out || canvas_qhead == canvas_qtail)
+    gui_lock();
+    if (!out || canvas_qhead == canvas_qtail) {
+        gui_unlock();
         return 0;
+    }
     *out = canvas_queue[canvas_qtail];
     canvas_qtail = (u8)((canvas_qtail + 1) & 31);
+    gui_unlock();
     return 1;
 }
 
@@ -5837,6 +6247,16 @@ static void activate_hit(int hit) {
         int cslot = canvas_slot_for_window(id);
         if (cslot >= 0) {
             canvas_active = &canvases[cslot];
+            /* v2.1 app-owned lifetime: WM only requests close; the app calls
+             * win_destroy() when it is ready (background programs can keep a
+             * hidden surface alive).  Legacy canvas keeps the old hide-now
+             * behaviour so existing apps do not change. */
+            if (canvases[cslot].handle != 0u) {
+                gui_win_close_owner(canvases[cslot].handle,
+                                    canvases[cslot].owner_pid);
+                focus_window(id);
+                return;
+            }
             if (wins[id].flags & GUI_CANVAS_CLOSE_CONFIRM) {
                 canvas_push_event(GUI_EV_CLOSE, 0, 0, 0, 0);
                 focus_window(id);
@@ -5916,6 +6336,11 @@ void gui_mouse_wheel(int dz) {
     if (fs_slot >= 0) {
         canvas_active = &canvases[fs_slot];
         canvas_push_event(GUI_EV_WHEEL, 0, dz, 0, 0);
+        return;
+    }
+    int wheel_win = hit_window_id(hit_test(pointer_x, pointer_y));
+    if (wheel_win >= 0 && window_blocked_by_modal(wheel_win)) {
+        focus_window(wheel_win);
         return;
     }
     if (list_open) {
@@ -6015,6 +6440,15 @@ void gui_mouse_event_ex(int x, int y, int dx, int dy, int buttons) {
          !wins[canvases[canvas_rdrag_slot].win_id].visible))
         canvas_rdrag_slot = -1;
     int hit = hit_test(x, y);
+
+    /* App-modal: a click on the owner (title/body/close/taskbar button) only
+     * refocuses the modal; it must not start a drag or activate the owner. */
+    int hit_win = hit_window_id(hit);
+    if (hit_win >= 0 && window_blocked_by_modal(hit_win)) {
+        focus_window(hit_win);
+        last_buttons = buttons;
+        return;
+    }
 
     if (ctx_open) {
         if (rpress) {
@@ -6154,7 +6588,11 @@ void gui_mouse_event_ex(int x, int y, int dx, int dy, int buttons) {
             int cslot = canvas_slot_for_window(wid);
             if (cslot >= 0 && canvases[cslot].open) {
                 canvas_active = &canvases[cslot];
-                if (wins[wid].flags & GUI_CANVAS_CLOSE_CONFIRM) {
+                if (canvases[cslot].handle != 0u) {
+                    gui_win_close_owner(canvases[cslot].handle,
+                                        canvases[cslot].owner_pid);
+                    focus_window(wid);
+                } else if (wins[wid].flags & GUI_CANVAS_CLOSE_CONFIRM) {
                     canvas_push_event(GUI_EV_CLOSE, 0, 0, 0, 0);
                     focus_window(wid);
                 } else {

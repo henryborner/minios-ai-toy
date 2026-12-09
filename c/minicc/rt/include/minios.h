@@ -299,6 +299,111 @@ static inline int minios_canvas_wait(uint32_t timeout_ms) {
     return (int)ret;
 }
 
+/* ---- v2.1 multi-window (MVP) ---- */
+typedef uint32_t minios_win_t;
+#define MINIOS_WIN_NONE 0u
+#define MINIOS_WIN_ANY  0xFFFFFFFFu
+
+struct minios_canvas_cmd; /* full definition later in this header */
+
+/* New window bits start at 0x100 so the legacy GUI_CANVAS_* values keep
+ * working; the MVP kernel currently accepts/ignores the new type bits. */
+#define MINIOS_WIN_RESIZABLE  0x00000100u
+#define MINIOS_WIN_TOOL       0x00000200u
+#define MINIOS_WIN_MODAL      0x00000400u
+#define MINIOS_WIN_POPUP      0x00000800u
+#define MINIOS_WIN_NO_TASKBAR 0x00001000u
+#define MINIOS_WIN_DIALOG     0x00008000u
+
+#ifndef MINIOS_WIN_CREATE_DEFINED
+#define MINIOS_WIN_CREATE_DEFINED
+struct minios_win_create_req {
+    const char *title;
+    uint32_t w, h;
+    uint32_t flags;
+    uint32_t parent; /* 0 = top-level */
+};
+#endif
+
+minios_win_t minios_win_create_ex(const struct minios_win_create_req *req);
+static inline minios_win_t minios_win_create(const char *title, int w, int h,
+                                             uint32_t flags, minios_win_t parent) {
+    struct minios_win_create_req req;
+    req.title = title;
+    req.w = (uint32_t)w;
+    req.h = (uint32_t)h;
+    req.flags = flags;
+    req.parent = parent;
+    return minios_win_create_ex(&req);
+}
+int minios_win_close(minios_win_t win);   /* request; app decides destroy */
+int minios_win_hide(minios_win_t win);
+int minios_win_show(minios_win_t win);
+int minios_win_destroy(minios_win_t win);  /* actual release */
+int minios_win_focus(minios_win_t win);
+int minios_canvas_bind(minios_win_t win);
+
+static inline int minios_win_draw(minios_win_t win,
+                                  const struct minios_canvas_cmd *cmd) {
+    int r = minios_canvas_bind(win);
+    if (r < 0)
+        return r;
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80"
+                         : "=a"(ret)
+                         : "a"(26u), "b"((uint32_t)cmd)
+                         : "memory", "cc");
+    return (int)ret;
+}
+static inline int minios_win_event(minios_win_t win,
+                                   struct minios_canvas_event *ev) {
+    if (minios_canvas_bind(win) < 0)
+        return 0;
+    return minios_canvas_event(ev);
+}
+static inline int minios_win_wait(minios_win_t win, uint32_t timeout_ms) {
+    if (minios_canvas_bind(win) < 0)
+        return 0;
+    return minios_canvas_wait(timeout_ms);
+}
+static inline int minios_win_batch(minios_win_t win, int on) {
+    if (minios_canvas_bind(win) < 0)
+        return -1;
+    minios_canvas_batch(on);
+    return 0;
+}
+static inline int minios_win_present(minios_win_t win) {
+    if (minios_canvas_bind(win) < 0)
+        return -1;
+    minios_canvas_present();
+    return 0;
+}
+static inline int minios_win_capture(minios_win_t win, int flags) {
+    if (minios_canvas_bind(win) < 0)
+        return -1;
+    return minios_canvas_capture(flags);
+}
+static inline int minios_win_config(minios_win_t win, int w, int h,
+                                    int min_w, int min_h, uint32_t flags) {
+    if (minios_canvas_bind(win) < 0)
+        return -1;
+    return minios_canvas_config(w, h, min_w, min_h, flags);
+}
+static inline int minios_win_set_title(minios_win_t win, const char *title) {
+    if (minios_canvas_bind(win) < 0)
+        return -1;
+    return minios_canvas_set_title(title);
+}
+static inline int minios_win_size(minios_win_t win, int *w, int *h) {
+    if (minios_canvas_bind(win) < 0) {
+        if (w) *w = 0;
+        if (h) *h = 0;
+        return -1;
+    }
+    minios_canvas_size(w, h);
+    return 0;
+}
+
 static inline int minios_klog_read(char *buf, uint32_t cap) {
     uint32_t ret;
     __asm__ __volatile__("int $0x80"
