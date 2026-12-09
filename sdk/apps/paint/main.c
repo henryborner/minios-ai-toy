@@ -16,6 +16,7 @@
 
 #include <minios.h>
 #include <ui_kit.h>
+#include <ui_app.h>
 
 #define MAX_W       600
 #define MENU_H      22
@@ -57,6 +58,10 @@ static UiFileDlg g_fdlg;
 static int  g_fdlg_mode = 0; /* 0=none, 1=Open, 2=Save As */
 static int  g_paint_quit = 0;
 static int  g_prompt_fresh = 0;
+static minios_win_t g_pal_win;
+static UiCtx g_pal_ui;
+static int  g_pal_dirty;
+static int  g_pal_changed;
 static char g_prompt_buf[256];
 
 /* Incremental (non-blocking) PPM save state */
@@ -791,6 +796,32 @@ static void start_prompt(int mode) {
     g_prompt_buf[sizeof(g_prompt_buf) - 1] = '\0';
 }
 
+static void draw_palette_window(void) {
+    if (!g_pal_win)
+        return;
+    (void)minios_canvas_bind(g_pal_win);
+    ui_ctx_begin_frame(&g_pal_ui);
+    minios_canvas_clear(ui_bg());
+    ui_text_clip(8, 6, "Palette", g_pal_ui.w - 16, ui_pri());
+    for (int i = 0; i < N_SWATCH; i++) {
+        int x = 8 + (i % 7) * 26;
+        int y = 24 + (i / 7) * 26;
+        uint32_t col = MINIOS_COLOR_RGB32 | (k_swatches[i] & 0x00FFFFFFu);
+        minios_canvas_rect(x, y, 22, 22, col);
+        if (g_color == k_swatches[i])
+            minios_canvas_box(x - 1, y - 1, 24, 24, ui_accent());
+        if (ui_hit(g_pal_ui.mx, g_pal_ui.my, x, y, 22, 22) &&
+            g_pal_ui.mouse_pressed) {
+            g_color = k_swatches[i];
+            g_pal_changed = 1;
+            strcpy(g_status, "Palette color selected");
+        }
+    }
+    ui_ctx_end_frame(&g_pal_ui);
+    g_pal_dirty = 0;
+    (void)minios_canvas_bind(0);
+}
+
 int main(int argc, char **argv) {
     int selftest = 0;
     strcpy(g_path, "ART.PPM");
@@ -853,6 +884,13 @@ int main(int argc, char **argv) {
     g_ui.w = g_w; g_ui.h = g_h;
     minios_canvas_batch(1);
     minios_canvas_capture(1);
+    g_pal_win = minios_win_create("Palette", 210, 100,
+                                  MINIOS_WIN_TOOL | MINIOS_WIN_NO_FOCUS, 0);
+    if (g_pal_win) {
+        ui_ctx_init_win(&g_pal_ui, g_pal_win);
+        g_pal_dirty = 1;
+    }
+    (void)minios_canvas_bind(0);
     redraw_all();
 
     if (selftest) {
@@ -861,6 +899,10 @@ int main(int argc, char **argv) {
         draw_circle_buf(56, 40, 20, 0x000078D4u);
         flood_fill(56, 40, 0x00FACC15u);
         redraw_all();
+        if (g_pal_win) {
+            minios_win_destroy(g_pal_win);
+            g_pal_win = 0;
+        }
         minios_canvas_capture(0);
         minios_canvas_batch(0);
         minios_canvas_close();
@@ -877,6 +919,21 @@ int main(int argc, char **argv) {
     while (running) {
         struct minios_canvas_event ev;
         int got_ev = 0;
+        (void)minios_canvas_bind(0);
+        if (g_pal_win) {
+            struct minios_canvas_event pev;
+            while (minios_win_event(g_pal_win, &pev) > 0) {
+                if (pev.closed || pev.type == MINIOS_EV_CLOSE) {
+                    minios_win_destroy(g_pal_win);
+                    g_pal_win = 0;
+                    break;
+                }
+                ui_ctx_event(&g_pal_ui, &pev);
+                g_pal_dirty = 1;
+                got_ev = 1;
+            }
+            (void)minios_canvas_bind(0);
+        }
         while (minios_canvas_event(&ev)) {
             got_ev = 1;
             ui_ctx_event(&g_ui, &ev);
@@ -1081,12 +1138,28 @@ int main(int argc, char **argv) {
             step_save_ppm();
         if (minios_poll_ctrl_c())
             break;
-        if (!got_ev && !g_save_fp)
-            (void)minios_canvas_wait(250u);
+        if (g_pal_win && g_pal_dirty)
+            draw_palette_window();
+        if (g_pal_changed) {
+            g_pal_changed = 0;
+            g_ui.dirty = 1;
+            redraw_all();
+        }
+        if (!got_ev && !g_save_fp) {
+            if (g_pal_win)
+                minios_sleep_ms(30);
+            else
+                (void)minios_canvas_wait(250u);
+        }
     }
 
     while (g_save_fp)
         step_save_ppm();
+    if (g_pal_win) {
+        minios_win_destroy(g_pal_win);
+        g_pal_win = 0;
+    }
+    (void)minios_canvas_bind(0);
     minios_canvas_capture(0);
     minios_canvas_batch(0);
     minios_canvas_close();

@@ -18,6 +18,7 @@
 #include <string.h>
 #include <minios.h>
 #include <ui_kit.h>
+#include <ui_app.h>
 
 #define MENU_H     22
 #define TOOLBAR_H  28
@@ -50,6 +51,9 @@ static struct file_item g_all[MAX_FILES];
 static int g_vis[MAX_FILES];
 static int g_all_n = 0;
 static int g_vis_n = 0;
+static minios_win_t g_props_win;
+static UiCtx g_props_ui;
+static int g_props_dirty;
 static int g_cat = 0;
 static int g_sel = 0;
 static int g_scroll = 0;
@@ -2075,6 +2079,38 @@ static int run_desktop(void) {
     return 0;
 }
 
+static void draw_props_window(void) {
+    if (!g_props_win)
+        return;
+    (void)minios_canvas_bind(g_props_win);
+    ui_ctx_begin_frame(&g_props_ui);
+    minios_canvas_clear(ui_bg());
+    ui_text_clip(8, 8, "Properties", g_props_ui.w - 16, ui_pri());
+    const struct file_item *it = selected_item();
+    if (!it) {
+        ui_text_clip(8, 32, "(no selection)", g_props_ui.w - 16, ui_sec());
+    } else {
+        char buf[300];
+        char szb[24];
+        fmt_size(szb, it->size);
+        ui_text_clip(8, 30, it->name, g_props_ui.w - 16, ui_pri());
+        snprintf(buf, sizeof(buf), "Type: %s", file_type_label(it->name, it->kind));
+        ui_text_clip(8, 48, buf, g_props_ui.w - 16, ui_sec());
+        snprintf(buf, sizeof(buf), "Size: %s", szb);
+        ui_text_clip(8, 66, buf, g_props_ui.w - 16, ui_sec());
+        const char *src = it->kind == 1u ? "MiniFS (RO)" :
+                          (it->kind == 2u ? "RAMFS (RW)" :
+                           (it->kind == 4u ? "FAT32 folder" : "FAT32 file"));
+        snprintf(buf, sizeof(buf), "Source: %s", src);
+        ui_text_clip(8, 84, buf, g_props_ui.w - 16, ui_sec());
+        snprintf(buf, sizeof(buf), "%s%s", g_cwd, it->name);
+        ui_text_clip(8, 104, buf, g_props_ui.w - 16, ui_pri());
+    }
+    ui_ctx_end_frame(&g_props_ui);
+    g_props_dirty = 0;
+    (void)minios_canvas_bind(0);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--desktop") == 0)
         return run_desktop();
@@ -2084,6 +2120,14 @@ int main(int argc, char **argv) {
     minios_canvas_config(580, 380, 360, 220, 0);
     minios_canvas_batch(1);
     minios_canvas_capture(1);
+
+    g_props_win = minios_win_create("Properties", 260, 150,
+                                    MINIOS_WIN_TOOL | MINIOS_WIN_NO_FOCUS, 0);
+    if (g_props_win) {
+        ui_ctx_init_win(&g_props_ui, g_props_win);
+        g_props_dirty = 1;
+    }
+    (void)minios_canvas_bind(0);
 
     UiCtx ui;
     ui_ctx_init(&ui);
@@ -2120,6 +2164,20 @@ int main(int argc, char **argv) {
 
     while (!ui.closed) {
         struct minios_canvas_event ev;
+        (void)minios_canvas_bind(0);
+        if (g_props_win) {
+            struct minios_canvas_event pev;
+            while (minios_win_event(g_props_win, &pev) > 0) {
+                if (pev.closed || pev.type == MINIOS_EV_CLOSE) {
+                    minios_win_destroy(g_props_win);
+                    g_props_win = 0;
+                    break;
+                }
+                ui_ctx_event(&g_props_ui, &pev);
+                g_props_dirty = 1;
+            }
+            (void)minios_canvas_bind(0);
+        }
         while (minios_canvas_event(&ev) > 0) {
             int prev_w = ui.w;
             ui_ctx_event(&ui, &ev);
@@ -2133,10 +2191,17 @@ int main(int argc, char **argv) {
             ui.dirty = 1;
         }
 
-        if (!ui.dirty) {
-            (void)minios_canvas_wait(250u);
+        if (g_props_win && ui.dirty)
+            g_props_dirty = 1;
+        if (!ui.dirty && !g_props_dirty) {
+            if (g_props_win)
+                minios_sleep_ms(30);
+            else
+                (void)minios_canvas_wait(250u);
             continue;
         }
+        if (g_props_win && g_props_dirty)
+            draw_props_window();
 
         ui_ctx_begin_frame(&ui);
         int w = ui.w;
@@ -2630,7 +2695,7 @@ int main(int argc, char **argv) {
             else if (mi == 7) { trigger_copy(0); ui.dirty = 1; }
             else if (mi == 8) { trigger_copy(1); ui.dirty = 1; }
             else if (mi == 9) { paste_clipboard(); ui.dirty = 1; }
-            else if (mi == 10) { if (selected_item()) g_modal = MODAL_PROPS; ui.dirty = 1; }
+            else if (mi == 10) { if (selected_item() && g_props_win) { g_props_dirty = 1; (void)minios_win_focus(g_props_win); } ui.dirty = 1; }
             else if (mi == 11) trigger_rename(&ui);
             else if (mi == 12) trigger_delete(&ui);
             else if (mi == 14) {
@@ -2689,7 +2754,7 @@ int main(int argc, char **argv) {
             else if (ci == 5) trigger_copy(0);
             else if (ci == 6) trigger_copy(1);
             else if (ci == 7) paste_clipboard();
-            else if (ci == 8) { if (selected_item()) g_modal = MODAL_PROPS; }
+            else if (ci == 8) { if (selected_item() && g_props_win) { g_props_dirty = 1; (void)minios_win_focus(g_props_win); } }
             else if (ci == 9) trigger_rename(&ui);
             else if (ci == 10) trigger_delete(&ui);
             if (ci >= 0) ui.dirty = 1;
@@ -2834,6 +2899,11 @@ int main(int argc, char **argv) {
     }
 
     if (g_ppm_pix) { free(g_ppm_pix); g_ppm_pix = NULL; }
+    if (g_props_win) {
+        minios_win_destroy(g_props_win);
+        g_props_win = 0;
+    }
+    (void)minios_canvas_bind(0);
     minios_canvas_capture(0);
     minios_canvas_batch(0);
     minios_canvas_close();
