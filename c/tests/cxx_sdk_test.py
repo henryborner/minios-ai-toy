@@ -32,6 +32,8 @@ PROBE = r"""
 #include <assert.h>
 #include <complex.h>
 #include <minios.h>
+#include <ui_card.h>
+#include <ui_kit.h>
 
 void cxx_sdk_probe(void)
 {
@@ -41,6 +43,15 @@ void cxx_sdk_probe(void)
     (void)sin(1.0);
     (void)creal(CMPLX(1.0, 2.0));
     minios_serial_write("x", 1);
+
+    /* NULL must stay a null pointer constant in C++: `((void *)0)` does not
+     * convert implicitly to `const char *`. */
+    const char *nl = NULL;
+    buf[0] = nl ? 'y' : 'n';
+
+    /* Static-inline UI headers are part of the SDK and must parse as C++. */
+    UiFileDlg dlg;
+    ui_file_dlg_open(&dlg, 0, "C:/X");
     (void)p;
     abort();
 }
