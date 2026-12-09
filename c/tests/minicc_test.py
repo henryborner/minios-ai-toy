@@ -805,6 +805,11 @@ TESTS = [
     # complex/FP compound assignments, VLA and aggregate assignment.
     ("T_ASSIGN.BIN", "ASSIGN:PASS",
      [("T_ASSIGN.C", load_test_source("T_ASSIGN.C"))], []),
+    # XF-ASSIGN-006 regression: wide _BitInt / _Complex simple assignment from
+    # setjmp() must survive the longjmp return path (the destination address
+    # stays in the frame slot instead of on the stack).
+    ("T_XF006.BIN", "XF006:PASS",
+     [("T_XF006.C", load_test_source("T_XF006.C"))], []),
 ]
 
 

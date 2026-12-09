@@ -268,12 +268,23 @@ int main(void)
         CHECK(va[2] == 15 && j == 3, 90);
     }
 
-    /* 32-bit bit-field + 64-bit RHS: the divisor must not be truncated */
+    /* narrow signed bit-field + 64-bit RHS: the divisor must not be truncated */
     {
         struct B32 b;
         b.s = 31;
         b.s /= (1LL << 32);
         CHECK(b.s == 0, 91);
+    }
+
+    /* genuine 32-bit bit-field with a 64-bit RHS (XF-ASSIGN-005 coverage) */
+    {
+        struct { unsigned int u : 32; } f;
+        f.u = 0xFFFFFFFFu;
+        f.u /= (1LL << 32);
+        CHECK(f.u == 0, 110);
+        f.u = 0xFFFFFFFFu;
+        f.u %= (1LL << 32);
+        CHECK(f.u == 0xFFFFFFFFu, 111);
     }
 
     /* long-running divmod loop: catches stack drift that one-shot cases miss */
