@@ -82,6 +82,10 @@ static UiCtx g_find_ui;
 static int g_find_replace;
 static int g_find_dirty;
 static int g_editor_dirty;
+static minios_win_t g_confirm_win;
+static UiCtx g_confirm_ui;
+static int g_confirm_dirty;
+static UiCtx *g_main_ui;
 
 #define UNDO_MAX 16
 #define UNDO_MEM_CAP (256 * 1024)
@@ -97,6 +101,7 @@ static int g_pasting = 0;
 
 static void ed_undo_clear(void);
 static void open_find_window(int replace);
+static void open_confirm_window(int action);
 
 static const char *const k_menus[3] = { "File", "Edit", "View" };
 static const char *const k_menu_file[9] = {
@@ -1045,7 +1050,7 @@ static void request_action(UiCtx *u, int action) {
     if (action == PEND_NEW) {
         if (g_mod) {
             g_pending = PEND_NEW;
-            g_modal = MODAL_CONFIRM;
+            open_confirm_window(PEND_NEW);
             u->dirty = 1;
         } else {
             reset_buffer("NEW.TXT");
@@ -1055,7 +1060,7 @@ static void request_action(UiCtx *u, int action) {
     } else if (action == PEND_OPEN) {
         if (g_mod) {
             g_pending = PEND_OPEN;
-            g_modal = MODAL_CONFIRM;
+            open_confirm_window(PEND_OPEN);
             u->dirty = 1;
         } else {
             ui_file_dlg_open(&g_fdlg, 0, g_name);
@@ -1065,7 +1070,7 @@ static void request_action(UiCtx *u, int action) {
     } else if (action == PEND_EXIT) {
         if (g_mod) {
             g_pending = PEND_EXIT;
-            g_modal = MODAL_CONFIRM;
+            open_confirm_window(PEND_EXIT);
             u->dirty = 1;
         } else {
             u->closed = 1;
@@ -1596,6 +1601,82 @@ static void draw_find_window(void) {
         close_find_window();
 }
 
+static void perform_pending_action(int act) {
+    UiCtx *u = g_main_ui;
+    if (!u)
+        return;
+    if (act == PEND_NEW) {
+        reset_buffer("NEW.TXT");
+        strcpy(g_status, "New document: NEW.TXT");
+    } else if (act == PEND_OPEN) {
+        ui_file_dlg_open(&g_fdlg, 0, g_name);
+        g_modal = MODAL_OPEN;
+    } else if (act == PEND_EXIT) {
+        u->closed = 1;
+    }
+    u->dirty = 1;
+}
+
+static void close_confirm_window(void) {
+    if (g_confirm_win) {
+        (void)minios_win_destroy(g_confirm_win);
+        g_confirm_win = 0;
+    }
+    g_confirm_dirty = 0;
+    g_pending = PEND_NONE;
+    (void)minios_canvas_bind(0);
+}
+
+static void open_confirm_window(int action) {
+    if (g_confirm_win)
+        return;
+    g_pending = action;
+    g_confirm_win = minios_win_create("Unsaved Changes", 380, 170,
+                                      MINIOS_WIN_MODAL | MINIOS_WIN_DIALOG, 0);
+    if (!g_confirm_win) {
+        g_modal = MODAL_CONFIRM; /* fallback to the old overlay */
+        return;
+    }
+    ui_ctx_init_win(&g_confirm_ui, g_confirm_win);
+    (void)minios_canvas_bind(g_confirm_win);
+    (void)minios_canvas_capture(1);
+    g_confirm_ui.focus_id = 9101;
+    g_confirm_dirty = 1;
+    (void)minios_canvas_bind(0);
+}
+
+static void draw_confirm_window(void) {
+    if (!g_confirm_win)
+        return;
+    (void)minios_canvas_bind(g_confirm_win);
+    ui_ctx_begin_frame(&g_confirm_ui);
+    minios_canvas_clear(ui_bg());
+    ui_text_clip(12, 10, "Unsaved Changes", g_confirm_ui.w - 24, ui_pri());
+    ui_text_clip(12, 36, "The document has unsaved changes.", g_confirm_ui.w - 24, ui_sec());
+    ui_text_clip(12, 56, "Discard changes and continue?", g_confirm_ui.w - 24, ui_sec());
+    int discard = 0, cancel = 0;
+    if (ui_btn(&g_confirm_ui, 9101, 12, 96, 110, 26, "Discard", 1))
+        discard = 1;
+    if (ui_btn(&g_confirm_ui, 9102, g_confirm_ui.w - 122, 96, 110, 26,
+               "Cancel", 0))
+        cancel = 1;
+    if (g_confirm_ui.key == MINIOS_KEY_ESC)
+        cancel = 1;
+    ui_ctx_end_frame(&g_confirm_ui);
+    g_confirm_dirty = 0;
+    (void)minios_canvas_bind(0);
+    if (discard) {
+        int act = g_pending;
+        close_confirm_window();
+        perform_pending_action(act);
+    } else if (cancel) {
+        close_confirm_window();
+        strcpy(g_status, "Cancelled");
+        if (g_main_ui)
+            g_main_ui->dirty = 1;
+    }
+}
+
 int main(int argc, char **argv) {
     const char *init_path = (argc >= 2 && argv[1][0]) ? argv[1] : "NOTES.TXT";
     load_file(init_path);
@@ -1616,6 +1697,7 @@ int main(int argc, char **argv) {
 
     UiCtx ui;
     ui_ctx_init(&ui);
+    g_main_ui = &ui;
     int last_theme = minios_get_theme();
     char last_title[48] = "";
 
@@ -1647,6 +1729,21 @@ int main(int argc, char **argv) {
             }
             (void)minios_canvas_bind(0);
         }
+        if (g_confirm_win) {
+            struct minios_canvas_event cev;
+            while (minios_win_event(g_confirm_win, &cev) > 0) {
+                if (cev.closed || cev.type == MINIOS_EV_CLOSE) {
+                    g_pending = PEND_NONE;
+                    close_confirm_window();
+                    strcpy(g_status, "Cancelled");
+                    if (g_main_ui) g_main_ui->dirty = 1;
+                    break;
+                }
+                ui_ctx_event(&g_confirm_ui, &cev);
+                g_confirm_dirty = 1;
+            }
+            (void)minios_canvas_bind(0);
+        }
         while (minios_canvas_event(&ev) > 0)
             ui_ctx_event(&ui, &ev);
         if (g_editor_dirty) {
@@ -1657,6 +1754,8 @@ int main(int argc, char **argv) {
             g_props_dirty = 1;
         if (g_find_win && ui.dirty)
             g_find_dirty = 1;
+        if (g_confirm_win && ui.dirty)
+            g_confirm_dirty = 1;
 
         int tnow = minios_get_theme();
         if (tnow != last_theme) {
@@ -1664,8 +1763,8 @@ int main(int argc, char **argv) {
             ui.dirty = 1;
         }
 
-        if (!ui.dirty && !g_props_dirty && !g_find_dirty) {
-            if (g_props_win || g_find_win)
+        if (!ui.dirty && !g_props_dirty && !g_find_dirty && !g_confirm_dirty) {
+            if (g_props_win || g_find_win || g_confirm_win)
                 minios_sleep_ms(30);
             else
                 (void)minios_canvas_wait(250u);
@@ -1675,6 +1774,8 @@ int main(int argc, char **argv) {
             draw_props_window();
         if (g_find_win && g_find_dirty)
             draw_find_window();
+        if (g_confirm_win && g_confirm_dirty)
+            draw_confirm_window();
 
         if (ui.close_requested)
             request_action(&ui, PEND_EXIT);
@@ -2218,6 +2319,10 @@ int main(int argc, char **argv) {
     }
 
     ed_undo_clear();
+    if (g_confirm_win) {
+        minios_win_destroy(g_confirm_win);
+        g_confirm_win = 0;
+    }
     if (g_find_win) {
         minios_win_destroy(g_find_win);
         g_find_win = 0;

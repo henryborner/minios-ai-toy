@@ -19,6 +19,7 @@
 > - 已补：**TreeView / Toast / PropertyGrid**（`sdk/include/ui_widgets_extra.h`）；`WDEMO.MEX` 跑通树、属性表、Toast。
 > - 已补：**嵌套 modal**（`struct task.modal_stack[4]`，创建 push、destroy/hide pop，焦点始终回栈顶）；owner close 在 `UiApp` 层递归销毁子窗口，并由 `on_close` 决定是否放行。
 > - 已补：Notepad 的 `Properties` 工具窗与 **真正的 Find/Replace modal 窗口**；Ctrl+F / Ctrl+H 打开，主编辑区被阻塞，键盘输入进入 Find 文本框。
+> - 已补：Notepad 的 **Unsaved Changes 独立 modal**：修改后点 `[x]` 会弹出真正的模态确认窗，Discard / Cancel 都走独立窗口，旧 overlay 仅作为创建失败时的 fallback。
 > - 已补：Files 的 `Properties` 工具窗、Paint 的 `Palette` 工具窗（均无任务栏、NO_FOCUS 启动）；旧的应用内属性/调色板仍保留作为 fallback。
 > - 尚未实现：`gui_lock` 对全部窗口表写入的覆盖、TreeView 懒加载/滚动条细节、自动化 [x]/modal 点击回归。字体仍按 Phase F 延后。
 
