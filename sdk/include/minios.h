@@ -314,6 +314,7 @@ struct minios_canvas_cmd; /* full definition later in this header */
 #define MINIOS_WIN_POPUP      0x00000800u
 #define MINIOS_WIN_NO_TASKBAR 0x00001000u
 #define MINIOS_WIN_DIALOG     0x00008000u
+#define MINIOS_WIN_NO_FOCUS   0x00002000u
 
 #ifndef MINIOS_WIN_CREATE_DEFINED
 #define MINIOS_WIN_CREATE_DEFINED

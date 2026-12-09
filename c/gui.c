@@ -4651,12 +4651,8 @@ u32 gui_win_open(const char *title, int w, int h, u32 flags, u32 parent) {
     u32 pid = kernel_current_pid();
     if (flags & GUI_CANVAS_DESKTOP)
         return 0; /* only the kernel desktop canvas may use this bit */
-    if (flags & (GUI_WIN_TOOL | GUI_WIN_MODAL | GUI_WIN_DIALOG | GUI_WIN_POPUP)) {
-        /* A legacy owner has no handle, so allow a parentless tool window.
-         * Modal/dialog still require a real owner. */
-        if (parent == 0u && !(flags & GUI_WIN_TOOL))
-            return 0;
-    }
+    /* A legacy owner has no handle, so parentless tool/modal/dialog windows are
+     * allowed; the task's modal stack still blocks the legacy owner. */
     if (parent) {
         int ps = canvas_slot_for_handle(parent, pid);
         if (ps < 0)
@@ -4711,7 +4707,8 @@ u32 gui_win_open(const char *title, int w, int h, u32 flags, u32 parent) {
     wins[id].flags = flags & (GUI_CANVAS_FIXED_SIZE | GUI_CANVAS_CLOSE_CONFIRM |
                               GUI_CANVAS_DESKTOP | GUI_CANVAS_FULLSCREEN |
                               GUI_WIN_RESIZABLE | GUI_WIN_TOOL | GUI_WIN_MODAL |
-                              GUI_WIN_POPUP | GUI_WIN_NO_TASKBAR | GUI_WIN_DIALOG);
+                              GUI_WIN_POPUP | GUI_WIN_NO_TASKBAR | GUI_WIN_DIALOG |
+                              GUI_WIN_NO_FOCUS);
     wins[id].min_w = 0;
     wins[id].min_h = 0;
     wins[id].maximized = 0;
@@ -4745,8 +4742,13 @@ u32 gui_win_open(const char *title, int w, int h, u32 flags, u32 parent) {
     for (int k = 0; k < 8; k++)
         cs->key_bits[k] = 0;
     cs->unpublished.count = 0;
-    focus_window(id);
-    mark_window(id);
+    if (!(flags & GUI_WIN_NO_FOCUS)) {
+        focus_window(id);
+    } else {
+        wins[id].visible = 1;
+        wins[id].minimized = 0;
+        mark_window(id);
+    }
     mark_taskbar();
     if (list_open)
         mark_rect(LIST_X, list_y(), LIST_W + SHADOW_PX, list_height() + SHADOW_PX);

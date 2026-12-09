@@ -77,6 +77,11 @@ static int g_truncated = 0;
 static minios_win_t g_props_win;
 static UiCtx g_props_ui;
 static int g_props_dirty;
+static minios_win_t g_find_win;
+static UiCtx g_find_ui;
+static int g_find_replace;
+static int g_find_dirty;
+static int g_editor_dirty;
 
 #define UNDO_MAX 16
 #define UNDO_MEM_CAP (256 * 1024)
@@ -91,6 +96,7 @@ static int g_undo_typing = 0;
 static int g_pasting = 0;
 
 static void ed_undo_clear(void);
+static void open_find_window(int replace);
 
 static const char *const k_menus[3] = { "File", "Edit", "View" };
 static const char *const k_menu_file[9] = {
@@ -1311,8 +1317,7 @@ static void handle_editor_key(UiCtx *u, int k, int vis_rows, int vis_cols) {
         return;
     }
     if (k == 6) { /* Ctrl+F */
-        strcpy(g_prompt_buf, g_find_buf);
-        g_modal = MODAL_FIND;
+        open_find_window(0);
         u->dirty = 1;
         return;
     }
@@ -1322,8 +1327,7 @@ static void handle_editor_key(UiCtx *u, int k, int vis_rows, int vis_cols) {
         return;
     }
     if (k == 21) { /* Ctrl+U */
-        strcpy(g_prompt_buf, g_find_buf);
-        g_modal = MODAL_REPL_FIND;
+        open_find_window(1);
         u->dirty = 1;
         return;
     }
@@ -1344,8 +1348,7 @@ static void handle_editor_key(UiCtx *u, int k, int vis_rows, int vis_cols) {
         return;
     }
     if (k == 8 && ctrl) { /* Ctrl+H replace */
-        strcpy(g_prompt_buf, g_find_buf);
-        g_modal = MODAL_REPL_FIND;
+        open_find_window(1);
         u->dirty = 1;
         return;
     }
@@ -1511,6 +1514,88 @@ static void draw_props_window(void) {
     (void)minios_canvas_bind(0);
 }
 
+static void close_find_window(void) {
+    if (g_find_win) {
+        (void)minios_win_destroy(g_find_win);
+        g_find_win = 0;
+    }
+    g_find_dirty = 0;
+    (void)minios_canvas_bind(0);
+}
+
+static void open_find_window(int replace) {
+    if (g_find_win) {
+        if (g_find_replace == replace) {
+            g_find_dirty = 1;
+            (void)minios_win_focus(g_find_win);
+            return;
+        }
+        close_find_window();
+    }
+    g_find_replace = replace;
+    g_find_win = minios_win_create(replace ? "Replace" : "Find",
+                                   360, replace ? 210 : 160,
+                                   MINIOS_WIN_MODAL | MINIOS_WIN_DIALOG, 0);
+    if (!g_find_win) {
+        strcpy(g_status, "Cannot open Find window");
+        return;
+    }
+    ui_ctx_init_win(&g_find_ui, g_find_win);
+    (void)minios_canvas_bind(g_find_win);
+    (void)minios_canvas_capture(1);
+    g_find_ui.focus_id = 9001;
+    g_find_ui.cursor_pos = (int)strlen(g_find_buf);
+    g_find_ui.sel_anchor = g_find_ui.cursor_pos;
+    g_find_dirty = 1;
+    (void)minios_canvas_bind(0);
+}
+
+static void draw_find_window(void) {
+    if (!g_find_win)
+        return;
+    (void)minios_canvas_bind(g_find_win);
+    ui_ctx_begin_frame(&g_find_ui);
+    minios_canvas_clear(ui_bg());
+    ui_text_clip(10, 10, g_find_replace ? "Replace" : "Find",
+                 g_find_ui.w - 20, ui_pri());
+    ui_text_clip(10, 30, "Find:", 50, ui_sec());
+    int enter = ui_textbox(&g_find_ui, 9001, 10, 42, g_find_ui.w - 20, 24,
+                           g_find_buf, (int)sizeof(g_find_buf), "text");
+    int by = 78;
+    if (g_find_replace) {
+        ui_text_clip(10, 72, "Replace with:", 90, ui_sec());
+        (void)ui_textbox(&g_find_ui, 9002, 10, 84, g_find_ui.w - 20, 24,
+                         g_repl_buf, (int)sizeof(g_repl_buf), "replacement");
+        by = 120;
+    }
+    int action = 0;
+    if (ui_btn(&g_find_ui, 9010, 10, by, 90, 24, "Find Next", 1)) {
+        ed_find_next(24, 80);
+        g_editor_dirty = 1;
+        action = 1;
+    }
+    if (g_find_replace && ui_btn(&g_find_ui, 9011, 108, by, 100, 24,
+                                 "Replace All", 0)) {
+        ed_replace_all(g_find_buf, g_repl_buf);
+        g_editor_dirty = 1;
+        action = 1;
+    }
+    if (ui_btn(&g_find_ui, 9012, g_find_ui.w - 88, by, 78, 24, "Close", 0))
+        action = 2;
+    if (enter == 1) {
+        ed_find_next(24, 80);
+        g_editor_dirty = 1;
+        action = 1;
+    }
+    if (g_find_ui.key == MINIOS_KEY_ESC)
+        action = 2;
+    ui_ctx_end_frame(&g_find_ui);
+    g_find_dirty = 0;
+    (void)minios_canvas_bind(0);
+    if (action == 2)
+        close_find_window();
+}
+
 int main(int argc, char **argv) {
     const char *init_path = (argc >= 2 && argv[1][0]) ? argv[1] : "NOTES.TXT";
     load_file(init_path);
@@ -1522,7 +1607,7 @@ int main(int argc, char **argv) {
     minios_canvas_capture(1);
 
     g_props_win = minios_win_create("Properties", 240, 180,
-                                    MINIOS_WIN_TOOL, 0);
+                                    MINIOS_WIN_TOOL | MINIOS_WIN_NO_FOCUS, 0);
     if (g_props_win) {
         ui_ctx_init_win(&g_props_ui, g_props_win);
         g_props_dirty = 1;
@@ -1550,10 +1635,28 @@ int main(int argc, char **argv) {
             }
             (void)minios_canvas_bind(0);
         }
+        if (g_find_win) {
+            struct minios_canvas_event fev;
+            while (minios_win_event(g_find_win, &fev) > 0) {
+                if (fev.closed || fev.type == MINIOS_EV_CLOSE) {
+                    close_find_window();
+                    break;
+                }
+                ui_ctx_event(&g_find_ui, &fev);
+                g_find_dirty = 1;
+            }
+            (void)minios_canvas_bind(0);
+        }
         while (minios_canvas_event(&ev) > 0)
             ui_ctx_event(&ui, &ev);
+        if (g_editor_dirty) {
+            ui.dirty = 1;
+            g_editor_dirty = 0;
+        }
         if (g_props_win && ui.dirty)
             g_props_dirty = 1;
+        if (g_find_win && ui.dirty)
+            g_find_dirty = 1;
 
         int tnow = minios_get_theme();
         if (tnow != last_theme) {
@@ -1561,8 +1664,8 @@ int main(int argc, char **argv) {
             ui.dirty = 1;
         }
 
-        if (!ui.dirty && !g_props_dirty) {
-            if (g_props_win)
+        if (!ui.dirty && !g_props_dirty && !g_find_dirty) {
+            if (g_props_win || g_find_win)
                 minios_sleep_ms(30);
             else
                 (void)minios_canvas_wait(250u);
@@ -1570,6 +1673,8 @@ int main(int argc, char **argv) {
         }
         if (g_props_win && g_props_dirty)
             draw_props_window();
+        if (g_find_win && g_find_dirty)
+            draw_find_window();
 
         if (ui.close_requested)
             request_action(&ui, PEND_EXIT);
@@ -1892,15 +1997,13 @@ int main(int argc, char **argv) {
                 g_col = (int)strlen(g_lines[g_row]);
                 ensure_cursor_visible(vis_rows, vis_cols);
             } else if (mi == 14) {
-                strcpy(g_prompt_buf, g_find_buf);
-                g_modal = MODAL_FIND;
+                open_find_window(0);
                 ui.dirty = 1;
             } else if (mi == 15) {
                 ed_find_next(vis_rows, vis_cols);
                 ui.dirty = 1;
             } else if (mi == 16) {
-                strcpy(g_prompt_buf, g_find_buf);
-                g_modal = MODAL_REPL_FIND;
+                open_find_window(1);
                 ui.dirty = 1;
             } else if (mi == 17) {
                 fmt_int(g_prompt_buf, g_row + 1);
@@ -2115,6 +2218,10 @@ int main(int argc, char **argv) {
     }
 
     ed_undo_clear();
+    if (g_find_win) {
+        minios_win_destroy(g_find_win);
+        g_find_win = 0;
+    }
     if (g_props_win) {
         minios_win_destroy(g_props_win);
         g_props_win = 0;

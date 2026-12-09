@@ -2119,6 +2119,7 @@ static const char hdr_minios[] =
 "#define MINIOS_WIN_POPUP      0x00000800u\n"
 "#define MINIOS_WIN_NO_TASKBAR 0x00001000u\n"
 "#define MINIOS_WIN_DIALOG     0x00008000u\n"
+"#define MINIOS_WIN_NO_FOCUS   0x00002000u\n"
 "struct minios_win_create_req {\n"
 "    const char *title;\n"
 "    uint32_t w, h, flags, parent;\n"

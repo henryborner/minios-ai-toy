@@ -82,6 +82,7 @@ struct gui_canvas_cmd {
 #define GUI_WIN_POPUP      0x00000800u
 #define GUI_WIN_NO_TASKBAR 0x00001000u
 #define GUI_WIN_DIALOG     0x00008000u
+#define GUI_WIN_NO_FOCUS   0x00002000u
 
 struct gui_canvas_cfg {
     u32 w, h, min_w, min_h, flags;
