@@ -10,7 +10,10 @@ on:
 jobs:
   build-and-test:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # The full QEMU suite has been taking 44m48s-44m54s; 45 minutes left only a
+    # few seconds of margin on the slowest run.  60 keeps the suite honest
+    # without changing its normal cost.
+    timeout-minutes: 60
 
     steps:
       - name: Checkout repository
