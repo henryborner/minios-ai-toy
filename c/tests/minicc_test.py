@@ -1119,6 +1119,14 @@ def read_minifs(image: Path) -> dict[str, bytes]:
     return files
 
 
+class MiniFSOverflow(AssertionError):
+    """A rebuilt MiniFS would not fit the reserved region."""
+
+    def __init__(self, size: int) -> None:
+        self.size = size
+        super().__init__(f"MiniFS too large: {size} > {FS_MAX_BYTES}")
+
+
 def build_minifs(files: dict[str, bytes]) -> bytes:
     names = list(files.keys())
     dir_bytes = 8 + len(names) * 24
@@ -1142,15 +1150,40 @@ def build_minifs(files: dict[str, bytes]) -> bytes:
     fs += bytes(dir_sectors * 512 - len(fs))
     fs += payload
     if len(fs) > FS_MAX_BYTES:
-        raise AssertionError(f"MiniFS too large: {len(fs)} > {FS_MAX_BYTES}")
+        raise MiniFSOverflow(len(fs))
     return bytes(fs)
 
 
-def inject(image: Path, additions: list[tuple[str, Path]], outdir: Path) -> Path:
+def inject(image: Path, additions: list[tuple[str, Path]], outdir: Path,
+           keep: set[str] | None = None) -> Path:
+    """Rebuild the image's MiniFS with `additions` appended.
+
+    `keep` restricts the base file set carried over (None keeps every file).
+    Large corpora must pass an explicit allowlist: the shipped image is a demo
+    set (UI programs included) and its free space is not budgeted for them.
+    """
     files = read_minifs(image)
+    if keep is not None:
+        if not keep:
+            raise AssertionError("inject: keep set must not be empty")
+        missing = sorted(keep - set(files))
+        if missing:
+            raise AssertionError(f"inject: keep names not in image: {missing}")
+        files = {name: data for name, data in files.items() if name in keep}
+    base_bytes = len(build_minifs(files))
     for name, path in additions:
         files[name.upper()] = path.read_bytes()
-    fs = build_minifs(files)
+    try:
+        fs = build_minifs(files)
+    except MiniFSOverflow as exc:
+        total = exc.size
+        raise AssertionError(
+            f"MiniFS too large: base={base_bytes:,} need={total - base_bytes:,} "
+            f"total={total:,} limit={FS_MAX_BYTES:,} "
+            f"shortfall={total - FS_MAX_BYTES:,}") from None
+    slack = FS_MAX_BYTES - len(fs)
+    print(f"[inject] base={base_bytes:,} need={len(fs) - base_bytes:,} "
+          f"total={len(fs):,} limit={FS_MAX_BYTES:,} slack={slack:,}")
     data = bytearray(image.read_bytes())
     data[FS_OFFSET:FS_OFFSET + FS_MAX_BYTES] = bytes(FS_MAX_BYTES)
     data[FS_OFFSET:FS_OFFSET + len(fs)] = fs

@@ -42,6 +42,14 @@ UMPZ_LOAD_MAX = 0x000EC000
 UMPZ_SCRATCH_MAX = 0x00100000
 
 
+# MiniFS headroom policy: generic test harnesses inject their own binaries into
+# the shipped image (c/tests/minicc_test.py inject()), so the product must never
+# fill the region down to the last sector.  This is a hygiene floor only: it
+# cannot cover large injectors (the QEMU matrix prunes the base file set
+# instead), it just stops the shipped image from silently consuming all slack.
+FS_RESERVE_SECTORS = 128
+
+
 def build_minifs(files: list[tuple[str, Path]]) -> bytes:
     dir_bytes = 8 + len(files) * 24
     dir_sectors = (dir_bytes + 511) // 512
@@ -484,6 +492,16 @@ def main() -> int:
         ("HELLO.C", CDIR / "minicc" / "examples" / "HELLO.C"),
         ("DRAW.C", CDIR / "minicc" / "examples" / "DRAW.C"),
     ])
+    # Enforce the MiniFS headroom before anything is written to disk: a failed
+    # build must not leave a budget-breaking MiniOS-C.img behind.
+    fs_sectors_total = SAVEFS_LBA - FS_LBA
+    fs_sectors_free = fs_sectors_total - len(fs) // 512
+    if fs_sectors_free < FS_RESERVE_SECTORS:
+        raise SystemExit(
+            f"[minifs] free {fs_sectors_free} sectors "
+            f"({fs_sectors_free * 512:,} bytes) < reserve "
+            f"{FS_RESERVE_SECTORS} sectors ({FS_RESERVE_SECTORS * 512:,} bytes)")
+
     pack_bin = BUILD / "pack.bin"
     minifs_bin = BUILD / "minifs.bin"
     pack_bin.write_bytes(pack)
@@ -577,11 +595,9 @@ def main() -> int:
     print(f"[pack]   {len(pack):>6} bytes at offset {PACK_OFFSET} (LBA {1+KERNEL_SECTORS}..{KERNEL_SECTORS+PACK_SECTORS})")
     print(f"[stage2] {len(stage2_data):>6} bytes at offset {STAGE2_OFFSET} (LBA {STAGE2_LBA})")
     print(f"[minifs] {len(fs):>6} bytes at offset {FS_OFFSET} (LBA {FS_LBA}..{FS_LBA + len(fs)//512 - 1})")
-    fs_sectors_total = SAVEFS_LBA - FS_LBA
-    fs_sectors_used = len(fs) // 512
-    fs_sectors_free = fs_sectors_total - fs_sectors_used
-    print(f"[minifs] used {fs_sectors_used} sectors, free {fs_sectors_free} sectors "
-          f"({fs_sectors_free * 512:,} bytes) before SAVEFS_LBA {SAVEFS_LBA}")
+    print(f"[minifs] used {len(fs) // 512} sectors, free {fs_sectors_free} sectors "
+          f"({fs_sectors_free * 512:,} bytes, reserve >= {FS_RESERVE_SECTORS * 512:,}) "
+          f"before SAVEFS_LBA {SAVEFS_LBA}")
     print(f"[savefs] {260*512:>6} bytes reserved at LBA {SAVEFS_LBA}..2819")
     print(f"[image]  {IMAGE.name}: {len(image):,} bytes")
     print(f"[sha256] {digest}")

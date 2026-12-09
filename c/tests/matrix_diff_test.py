@@ -58,6 +58,15 @@ HOST_EXE = ROOT / "c" / "minicc" / "build" / "minicc_host.exe"
 BUILD_SCRIPT = ROOT / "c" / "minicc" / "build_minicc.py"
 CLANG = Path(r"C:/msys64/ucrt64/bin/clang.exe")
 
+# The matrix compiles its batches on the host and only `exec`s them in the
+# guest, so the image only needs the boot path: the kernel spawns SHELL.MEX at
+# boot (kernel_spawn_shell) and `exec` is a shell builtin.  MPY.BIN/CC.MEX are
+# not used by this path.  The other ~632 KiB (673,328 - 26,690 B: demo
+# programs, FILES/EDIT, the unused MPY/CC binaries) would push the
+# 1,011,712-byte MiniFS region over the limit once the batch binaries are
+# injected.
+WARM_KEEP = {"SHELL.MEX"}
+
 # M18: optimisation flag handed to every MiniCC invocation (`-O0` keeps the
 # exact unoptimized output; `--opt -O1` exercises the optimizer).
 OPT_FLAGS = []
@@ -1110,7 +1119,7 @@ def guest_run(td: Path, images: list[tuple[str, int]]) -> dict[str, dict[str, tu
         raise MatrixFailure("MiniOS-C.img has an unexpected size")
 
     additions = [(name, td / name) for name, _ in images]
-    image = inject(IMAGE, additions, td)
+    image = inject(IMAGE, additions, td, keep=WARM_KEEP)
     log = td / "matrix-serial.log"
     per_batch: dict[str, dict[str, tuple[int, str]]] = {}
     try:
