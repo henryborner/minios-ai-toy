@@ -1326,11 +1326,11 @@ static int __attribute__((unused)) canvas_first_window(void) {
 static int canvas_alloc_slot(void) {
     for (int i = 0; i < canvas_live; i++) {
         if (!canvases[i].open && canvases[i].owner_pid == 0 &&
-            canvases[i].refs == 0 && !canvases[i].reaping) {
-            /* Reuse a closed slot: release any buffers still held, then clear
-             * all per-window state so a new handle cannot inherit stale
-             * focus/capture/queue data. */
-            canvas_free_bufs(i);
+            canvases[i].refs == 0 && !canvases[i].reaping &&
+            !canvases[i].buf && !canvases[i].back) {
+            /* Reuse a fully reclaimed slot only.  A closed slot with buffers is
+             * left for gui_reap_canvases() in task 0; a syscall must never free
+             * pages while the compositor may still hold a borrow. */
             struct canvas_state *cs = &canvases[i];
             u16 gen = cs->gen;
             int wid = cs->win_id;
@@ -1361,7 +1361,7 @@ static int canvas_alloc_slot(void) {
     return slot;
 }
 
-static int canvas_current_slot(void) {
+static int canvas_current_slot_only(void) {
     u32 h = kernel_current_canvas_handle();
     int s;
     if (h) {
@@ -1373,6 +1373,13 @@ static int canvas_current_slot(void) {
         if (s < 0)
             return -1;
     }
+    return s;
+}
+
+static int canvas_current_slot(void) {
+    int s = canvas_current_slot_only();
+    if (s < 0)
+        return -1;
     canvas_active = &canvases[s];
     return s;
 }
@@ -1392,17 +1399,23 @@ int gui_canvas_is_open(void) {
 }
 
 int gui_canvas_capture_state(void) {
-    if (canvas_current_slot() < 0)
+    int slot = canvas_current_slot_only();
+    if (slot < 0)
         return 0;
-    return (canvas_key_capture ? GUI_CAPTURE_KEYBOARD : 0) |
-           (canvas_mouse_lock ? GUI_CAPTURE_MOUSE : 0);
+    return (canvases[slot].key_capture ? GUI_CAPTURE_KEYBOARD : 0) |
+           (canvases[slot].mouse_lock ? GUI_CAPTURE_MOUSE : 0);
 }
 
 void gui_canvas_capture(int flags) {
-    if (canvas_current_slot() < 0)
+    int slot = canvas_current_slot_only();
+    if (slot < 0)
         return;
     gui_lock();
-    struct canvas_state *cs = canvas_active;
+    struct canvas_state *cs = &canvases[slot];
+    if (!cs->open) {
+        gui_unlock();
+        return;
+    }
     int old_lock = cs->mouse_lock;
     int old_keys = cs->key_capture;
     int new_lock = ((flags & GUI_CAPTURE_MOUSE) != 0) &&
@@ -1419,7 +1432,6 @@ void gui_canvas_capture(int flags) {
             }
         }
     }
-    canvas_active = cs;
     cs->mouse_lock = new_lock;
     if (old_lock != new_lock || changed)
         gui_mark_cursor_dirty();
@@ -4464,7 +4476,6 @@ static void canvas_release_keys(struct canvas_state *cs) {
             cs->key_bits[i] = 0;
         return;
     }
-    canvas_active = cs;
     for (int w = 0; w < 8; w++) {
         u32 bits = cs->key_bits[w];
         while (bits) {
@@ -4474,7 +4485,7 @@ static void canvas_release_keys(struct canvas_state *cs) {
             u8 key = (u8)(w * 32 + b);
             bits &= bits - 1u;
             canvas_key_clear(cs, key);
-            canvas_push_event(canvas_active, GUI_EV_KEY_UP, 0, 0, 0, (u32)key);
+            canvas_push_event(cs, GUI_EV_KEY_UP, 0, 0, 0, (u32)key);
         }
     }
 }
@@ -4482,19 +4493,17 @@ static void canvas_release_keys(struct canvas_state *cs) {
 static void canvas_notify_focus(struct canvas_state *cs, int gained) {
     if (!cs || !cs->open)
         return;
-    canvas_active = cs;
-    canvas_push_event(canvas_active, GUI_EV_FOCUS, 0, 0, 0, gained ? 1u : 0u);
+    canvas_push_event(cs, GUI_EV_FOCUS, 0, 0, 0, gained ? 1u : 0u);
 }
 
 static void canvas_notify_capture_lost(struct canvas_state *cs) {
     if (!cs || !cs->open)
         return;
-    canvas_active = cs;
-    canvas_push_event(canvas_active, GUI_EV_CAPTURE_LOST, 0, 0, 0, 0);
+    canvas_push_event(cs, GUI_EV_CAPTURE_LOST, 0, 0, 0, 0);
 }
 
 int gui_canvas_has_event(void) {
-    int slot = canvas_current_slot();
+    int slot = canvas_current_slot_only();
     if (slot < 0)
         return 0;
     gui_lock();
@@ -4505,12 +4514,12 @@ int gui_canvas_has_event(void) {
 }
 
 int gui_canvas_w(void) {
-    int slot = canvas_current_slot();
+    int slot = canvas_current_slot_only();
     return slot >= 0 ? canvases[slot].w : 0;
 }
 
 int gui_canvas_h(void) {
-    int slot = canvas_current_slot();
+    int slot = canvas_current_slot_only();
     return slot >= 0 ? canvases[slot].h : 0;
 }
 
@@ -5045,18 +5054,19 @@ int gui_canvas_config(const struct gui_canvas_cfg *cfg) {
 }
 
 int gui_canvas_set_title(const char *title) {
-    int slot = canvas_current_slot();
+    int slot = canvas_current_slot_only();
     if (slot < 0 || !canvases[slot].open || !title)
         return -1;
     gui_lock();
+    struct canvas_state *cs = &canvases[slot];
     int i = 0;
     while (i < 31 && title[i]) {
-        canvas_title[i] = title[i];
+        cs->title[i] = title[i];
         i++;
     }
-    canvas_title[i] = 0;
-    wins[canvas_active->win_id].title = canvas_title;
-    mark_window(canvas_active->win_id);
+    cs->title[i] = 0;
+    wins[cs->win_id].title = cs->title;
+    mark_window(cs->win_id);
     mark_taskbar();
     gui_unlock();
     return 0;
@@ -5369,7 +5379,7 @@ int gui_canvas_cmd(const struct gui_canvas_cmd *cmd) {
 }
 
 int gui_canvas_event(struct gui_canvas_event *out) {
-    int slot = canvas_current_slot();
+    int slot = canvas_current_slot_only();
     if (slot < 0)
         return 0;
     gui_lock();
