@@ -177,6 +177,11 @@ static struct canvas_state *canvases;
 static int canvas_cap, canvas_live;
 static struct canvas_state *canvas_active;
 static u32 gui_contract_errors;
+
+static int canvas_active_matches(int slot) {
+    return slot >= 0 && slot < canvas_live &&
+           canvas_active == &canvases[slot];
+}
 static struct window *wins;
 static int *zorder;
 static int win_cap, win_live;
@@ -1182,8 +1187,10 @@ static void canvas_free_bufs(int slot) {
     if (slot < 0 || slot >= canvas_live)
         return;
     struct canvas_state *cs = &canvases[slot];
-    if (cs->refs)
+    if (cs->refs) {
         gui_contract_errors++;
+        return;
+    }
     if (cs->buf)
         kernel_free_pages_ptr(cs->buf, cs->buf_pages);
     if (cs->back)
@@ -1217,8 +1224,10 @@ static void canvas_put(int slot) {
  * 0 context, never in IRQ context. */
 void gui_reap_canvases(void) {
     extern int kernel_current_task_slot(void);
-    if (kernel_current_task_slot() != 0)
+    if (kernel_current_task_slot() != 0) {
         gui_contract_errors++;
+        return;
+    }
     for (int i = 0; i < canvas_live; i++) {
         if (canvases[i].deferred_close && canvases[i].open)
             canvas_close_slot(i, 0);
@@ -3634,6 +3643,8 @@ static void draw_canvas(int id) {
         return;
     struct canvas_state *cs = &canvases[slot];
     struct window *w = &wins[id];
+    if (!cs->open || cs->reaping)
+        return;
     u32 borrow = gui_irq_save();
     cs->refs++;
     gui_irq_restore(borrow);
@@ -3701,6 +3712,8 @@ static void draw_fullscreen_canvas_rect(struct rect r) {
     if (slot < 0)
         return;
     struct canvas_state *cs = &canvases[slot];
+    if (!cs->open || cs->reaping)
+        return;
     u32 borrow = gui_irq_save();
     cs->refs++;
     gui_irq_restore(borrow);
@@ -4925,6 +4938,8 @@ int gui_canvas_config(const struct gui_canvas_cfg *cfg) {
     int slot = canvas_current_slot();
     if (slot < 0 || !canvases[slot].open)
         return -1;
+    if (!canvas_active_matches(slot))
+        gui_contract_errors++;
     int id = canvas_active->win_id;
     struct window *w = &wins[id];
     struct canvas_state *cs = canvas_active;
@@ -4957,13 +4972,13 @@ int gui_canvas_config(const struct gui_canvas_cfg *cfg) {
         w->flags = new_flags;
         w->min_w = (int)cfg->min_w;
         w->min_h = (int)cfg->min_h;
-        canvas_w = nw;
-        canvas_h = nh;
+        cs->w = nw;
+        cs->h = nh;
         if (focus_win == id)
             canvas_set_fullscreen_window(id, 1);
-        canvas_push_event(canvas_active, GUI_EV_RESIZE, 0, 0, 0, 0);
-        canvas_queue[(u8)((canvas_qhead + 31) & 31)].width = (u32)canvas_w;
-        canvas_queue[(u8)((canvas_qhead + 31) & 31)].height = (u32)canvas_h;
+        canvas_push_event(cs, GUI_EV_RESIZE, 0, 0, 0, 0);
+        cs->queue[(u8)((cs->qhead + 31) & 31)].width = (u32)cs->w;
+        cs->queue[(u8)((cs->qhead + 31) & 31)].height = (u32)cs->h;
         gui_unlock();
         if (focus_win == id)
             gui_mark_dirty();
@@ -4984,7 +4999,7 @@ int gui_canvas_config(const struct gui_canvas_cfg *cfg) {
         if (dh > CANVAS_MAX_H) dh = CANVAS_MAX_H;
         if (dw < 160) dw = 160;
         if (dh < 110) dh = 110;
-        if (!canvas_ensure_buf(canvas_active, dw, dh)) {
+        if (!canvas_ensure_buf(cs, dw, dh)) {
             if (was_active) {
                 gui_lock();
                 canvas_set_fullscreen_window(id, 1);
@@ -4996,8 +5011,8 @@ int gui_canvas_config(const struct gui_canvas_cfg *cfg) {
         w->flags = new_flags | GUI_CANVAS_FIXED_SIZE;
         w->min_w = (int)cfg->min_w;
         w->min_h = (int)cfg->min_h;
-        canvas_w = dw;
-        canvas_h = dh;
+        cs->w = dw;
+        cs->h = dh;
         w->x = 0;
         w->y = UI_TOP_Y;
         w->w = dw;
@@ -5006,24 +5021,24 @@ int gui_canvas_config(const struct gui_canvas_cfg *cfg) {
         send_to_back(id);
         if (focus_win == id)
             focus_fallback();
-        canvas_push_event(canvas_active, GUI_EV_RESIZE, 0, 0, 0, 0);
-        canvas_queue[(u8)((canvas_qhead + 31) & 31)].width = (u32)canvas_w;
-        canvas_queue[(u8)((canvas_qhead + 31) & 31)].height = (u32)canvas_h;
+        canvas_push_event(cs, GUI_EV_RESIZE, 0, 0, 0, 0);
+        cs->queue[(u8)((cs->qhead + 31) & 31)].width = (u32)cs->w;
+        cs->queue[(u8)((cs->qhead + 31) & 31)].height = (u32)cs->h;
         gui_unlock();
         mark_window(id);
         mark_taskbar();
         return 0;
     }
-    int nw = (cfg->w > 0) ? (int)cfg->w : canvas_w;
-    int nh = (cfg->h > 0) ? (int)cfg->h : canvas_h;
+    int nw = (cfg->w > 0) ? (int)cfg->w : cs->w;
+    int nh = (cfg->h > 0) ? (int)cfg->h : cs->h;
     if (nw < 160) nw = 160;
     if (nh < 110) nh = 110;
     if (nw > CANVAS_MAX_W) nw = CANVAS_MAX_W;
     if (nh > CANVAS_MAX_H) nh = CANVAS_MAX_H;
     if (nw + 4 > scr_w) nw = scr_w - 4;
     if (nh + TITLE_H + 2 > TASKBAR_Y - UI_TOP_Y) nh = TASKBAR_Y - UI_TOP_Y - TITLE_H - 2;
-    int resized = (nw != canvas_w || nh != canvas_h);
-    if (resized && !canvas_ensure_buf(canvas_active, nw, nh)) {
+    int resized = (nw != cs->w || nh != cs->h);
+    if (resized && !canvas_ensure_buf(cs, nw, nh)) {
         if (was_active) {
             gui_lock();
             canvas_set_fullscreen_window(id, 1);
@@ -5036,17 +5051,17 @@ int gui_canvas_config(const struct gui_canvas_cfg *cfg) {
     w->min_w = (int)cfg->min_w;
     w->min_h = (int)cfg->min_h;
     if (resized) {
-        canvas_w = nw;
-        canvas_h = nh;
-        w->w = canvas_w + 4;
-        w->h = canvas_h + TITLE_H + 2;
+        cs->w = nw;
+        cs->h = nh;
+        w->w = cs->w + 4;
+        w->h = cs->h + TITLE_H + 2;
         if (w->x + w->w > scr_w) w->x = scr_w - w->w;
         if (w->y + w->h > TASKBAR_Y) w->y = TASKBAR_Y - w->h;
         if (w->x < 0) w->x = 0;
         if (w->y < UI_TOP_Y) w->y = UI_TOP_Y;
-        canvas_push_event(canvas_active, GUI_EV_RESIZE, 0, 0, 0, 0);
-        canvas_queue[(u8)((canvas_qhead + 31) & 31)].width = (u32)canvas_w;
-        canvas_queue[(u8)((canvas_qhead + 31) & 31)].height = (u32)canvas_h;
+        canvas_push_event(cs, GUI_EV_RESIZE, 0, 0, 0, 0);
+        cs->queue[(u8)((cs->qhead + 31) & 31)].width = (u32)cs->w;
+        cs->queue[(u8)((cs->qhead + 31) & 31)].height = (u32)cs->h;
     }
     gui_unlock();
     mark_window(id);
@@ -5157,8 +5172,11 @@ void gui_canvas_close(void) {
 }
 
 void gui_canvas_batch(int on) {
-    if (canvas_current_slot() < 0)
+    int slot = canvas_current_slot();
+    if (slot < 0)
         return;
+    if (!canvas_active_matches(slot))
+        gui_contract_errors++;
     struct canvas_state *cs = canvas_active;
     if (on && canvas_buf && canvas_back) {
         if (vbe_bpp == 32) {
@@ -5180,8 +5198,11 @@ void gui_canvas_batch(int on) {
 
 void gui_canvas_present(void) {
     perf_canvas_presents++;
-    if (canvas_current_slot() < 0)
+    int slot = canvas_current_slot();
+    if (slot < 0)
         return;
+    if (!canvas_active_matches(slot))
+        gui_contract_errors++;
     struct canvas_state *cs = canvas_active;
     if (cs->unpublished.count == 0) {
         canvas_target = canvas_batch ? canvas_back : canvas_buf;
@@ -5230,8 +5251,11 @@ void gui_canvas_present(void) {
 }
 
 int gui_canvas_cmd(const struct gui_canvas_cmd *cmd) {
-    if (canvas_current_slot() < 0)
+    int slot = canvas_current_slot();
+    if (slot < 0)
         return -1;
+    if (!canvas_active_matches(slot))
+        gui_contract_errors++;
     if (!cmd || !canvas_buf)
         return -1;
     struct canvas_state *cs = canvas_active;
