@@ -14,6 +14,32 @@
 
 **明确不做**：SMP、命令环/异步合成线程、可抢占合成器、每画布独立锁、睡眠版 `gui_lock`、RCU/epoch。
 
+## 1.5 多窗口句柄在哪里
+
+`minios_win_t` 是 **32 位 handle**，不是指针、不是 `HWND`：
+
+```c
+typedef uint32_t minios_win_t;   /* sdk/include/minios.h */
+minios_win_t a = minios_win_create("A", 300, 190, 0, 0);
+minios_win_t b = minios_win_create("B", 220, 150, MINIOS_WIN_TOOL, a);
+```
+
+- 句柄编码：`handle = (gen << 16) | (slot + 1)`；`gen` 防复用。
+- 用户 API：`minios_win_create_ex()` / `minios_win_create()`；
+- syscall：`SYS_WIN_CTL` 46，op0 create、op1 destroy、op2 focus、op3 bind、op5 close、op6 hide、op7 show；
+- 内核入口：`sys_win_ctl()` → `gui_win_open()` → `canvas_alloc_slot()`；
+- `UiWindow*` 是 SDK 的包装对象，内部 `UiWindow.win` 才是 `minios_win_t`。
+
+参考：
+
+- `sdk/include/minios.h`：`typedef uint32_t minios_win_t`、`minios_win_create_ex()`；
+- `c/kernel.c`：`k_syscalls[46] = sys_win_ctl`；
+- `c/gui.c`：`gui_win_open()` 返回 handle；
+- `sdk/apps/multiwin/main.c`：同进程创建 `a`、`b` 两个 handle；
+- `sdk/apps/uidemo/main.c`：main + tool + modal + modal2 四个 `UiWindow`。
+
+legacy `gui_canvas_open()` 仍按 `owner_pid` 单槽复用；它是旧 ABI，不是新的多窗口 API。
+
 ## 2. 上下文模型
 
 | 上下文 | IF | 允许触碰 GUI | 禁止 |
