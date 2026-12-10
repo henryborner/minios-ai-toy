@@ -177,7 +177,18 @@ static struct canvas_state *canvases;
 static int canvas_cap, canvas_live;
 static struct canvas_state *canvas_active;
 static u32 gui_contract_errors;
+static u32 gui_contract_last;
 static u32 gui_event_drops;
+
+static void gui_contract_fail(u32 code) {
+    if (gui_contract_errors != 0xFFFFFFFFu)
+        gui_contract_errors++;
+    gui_contract_last = code;
+}
+
+u32 gui_contract_last_code(void) {
+    return gui_contract_last;
+}
 
 u32 gui_event_drop_count(void) {
     return gui_event_drops;
@@ -1193,7 +1204,7 @@ static void canvas_free_bufs(int slot) {
         return;
     struct canvas_state *cs = &canvases[slot];
     if (cs->refs) {
-        gui_contract_errors++;
+        gui_contract_fail(3);
         return;
     }
     if (cs->buf)
@@ -1221,7 +1232,7 @@ static void canvas_put(int slot) {
     if (cs->refs)
         cs->refs--;
     else
-        gui_contract_errors++;
+        gui_contract_fail(3);
     gui_irq_restore(flags);
 }
 
@@ -1230,7 +1241,7 @@ static void canvas_put(int slot) {
 void gui_reap_canvases(void) {
     extern int kernel_current_task_slot(void);
     if (kernel_current_task_slot() != 0) {
-        gui_contract_errors++;
+        gui_contract_fail(4);
         return;
     }
     for (int i = 0; i < canvas_live; i++) {
@@ -1541,14 +1552,14 @@ static void gui_lock(void) {
     u32 flags;
     __asm__ __volatile__("pushfl; popl %0; cli" : "=r"(flags) : : "memory");
     if (gui_lock_depth >= 8)
-        gui_contract_errors++;
+        gui_contract_fail(8);
     if (gui_lock_depth++ == 0)
         gui_lock_flags = flags;
 }
 
 static void gui_unlock(void) {
     if (gui_lock_depth <= 0) {
-        gui_contract_errors++;
+        gui_contract_fail(9);
         return;
     }
     if (--gui_lock_depth == 0)
@@ -1624,8 +1635,9 @@ static void canvas_tables_grow(void) {
         if (nc[i].win_id >= 0)
             wins[nc[i].win_id].title = nc[i].title;
     canvas_active = (active_idx >= 0) ? &canvases[active_idx] : &canvases[0];
-    if (canvas_active < canvases || canvas_active >= canvases + canvas_live)
-        gui_contract_errors++;
+    if (canvas_live > 0 &&
+        (canvas_active < canvases || canvas_active >= canvases + canvas_live))
+        gui_contract_fail(6);
     gui_irq_restore(flags);
     if (old_c) {
         u32 oldp = ((u32)(old_cap * sizeof(struct canvas_state)) + 4095u) / 4096u;
@@ -4949,7 +4961,7 @@ int gui_canvas_config(const struct gui_canvas_cfg *cfg) {
     if (slot < 0 || !canvases[slot].open)
         return -1;
     if (!canvas_active_matches(slot))
-        gui_contract_errors++;
+        gui_contract_fail(1);
     int id = canvas_active->win_id;
     struct window *w = &wins[id];
     struct canvas_state *cs = canvas_active;
@@ -5191,7 +5203,7 @@ void gui_canvas_batch(int on) {
     if (slot < 0)
         return;
     if (!canvas_active_matches(slot))
-        gui_contract_errors++;
+        gui_contract_fail(1);
     struct canvas_state *cs = canvas_active;
     if (on && canvas_buf && canvas_back) {
         if (vbe_bpp == 32) {
@@ -5217,7 +5229,7 @@ void gui_canvas_present(void) {
     if (slot < 0)
         return;
     if (!canvas_active_matches(slot))
-        gui_contract_errors++;
+        gui_contract_fail(1);
     struct canvas_state *cs = canvas_active;
     if (cs->unpublished.count == 0) {
         canvas_target = canvas_batch ? canvas_back : canvas_buf;
@@ -5270,7 +5282,7 @@ int gui_canvas_cmd(const struct gui_canvas_cmd *cmd) {
     if (slot < 0)
         return -1;
     if (!canvas_active_matches(slot))
-        gui_contract_errors++;
+        gui_contract_fail(1);
     if (!cmd || !canvas_buf)
         return -1;
     struct canvas_state *cs = canvas_active;

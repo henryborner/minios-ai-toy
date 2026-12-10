@@ -74,6 +74,7 @@ static int g_auto_indent = 1;
 static int g_syntax = 1;
 static char g_status[256] = "Ready";
 static int g_truncated = 0;
+static minios_win_t g_main_win;
 static minios_win_t g_props_win;
 static UiCtx g_props_ui;
 static int g_props_dirty;
@@ -1516,7 +1517,7 @@ static void draw_props_window(void) {
     ui_text_clip(8, 118, buf, g_props_ui.w - 16, ui_sec());
     ui_ctx_end_frame(&g_props_ui);
     g_props_dirty = 0;
-    (void)minios_canvas_bind(0);
+    (void)minios_canvas_bind(g_main_win);
 }
 
 static void close_find_window(void) {
@@ -1525,7 +1526,7 @@ static void close_find_window(void) {
         g_find_win = 0;
     }
     g_find_dirty = 0;
-    (void)minios_canvas_bind(0);
+    (void)minios_canvas_bind(g_main_win);
 }
 
 static void open_find_window(int replace) {
@@ -1552,7 +1553,7 @@ static void open_find_window(int replace) {
     g_find_ui.cursor_pos = (int)strlen(g_find_buf);
     g_find_ui.sel_anchor = g_find_ui.cursor_pos;
     g_find_dirty = 1;
-    (void)minios_canvas_bind(0);
+    (void)minios_canvas_bind(g_main_win);
 }
 
 static void draw_find_window(void) {
@@ -1596,7 +1597,7 @@ static void draw_find_window(void) {
         action = 2;
     ui_ctx_end_frame(&g_find_ui);
     g_find_dirty = 0;
-    (void)minios_canvas_bind(0);
+    (void)minios_canvas_bind(g_main_win);
     if (action == 2)
         close_find_window();
 }
@@ -1624,7 +1625,7 @@ static void close_confirm_window(void) {
     }
     g_confirm_dirty = 0;
     g_pending = PEND_NONE;
-    (void)minios_canvas_bind(0);
+    (void)minios_canvas_bind(g_main_win);
 }
 
 static void open_confirm_window(int action) {
@@ -1642,7 +1643,7 @@ static void open_confirm_window(int action) {
     (void)minios_canvas_capture(1);
     g_confirm_ui.focus_id = 9101;
     g_confirm_dirty = 1;
-    (void)minios_canvas_bind(0);
+    (void)minios_canvas_bind(g_main_win);
 }
 
 static void draw_confirm_window(void) {
@@ -1664,7 +1665,7 @@ static void draw_confirm_window(void) {
         cancel = 1;
     ui_ctx_end_frame(&g_confirm_ui);
     g_confirm_dirty = 0;
-    (void)minios_canvas_bind(0);
+    (void)minios_canvas_bind(g_main_win);
     if (discard) {
         int act = g_pending;
         close_confirm_window();
@@ -1681,9 +1682,11 @@ int main(int argc, char **argv) {
     const char *init_path = (argc >= 2 && argv[1][0]) ? argv[1] : "NOTES.TXT";
     load_file(init_path);
 
-    if (minios_canvas_open("Notepad") < 0)
+    minios_win_t main_win = minios_win_create("Notepad", 560, 380, 0, 0);
+    if (!main_win)
         return 1;
-    minios_canvas_config(560, 380, 360, 220, MINIOS_CANVAS_CLOSE_CONFIRM);
+    g_main_win = main_win;
+    (void)minios_canvas_bind(main_win);
     minios_canvas_batch(1);
     minios_canvas_capture(1);
 
@@ -1693,17 +1696,17 @@ int main(int argc, char **argv) {
         ui_ctx_init_win(&g_props_ui, g_props_win);
         g_props_dirty = 1;
     }
-    (void)minios_canvas_bind(0);
+    (void)minios_canvas_bind(g_main_win);
 
     UiCtx ui;
-    ui_ctx_init(&ui);
+    ui_ctx_init_win(&ui, main_win);
     g_main_ui = &ui;
     int last_theme = minios_get_theme();
     char last_title[48] = "";
 
     while (!ui.closed) {
         struct minios_canvas_event ev;
-        (void)minios_canvas_bind(0);
+        (void)minios_canvas_bind(g_main_win);
         if (g_props_win) {
             struct minios_canvas_event pev;
             while (minios_win_event(g_props_win, &pev) > 0) {
@@ -1715,7 +1718,7 @@ int main(int argc, char **argv) {
                 ui_ctx_event(&g_props_ui, &pev);
                 g_props_dirty = 1;
             }
-            (void)minios_canvas_bind(0);
+            (void)minios_canvas_bind(g_main_win);
         }
         if (g_find_win) {
             struct minios_canvas_event fev;
@@ -1727,7 +1730,7 @@ int main(int argc, char **argv) {
                 ui_ctx_event(&g_find_ui, &fev);
                 g_find_dirty = 1;
             }
-            (void)minios_canvas_bind(0);
+            (void)minios_canvas_bind(g_main_win);
         }
         if (g_confirm_win) {
             struct minios_canvas_event cev;
@@ -1742,7 +1745,7 @@ int main(int argc, char **argv) {
                 ui_ctx_event(&g_confirm_ui, &cev);
                 g_confirm_dirty = 1;
             }
-            (void)minios_canvas_bind(0);
+            (void)minios_canvas_bind(g_main_win);
         }
         while (minios_canvas_event(&ev) > 0)
             ui_ctx_event(&ui, &ev);
@@ -2331,9 +2334,9 @@ int main(int argc, char **argv) {
         minios_win_destroy(g_props_win);
         g_props_win = 0;
     }
-    (void)minios_canvas_bind(0);
+    (void)minios_canvas_bind(main_win);
     minios_canvas_capture(0);
     minios_canvas_batch(0);
-    minios_canvas_close();
+    (void)minios_win_destroy(main_win);
     return 0;
 }

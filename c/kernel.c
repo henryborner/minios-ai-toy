@@ -10076,11 +10076,24 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
     {
         extern int gui_lock_depth_now(void);
         extern u32 gui_contract_error_count(void);
+        extern u32 gui_contract_last_code(void);
         static u8 contract_reported;
         if (!contract_reported &&
             (gui_lock_depth_now() != 0 || gui_contract_error_count() != 0u)) {
             contract_reported = 1;
-            serial_puts("[gui] contract violation (lock depth/leak)\r\n");
+            u32 code = gui_contract_last_code();
+            if (code == 1)
+                serial_puts("[gui] contract: active canvas mismatch\r\n");
+            else if (code == 3)
+                serial_puts("[gui] contract: canvas refs\r\n");
+            else if (code == 4)
+                serial_puts("[gui] contract: reap outside task0\r\n");
+            else if (code == 6)
+                serial_puts("[gui] contract: canvas table cursor\r\n");
+            else if (code == 8 || code == 9)
+                serial_puts("[gui] contract: gui_lock depth\r\n");
+            else
+                serial_puts("[gui] contract violation (lock depth/leak)\r\n");
         }
     }
 }
