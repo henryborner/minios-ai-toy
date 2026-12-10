@@ -1072,9 +1072,13 @@ static int window_blocked_by_modal(int id) {
                                       canvases[ms].handle, owner);
 }
 
+static void gui_lock(void);
+static void gui_unlock(void);
+
 static void focus_window(int id) {
     if (id < 0 || id >= win_live)
         return;
+    gui_lock();
     int ts0 = canvas_slot_for_window(id);
     if (ts0 >= 0) {
         u32 owner = canvases[ts0].owner_pid;
@@ -1107,6 +1111,7 @@ static void focus_window(int id) {
     }
     if (was_fs != (canvas_fullscreen_slot() >= 0))
         gui_mark_dirty();
+    gui_unlock();
 }
 
 int gui_focused_console(void) {
@@ -4641,6 +4646,7 @@ int gui_canvas_open(const char *title) {
     canvas_active = &canvases[slot];
     if (!canvas_ensure_buf(canvas_active, canvas_w, canvas_h))
         return -1;
+    gui_lock();
     int id = canvas_active->win_id;
     wins[id].x = UI_HI ? 180 + slot * 28 : ((scr_w >= 640) ? 120 + slot * 24 : 50 + slot * 8);
     wins[id].y = UI_HI ? 72 + slot * 26 : ((scr_w >= 640) ? 34 + slot * 22 : 30 + slot * 6);
@@ -4685,6 +4691,7 @@ int gui_canvas_open(const char *title) {
     mark_taskbar();
     if (list_open)
         mark_rect(LIST_X, list_y(), LIST_W + SHADOW_PX, list_height() + SHADOW_PX);
+    gui_unlock();
     return 0;
 }
 
@@ -5016,6 +5023,7 @@ int gui_canvas_set_title(const char *title) {
     int slot = canvas_current_slot();
     if (slot < 0 || !canvases[slot].open || !title)
         return -1;
+    gui_lock();
     int i = 0;
     while (i < 31 && title[i]) {
         canvas_title[i] = title[i];
@@ -5025,6 +5033,7 @@ int gui_canvas_set_title(const char *title) {
     wins[canvas_active->win_id].title = canvas_title;
     mark_window(canvas_active->win_id);
     mark_taskbar();
+    gui_unlock();
     return 0;
 }
 
