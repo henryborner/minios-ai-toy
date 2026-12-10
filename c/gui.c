@@ -4740,6 +4740,7 @@ u32 gui_win_open(const char *title, int w, int h, u32 flags, u32 parent) {
     if (by + nh + TITLE_H + 2 > TASKBAR_Y) by = TASKBAR_Y - nh - TITLE_H - 2;
     if (bx < 0) bx = 0;
     if (by < UI_TOP_Y) by = UI_TOP_Y;
+    gui_lock();
     wins[id].x = bx;
     wins[id].y = by;
     wins[id].w = nw + 4;
@@ -4794,6 +4795,7 @@ u32 gui_win_open(const char *title, int w, int h, u32 flags, u32 parent) {
     mark_taskbar();
     if (list_open)
         mark_rect(LIST_X, list_y(), LIST_W + SHADOW_PX, list_height() + SHADOW_PX);
+    gui_unlock();
     return cs->handle;
 }
 
