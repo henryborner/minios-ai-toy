@@ -20,6 +20,15 @@ VERBATIM_BUILTIN = {
     "ui_kit.h": "hdr_ui_kit",
 }
 
+# High-level UI headers are resolved from sdk/include at compile time.  Embedding
+# them would push CC.BIN over its 512 KiB limit; they remain disk headers.
+BUILTIN_OMIT = {
+    "ui_app.h",
+    "ui_file_dialog.h",
+    "ui_layout.h",
+    "ui_widgets_extra.h",
+}
+
 
 def norm(p: Path) -> str:
     return p.read_text(encoding="utf-8", errors="replace").replace("\r\n", "\n")
@@ -77,7 +86,7 @@ def check_builtin(all_headers: list[str]) -> list[str]:
 
     # 1. Every header in sdk/include must be registered in builtin_headers[]
     reg = dict(re.findall(r'\{\s*"([^"]+)",\s*(hdr_\w+),', bi))
-    missing_hdrs = [h for h in all_headers if h not in reg]
+    missing_hdrs = [h for h in all_headers if h not in reg and h not in BUILTIN_OMIT]
     if missing_hdrs:
         problems.append(f"builtin_inc.c missing header table entries: {', '.join(missing_hdrs)}")
 
