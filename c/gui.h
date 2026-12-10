@@ -97,6 +97,11 @@ struct gui_canvas_event {
     u32 width, height;
 };
 
+struct gui_win_info {
+    u32 w, h, flags, visible;
+    char title[32];
+};
+
 int gui_canvas_open(const char *title);
 u32 gui_win_open(const char *title, int w, int h, u32 flags, u32 parent);
 int gui_win_close(u32 handle);
@@ -105,6 +110,7 @@ int gui_win_hide(u32 handle);
 int gui_win_show(u32 handle);
 int gui_win_destroy(u32 handle);
 int gui_win_focus(u32 handle);
+int gui_win_get_info(u32 handle, struct gui_win_info *out);
 int gui_canvas_handle_ok(u32 handle);
 void gui_reap_canvases(void);
 int gui_canvas_config(const struct gui_canvas_cfg *cfg);
@@ -119,6 +125,7 @@ int gui_canvas_h(void);
 int gui_canvas_cmd(const struct gui_canvas_cmd *cmd);
 int gui_canvas_event(struct gui_canvas_event *out);
 int gui_canvas_has_event(void);
+int gui_canvas_has_event_any(u32 pid);
 
 extern int scr_w;
 extern int scr_h;

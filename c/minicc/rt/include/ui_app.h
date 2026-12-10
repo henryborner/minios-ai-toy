@@ -183,37 +183,42 @@ static inline int ui_app_drain_window(UiWindow *uw) {
 }
 
 /* Pump: drain all windows, then redraw dirty ones.  Returns event count.
- * timeout_ms is only slept when nothing happened (cooperative app loop). */
+ * Idle path blocks in the kernel on "any window of this process has an event"
+ * instead of a 16 ms userspace poll. */
 static inline int ui_app_pump(UiApp *app, uint32_t timeout_ms) {
     if (!app)
         return 0;
     int events = 0;
-    int drew = 0;
-    for (int i = 0; i < app->nwin; ) {
-        UiWindow *uw = &app->wins[i];
-        int n = ui_app_drain_window(uw);
-        events += n;
-        if (uw->win == 0) {
-            ui_app_destroy(app, uw);
-            continue; /* swap-in at i */
+    for (;;) {
+        int drew = 0;
+        for (int i = 0; i < app->nwin; ) {
+            UiWindow *uw = &app->wins[i];
+            int n = ui_app_drain_window(uw);
+            events += n;
+            if (uw->win == 0) {
+                ui_app_destroy(app, uw);
+                continue; /* swap-in at i */
+            }
+            i++;
         }
-        i++;
+        for (int i = 0; i < app->nwin; i++) {
+            UiWindow *uw = &app->wins[i];
+            if (!uw->dirty)
+                continue;
+            if (minios_canvas_bind(uw->win) < 0)
+                continue;
+            uw->dirty = 0;
+            ui_ctx_begin_frame(&uw->ui);
+            if (uw->on_draw)
+                uw->on_draw(uw); /* may set dirty again (e.g. incremental scan) */
+            ui_ctx_end_frame(&uw->ui);
+            drew = 1;
+        }
+        if (events > 0 || drew || timeout_ms == 0)
+            break;
+        if (minios_win_wait_any(timeout_ms) <= 0)
+            break;
     }
-    for (int i = 0; i < app->nwin; i++) {
-        UiWindow *uw = &app->wins[i];
-        if (!uw->dirty)
-            continue;
-        if (minios_canvas_bind(uw->win) < 0)
-            continue;
-        uw->dirty = 0;
-        ui_ctx_begin_frame(&uw->ui);
-        if (uw->on_draw)
-            uw->on_draw(uw); /* may set dirty again (e.g. incremental scan) */
-        ui_ctx_end_frame(&uw->ui);
-        drew = 1;
-    }
-    if (events == 0 && !drew && timeout_ms)
-        minios_sleep_ms(timeout_ms);
     return events;
 }
 

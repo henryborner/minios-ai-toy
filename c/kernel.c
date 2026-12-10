@@ -5626,6 +5626,35 @@ void kernel_wake_canvas_owner(u32 pid) {
     irq_restore_flags(flags);
 }
 
+static void task_canvas_wait_any_block(u32 ms, u32 frame) {
+    u32 pid = tasks[current_task].pid;
+    u32 flags = irq_save_flags();
+    if (gui_canvas_has_event_any(pid)) {
+        irq_restore_flags(flags);
+        SYS_RET(frame) = 1u;
+        return;
+    }
+    if (ms == 0u || !scheduler_active ||
+        current_task <= 0 || current_task >= task_cap) {
+        irq_restore_flags(flags);
+        SYS_RET(frame) = 0u;
+        return;
+    }
+    if (ms > 60000u)
+        ms = 60000u;
+    tasks[current_task].wait_canvas = 1;
+    tasks[current_task].sleep_until = ticks + ms / 10u + 1u;
+    tasks[current_task].state = TASK_BLOCKED;
+    irq_restore_flags(flags);
+    sched_yield();
+    flags = irq_save_flags();
+    tasks[current_task].wait_canvas = 0;
+    tasks[current_task].sleep_until = 0;
+    int has = gui_canvas_has_event_any(tasks[current_task].pid);
+    irq_restore_flags(flags);
+    SYS_RET(frame) = has ? 1u : 0u;
+}
+
 static void task_canvas_wait_block(u32 ms, u32 frame) {
     u32 flags = irq_save_flags();
     if (gui_canvas_has_event()) {
@@ -9028,10 +9057,12 @@ static void sys_win_ctl(u32 arg, u32 frame) {
             r = 0;
         }
     } else if (op == 4) {
-        /* reserved (was a stub "info"); return EINVAL until a real struct is
-         * added with a size field. */
-        (void)a2;
-        r = -1;
+        struct gui_win_info info;
+        if (gui_win_get_info(a1, &info) == 0 &&
+            copy_to_user(a2, &info, sizeof(info)))
+            r = 0;
+        else
+            r = -1;
     } else if (op == 5) {
         r = gui_win_close(a1);
     } else if (op == 6) {
@@ -9050,6 +9081,9 @@ static void sys_win_ctl(u32 arg, u32 frame) {
             gui_win_focus(a1);
             r = 0;
         }
+    } else if (op == 8) {
+        task_canvas_wait_any_block(a1, frame);
+        return;
     }
     SYS_RET(frame) = (u32)r;
 }

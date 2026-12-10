@@ -4548,6 +4548,20 @@ int gui_canvas_has_event(void) {
     return has;
 }
 
+int gui_canvas_has_event_any(u32 pid) {
+    gui_lock();
+    int has = 0;
+    for (int i = 0; i < canvas_live; i++) {
+        if (canvases[i].open && canvases[i].owner_pid == pid &&
+            canvases[i].qhead != canvases[i].qtail) {
+            has = 1;
+            break;
+        }
+    }
+    gui_unlock();
+    return has;
+}
+
 int gui_canvas_w(void) {
     int slot = canvas_current_slot_only();
     return slot >= 0 ? canvases[slot].w : 0;
@@ -4823,8 +4837,9 @@ u32 gui_win_open(const char *title, int w, int h, u32 flags, u32 parent) {
     wins[id].y = by;
     wins[id].w = nw + 4;
     wins[id].h = nh + TITLE_H + 2;
-    /* MVP only honours the legacy flag bits; tool/modal bits are accepted but
-     * treated as a normal top-level window until Phase 3. */
+    /* Legacy ABI flags plus v2.1 tool/modal/popup/dialog/no-taskbar/no-focus
+     * bits; the latter are consumed by taskbar filtering, modal stacking,
+     * focus redirect and parent-close handling. */
     wins[id].flags = flags & (GUI_CANVAS_FIXED_SIZE | GUI_CANVAS_CLOSE_CONFIRM |
                               GUI_CANVAS_DESKTOP | GUI_CANVAS_FULLSCREEN |
                               GUI_WIN_RESIZABLE | GUI_WIN_TOOL | GUI_WIN_MODAL |
@@ -4950,6 +4965,33 @@ int gui_win_focus(u32 handle) {
         return -1;
     gui_lock();
     focus_window(canvases[slot].win_id);
+    gui_unlock();
+    return 0;
+}
+
+int gui_win_get_info(u32 handle, struct gui_win_info *out) {
+    if (!out)
+        return -1;
+    int slot = canvas_slot_for_handle(handle, kernel_current_pid());
+    if (slot < 0)
+        return -1;
+    gui_lock();
+    struct canvas_state *cs = &canvases[slot];
+    if (!cs->open) {
+        gui_unlock();
+        return -1;
+    }
+    struct window *w = &wins[cs->win_id];
+    out->w = (u32)cs->w;
+    out->h = (u32)cs->h;
+    out->flags = w->flags;
+    out->visible = w->visible ? 1u : 0u;
+    int i = 0;
+    while (i < 31 && cs->title[i]) {
+        out->title[i] = cs->title[i];
+        i++;
+    }
+    out->title[i] = 0;
     gui_unlock();
     return 0;
 }

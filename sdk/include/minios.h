@@ -342,6 +342,12 @@ int minios_win_hide(minios_win_t win);
 int minios_win_show(minios_win_t win);
 int minios_win_destroy(minios_win_t win);  /* actual release */
 int minios_win_focus(minios_win_t win);
+struct minios_win_info {
+    uint32_t w, h, flags, visible;
+    char title[32];
+};
+int minios_win_get_info(minios_win_t win, struct minios_win_info *out);
+int minios_win_wait_any(uint32_t timeout_ms);
 int minios_canvas_bind(minios_win_t win);
 
 static inline int minios_win_draw(minios_win_t win,
