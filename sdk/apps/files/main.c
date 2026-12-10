@@ -2111,6 +2111,19 @@ static void draw_props_window(void) {
     (void)minios_canvas_bind(0);
 }
 
+static void open_props_window(void) {
+    if (!g_props_win) {
+        g_props_win = minios_win_create("Properties", 260, 150,
+                                        MINIOS_WIN_TOOL | MINIOS_WIN_NO_FOCUS, 0);
+        if (!g_props_win)
+            return;
+        ui_ctx_init_win(&g_props_ui, g_props_win);
+        (void)minios_canvas_bind(0);
+    }
+    g_props_dirty = 1;
+    (void)minios_win_focus(g_props_win);
+}
+
 int main(int argc, char **argv) {
     if (argc >= 2 && strcmp(argv[1], "--desktop") == 0)
         return run_desktop();
@@ -2120,14 +2133,6 @@ int main(int argc, char **argv) {
     minios_canvas_config(580, 380, 360, 220, 0);
     minios_canvas_batch(1);
     minios_canvas_capture(1);
-
-    g_props_win = minios_win_create("Properties", 260, 150,
-                                    MINIOS_WIN_TOOL | MINIOS_WIN_NO_FOCUS, 0);
-    if (g_props_win) {
-        ui_ctx_init_win(&g_props_ui, g_props_win);
-        g_props_dirty = 1;
-    }
-    (void)minios_canvas_bind(0);
 
     UiCtx ui;
     ui_ctx_init(&ui);
@@ -2695,7 +2700,7 @@ int main(int argc, char **argv) {
             else if (mi == 7) { trigger_copy(0); ui.dirty = 1; }
             else if (mi == 8) { trigger_copy(1); ui.dirty = 1; }
             else if (mi == 9) { paste_clipboard(); ui.dirty = 1; }
-            else if (mi == 10) { if (selected_item() && g_props_win) { g_props_dirty = 1; (void)minios_win_focus(g_props_win); } ui.dirty = 1; }
+            else if (mi == 10) { if (selected_item()) open_props_window(); ui.dirty = 1; }
             else if (mi == 11) trigger_rename(&ui);
             else if (mi == 12) trigger_delete(&ui);
             else if (mi == 14) {
@@ -2754,7 +2759,7 @@ int main(int argc, char **argv) {
             else if (ci == 5) trigger_copy(0);
             else if (ci == 6) trigger_copy(1);
             else if (ci == 7) paste_clipboard();
-            else if (ci == 8) { if (selected_item() && g_props_win) { g_props_dirty = 1; (void)minios_win_focus(g_props_win); } }
+            else if (ci == 8) { if (selected_item()) open_props_window(); }
             else if (ci == 9) trigger_rename(&ui);
             else if (ci == 10) trigger_delete(&ui);
             if (ci >= 0) ui.dirty = 1;
