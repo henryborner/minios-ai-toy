@@ -6166,22 +6166,23 @@ void gui_toggle_maximize(int id) {
     if (cid >= 0) {
         sync_console_layout(cid);
     } else if (canvas_slot_for_window(id) >= 0) {
-        canvas_active = &canvases[canvas_slot_for_window(id)];
-        canvas_w = w->w - 4;
-        canvas_h = w->h - TITLE_H - 2;
-        if (canvas_w < 160) canvas_w = 160;
-        if (canvas_h < 110) canvas_h = 110;
-        if (canvas_w > CANVAS_MAX_W) canvas_w = CANVAS_MAX_W;
-        if (canvas_h > CANVAS_MAX_H) canvas_h = CANVAS_MAX_H;
-        if (!canvas_ensure_buf(canvas_active, canvas_w, canvas_h)) {
-            canvas_w = canvas_active->buf_w;
-            canvas_h = canvas_active->buf_h;
+        int cslot = canvas_slot_for_window(id);
+        struct canvas_state *csp = &canvases[cslot];
+        csp->w = w->w - 4;
+        csp->h = w->h - TITLE_H - 2;
+        if (csp->w < 160) csp->w = 160;
+        if (csp->h < 110) csp->h = 110;
+        if (csp->w > CANVAS_MAX_W) csp->w = CANVAS_MAX_W;
+        if (csp->h > CANVAS_MAX_H) csp->h = CANVAS_MAX_H;
+        if (!canvas_ensure_buf(csp, csp->w, csp->h)) {
+            csp->w = csp->buf_w;
+            csp->h = csp->buf_h;
         }
-        w->w = canvas_w + 4;
-        w->h = canvas_h + TITLE_H + 2;
-        canvas_push_event(canvas_active, GUI_EV_RESIZE, 0, 0, 0, 0);
-        canvas_queue[(u8)((canvas_qhead + 31) & 31)].width = (u32)canvas_w;
-        canvas_queue[(u8)((canvas_qhead + 31) & 31)].height = (u32)canvas_h;
+        w->w = csp->w + 4;
+        w->h = csp->h + TITLE_H + 2;
+        canvas_push_event(csp, GUI_EV_RESIZE, 0, 0, 0, 0);
+        csp->queue[(u8)((csp->qhead + 31) & 31)].width = (u32)csp->w;
+        csp->queue[(u8)((csp->qhead + 31) & 31)].height = (u32)csp->h;
     }
     focus_window(id);
 }
@@ -6285,22 +6286,22 @@ static void resize_move(int x, int y) {
         int cs = canvas_slot_for_window(resize_win);
         if (!canvases[cs].open)
             return;
-        canvas_active = &canvases[cs];
-        canvas_w = w->w - 4;
-        canvas_h = w->h - TITLE_H - 2;
-        if (canvas_w < 160) canvas_w = 160;
-        if (canvas_w > CANVAS_MAX_W) canvas_w = CANVAS_MAX_W;
-        if (canvas_h < 110) canvas_h = 110;
-        if (canvas_h > CANVAS_MAX_H) canvas_h = CANVAS_MAX_H;
-        if (!canvas_ensure_buf(canvas_active, canvas_w, canvas_h)) {
-            canvas_w = canvas_active->buf_w;
-            canvas_h = canvas_active->buf_h;
+        struct canvas_state *csp = &canvases[cs];
+        csp->w = w->w - 4;
+        csp->h = w->h - TITLE_H - 2;
+        if (csp->w < 160) csp->w = 160;
+        if (csp->w > CANVAS_MAX_W) csp->w = CANVAS_MAX_W;
+        if (csp->h < 110) csp->h = 110;
+        if (csp->h > CANVAS_MAX_H) csp->h = CANVAS_MAX_H;
+        if (!canvas_ensure_buf(csp, csp->w, csp->h)) {
+            csp->w = csp->buf_w;
+            csp->h = csp->buf_h;
         }
-        w->w = canvas_w + 4;
-        w->h = canvas_h + TITLE_H + 2;
-        canvas_push_event(canvas_active, GUI_EV_RESIZE, 0, 0, 0, 0);
-        canvas_queue[(u8)((canvas_qhead + 31) & 31)].width = (u32)canvas_w;
-        canvas_queue[(u8)((canvas_qhead + 31) & 31)].height = (u32)canvas_h;
+        w->w = csp->w + 4;
+        w->h = csp->h + TITLE_H + 2;
+        canvas_push_event(csp, GUI_EV_RESIZE, 0, 0, 0, 0);
+        csp->queue[(u8)((csp->qhead + 31) & 31)].width = (u32)csp->w;
+        csp->queue[(u8)((csp->qhead + 31) & 31)].height = (u32)csp->h;
     }
 }
 
@@ -6497,14 +6498,12 @@ static void activate_hit(int hit) {
 void gui_mouse_wheel(int dz) {
     int lock_slot = canvas_mouse_lock_slot();
     if (lock_slot >= 0) {
-        canvas_active = &canvases[lock_slot];
-        canvas_push_event(canvas_active, GUI_EV_WHEEL, 0, dz, 0, 0);
+        canvas_push_event(&canvases[lock_slot], GUI_EV_WHEEL, 0, dz, 0, 0);
         return;
     }
     int fs_slot = canvas_fullscreen_slot();
     if (fs_slot >= 0) {
-        canvas_active = &canvases[fs_slot];
-        canvas_push_event(canvas_active, GUI_EV_WHEEL, 0, dz, 0, 0);
+        canvas_push_event(&canvases[fs_slot], GUI_EV_WHEEL, 0, dz, 0, 0);
         return;
     }
     int wheel_win = hit_window_id(hit_test(pointer_x, pointer_y));
@@ -6524,8 +6523,7 @@ void gui_mouse_wheel(int dz) {
             continue;
         int cslot = canvas_slot_for_window(id);
         if (cslot >= 0 && canvases[cslot].open) {
-            canvas_active = &canvases[cslot];
-            canvas_push_event(canvas_active, GUI_EV_WHEEL, 0, dz, 0, 0);
+            canvas_push_event(&canvases[cslot], GUI_EV_WHEEL, 0, dz, 0, 0);
             return;
         }
         struct console *cw = console_for_window(id);
@@ -6537,8 +6535,7 @@ void gui_mouse_wheel(int dz) {
     }
     int cslot = canvas_slot_for_window(focus_win);
     if (cslot >= 0 && canvases[cslot].open) {
-        canvas_active = &canvases[cslot];
-        canvas_push_event(canvas_active, GUI_EV_WHEEL, 0, dz, 0, 0);
+        canvas_push_event(&canvases[cslot], GUI_EV_WHEEL, 0, dz, 0, 0);
         return;
     }
     struct console *fcw = console_for_window(focus_win);
@@ -6553,16 +6550,16 @@ void gui_mouse_event_ex(int x, int y, int dx, int dy, int buttons) {
     if (lock_slot >= 0) {
         /* Relative mode: keep the desktop pointer frozen, feed the focused
          * canvas unclamped deltas and route every button there. */
-        canvas_active = &canvases[lock_slot];
+        struct canvas_state *cs = &canvases[lock_slot];
         int down = (buttons & ~last_buttons) & 7;
         int up = (last_buttons & ~buttons) & 7;
         if (dx || dy)
-            canvas_push_event(canvas_active, GUI_EV_MOUSE_MOVE, dx, dy,
+            canvas_push_event(cs, GUI_EV_MOUSE_MOVE, dx, dy,
                               (u32)buttons | GUI_MOUSE_RELATIVE, 0);
         if (down)
-            canvas_push_event(canvas_active, GUI_EV_MOUSE_DOWN, 0, 0, (u32)buttons, 0);
+            canvas_push_event(cs, GUI_EV_MOUSE_DOWN, 0, 0, (u32)buttons, 0);
         if (up)
-            canvas_push_event(canvas_active, GUI_EV_MOUSE_UP, 0, 0, (u32)buttons, 0);
+            canvas_push_event(cs, GUI_EV_MOUSE_UP, 0, 0, (u32)buttons, 0);
         last_buttons = buttons;
         return;
     }
@@ -6582,15 +6579,14 @@ void gui_mouse_event_ex(int x, int y, int dx, int dy, int buttons) {
             if (ly < 0) ly = 0;
             if (lx >= cs->w) lx = cs->w - 1;
             if (ly >= cs->h) ly = cs->h - 1;
-            canvas_active = cs;
             int down = (buttons & ~last_buttons) & 7;
             int up = (last_buttons & ~buttons) & 7;
             if (moved)
-                canvas_push_event(canvas_active, GUI_EV_MOUSE_MOVE, lx, ly, (u32)buttons, 0);
+                canvas_push_event(cs, GUI_EV_MOUSE_MOVE, lx, ly, (u32)buttons, 0);
             if (down)
-                canvas_push_event(canvas_active, GUI_EV_MOUSE_DOWN, lx, ly, (u32)buttons, 0);
+                canvas_push_event(cs, GUI_EV_MOUSE_DOWN, lx, ly, (u32)buttons, 0);
             if (up)
-                canvas_push_event(canvas_active, GUI_EV_MOUSE_UP, lx, ly, (u32)buttons, 0);
+                canvas_push_event(cs, GUI_EV_MOUSE_UP, lx, ly, (u32)buttons, 0);
             last_buttons = buttons;
             return;
         }
@@ -6648,11 +6644,10 @@ void gui_mouse_event_ex(int x, int y, int dx, int dy, int buttons) {
             int cslot = canvas_slot_for_window(wid);
             if (cslot >= 0 && canvases[cslot].open) {
                 focus_window(wid);
-                canvas_active = &canvases[cslot];
                 int cx = x - canvas_content_x(&wins[wid]);
                 int cy = y - canvas_content_y(&wins[wid]);
                 canvas_rdrag_slot = cslot;
-                canvas_push_event(canvas_active, GUI_EV_MOUSE_DOWN, cx, cy, (u32)buttons, 0);
+                canvas_push_event(&canvases[cslot], GUI_EV_MOUSE_DOWN, cx, cy, (u32)buttons, 0);
                 last_buttons = buttons;
                 return;
             }
@@ -6664,10 +6659,9 @@ void gui_mouse_event_ex(int x, int y, int dx, int dy, int buttons) {
 
     if (rrelease && canvas_rdrag_slot >= 0) {
         int cid = canvases[canvas_rdrag_slot].win_id;
-        canvas_active = &canvases[canvas_rdrag_slot];
         int cx = x - canvas_content_x(&wins[cid]);
         int cy = y - canvas_content_y(&wins[cid]);
-        canvas_push_event(canvas_active, GUI_EV_MOUSE_UP, cx, cy, (u32)buttons, 0);
+        canvas_push_event(&canvases[canvas_rdrag_slot], GUI_EV_MOUSE_UP, cx, cy, (u32)buttons, 0);
         canvas_rdrag_slot = -1;
         last_buttons = buttons;
         return;
@@ -6756,18 +6750,17 @@ void gui_mouse_event_ex(int x, int y, int dx, int dy, int buttons) {
             int wid = hit - HIT_TB_WINDOW_BASE;
             int cslot = canvas_slot_for_window(wid);
             if (cslot >= 0 && canvases[cslot].open) {
-                canvas_active = &canvases[cslot];
                 if (canvases[cslot].handle != 0u) {
                     gui_win_close_owner(canvases[cslot].handle,
                                         canvases[cslot].owner_pid);
                     focus_window(wid);
                 } else if (wins[wid].flags & GUI_CANVAS_CLOSE_CONFIRM) {
-                    canvas_push_event(canvas_active, GUI_EV_CLOSE, 0, 0, 0, 0);
+                    canvas_push_event(&canvases[cslot], GUI_EV_CLOSE, 0, 0, 0, 0);
                     focus_window(wid);
                 } else {
                     canvas_key_capture = 0;
-                    canvas_push_event(canvas_active, GUI_EV_CLOSE, 0, 0, 0, 0);
-                    canvas_queue[(u8)((canvas_qhead + 31) & 31)].closed = 1;
+                    canvas_push_event(&canvases[cslot], GUI_EV_CLOSE, 0, 0, 0, 0);
+                    canvases[cslot].queue[(u8)((canvases[cslot].qhead + 31) & 31)].closed = 1;
                     hide_window(wid);
                 }
                 last_buttons = buttons;
@@ -6790,17 +6783,17 @@ void gui_mouse_event_ex(int x, int y, int dx, int dy, int buttons) {
         }
         if (target_slot >= 0) {
             int cid = canvases[target_slot].win_id;
-            canvas_active = &canvases[target_slot];
+            struct canvas_state *cs = &canvases[target_slot];
             int evx = x - canvas_content_x(&wins[cid]);
             int evy = y - canvas_content_y(&wins[cid]);
             if (press) {
                 canvas_drag_slot = target_slot;
-                canvas_push_event(canvas_active, GUI_EV_MOUSE_DOWN, evx, evy, (u32)buttons, 0);
+                canvas_push_event(cs, GUI_EV_MOUSE_DOWN, evx, evy, (u32)buttons, 0);
             } else if (release) {
                 canvas_drag_slot = -1;
-                canvas_push_event(canvas_active, GUI_EV_MOUSE_UP, evx, evy, (u32)buttons, 0);
+                canvas_push_event(cs, GUI_EV_MOUSE_UP, evx, evy, (u32)buttons, 0);
             } else {
-                canvas_push_event(canvas_active, GUI_EV_MOUSE_MOVE, evx, evy, (u32)buttons, 0);
+                canvas_push_event(cs, GUI_EV_MOUSE_MOVE, evx, evy, (u32)buttons, 0);
             }
         } else if (release) {
             canvas_drag_slot = -1;
@@ -6996,12 +6989,12 @@ void gui_key_ex2(u8 key, u8 mods, int down) {
     if (!down) {
         int slot = canvas_slot_for_window(focus_win);
         if (slot >= 0) {
-            canvas_active = &canvases[slot];
+            struct canvas_state *cs = &canvases[slot];
             /* Only release keys this canvas actually received.  This keeps
              * KEY_UP consistent even if capture flags changed mid-press. */
-            if (canvas_key_down(canvas_active, key)) {
-                canvas_key_clear(canvas_active, key);
-                canvas_push_event(canvas_active, GUI_EV_KEY_UP, 0, 0, (u32)mods, (u32)key);
+            if (canvas_key_down(cs, key)) {
+                canvas_key_clear(cs, key);
+                canvas_push_event(cs, GUI_EV_KEY_UP, 0, 0, (u32)mods, (u32)key);
             }
         }
         return;
@@ -7056,10 +7049,10 @@ void gui_key_ex2(u8 key, u8 mods, int down) {
     if (canvas_slot_for_window(focus_win) >= 0) {
         int ci = canvas_slot_for_window(focus_win);
         if (ci >= 0) {
-            canvas_active = &canvases[ci];
-            if (canvas_key_capture) {
-                canvas_key_set(canvas_active, key);
-                canvas_push_event(canvas_active, GUI_EV_KEY, 0, 0, (u32)mods, (u32)key);
+            struct canvas_state *cs = &canvases[ci];
+            if (cs->key_capture) {
+                canvas_key_set(cs, key);
+                canvas_push_event(cs, GUI_EV_KEY, 0, 0, (u32)mods, (u32)key);
             }
         }
         return;
