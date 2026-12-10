@@ -177,6 +177,11 @@ static struct canvas_state *canvases;
 static int canvas_cap, canvas_live;
 static struct canvas_state *canvas_active;
 static u32 gui_contract_errors;
+static u32 gui_event_drops;
+
+u32 gui_event_drop_count(void) {
+    return gui_event_drops;
+}
 
 static int canvas_active_matches(int slot) {
     return slot >= 0 && slot < canvas_live &&
@@ -1619,6 +1624,8 @@ static void canvas_tables_grow(void) {
         if (nc[i].win_id >= 0)
             wins[nc[i].win_id].title = nc[i].title;
     canvas_active = (active_idx >= 0) ? &canvases[active_idx] : &canvases[0];
+    if (canvas_active < canvases || canvas_active >= canvases + canvas_live)
+        gui_contract_errors++;
     gui_irq_restore(flags);
     if (old_c) {
         u32 oldp = ((u32)(old_cap * sizeof(struct canvas_state)) + 4095u) / 4096u;
@@ -4448,8 +4455,11 @@ static void canvas_push_event(struct canvas_state *cs, u32 type,
         return;
     gui_lock();
     u8 next = (u8)((cs->qhead + 1) & 31);
-    if (next == cs->qtail)
+    if (next == cs->qtail) {
         cs->qtail = (u8)((cs->qtail + 1) & 31);
+        if (gui_event_drops != 0xFFFFFFFFu)
+            gui_event_drops++;
+    }
     struct gui_canvas_event *e = &cs->queue[cs->qhead];
     e->type = type;
     e->x = x;
@@ -4867,7 +4877,7 @@ int gui_win_close_owner(u32 handle, u32 owner_pid) {
     }
     cs->close_pending = 1;
     canvas_active = cs;
-    canvas_push_event(canvas_active, GUI_EV_CLOSE, 0, 0, 0, 0);
+    canvas_push_event(cs, GUI_EV_CLOSE, 0, 0, 0, 0);
     /* v2 app-owned lifetime: CLOSE is a request, not a terminal `closed=1`.
      * ui_ctx_event() turns type==CLOSE into close_requested, letting the app
      * run its confirm/hide/destroy flow. Legacy canvas_close still sets
@@ -5114,6 +5124,7 @@ int gui_clip_get(char *buf, u32 max) {
 static void canvas_close_slot(int slot, int notify) {
     if (slot < 0 || slot >= canvas_live || !canvases[slot].open)
         return;
+    struct canvas_state *prev_active = canvas_active;
     gui_lock();
     struct canvas_state *cs = &canvases[slot];
     canvas_active = cs;
@@ -5139,7 +5150,7 @@ static void canvas_close_slot(int slot, int notify) {
         gui_mark_cursor_dirty();
     }
     if (notify) {
-        canvas_push_event(canvas_active, GUI_EV_CLOSE, 0, 0, 0, 0);
+        canvas_push_event(cs, GUI_EV_CLOSE, 0, 0, 0, 0);
         cs->queue[(u8)((cs->qhead + 31) & 31)].closed = 1;
     }
     hide_window(cs->win_id);
@@ -5149,6 +5160,10 @@ static void canvas_close_slot(int slot, int notify) {
     cs->unpublished.count = 0;
     cs->owner_pid = 0;
     gui_unlock();
+    if (prev_active && prev_active->open)
+        canvas_active = prev_active;
+    else if (canvas_active && !canvas_active->open)
+        canvas_active = 0;
 }
 
 void gui_canvas_release_owner(u32 pid) {
@@ -6412,13 +6427,13 @@ static void activate_hit(int hit) {
                 return;
             }
             if (wins[id].flags & GUI_CANVAS_CLOSE_CONFIRM) {
-                canvas_push_event(canvas_active, GUI_EV_CLOSE, 0, 0, 0, 0);
+                canvas_push_event(&canvases[cslot], GUI_EV_CLOSE, 0, 0, 0, 0);
                 focus_window(id);
                 return;
             }
             canvas_key_capture = 0;
-            canvas_push_event(canvas_active, GUI_EV_CLOSE, 0, 0, 0, 0);
-            canvas_queue[(u8)((canvas_qhead + 31) & 31)].closed = 1;
+            canvas_push_event(&canvases[cslot], GUI_EV_CLOSE, 0, 0, 0, 0);
+            canvases[cslot].queue[(u8)((canvases[cslot].qhead + 31) & 31)].closed = 1;
         }
         hide_window(id);
         return;
