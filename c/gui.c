@@ -4886,6 +4886,9 @@ int gui_canvas_config(const struct gui_canvas_cfg *cfg) {
     struct window *w = &wins[id];
     struct canvas_state *cs = canvas_active;
     int was_active = cs->fs_active;
+    u32 old_flags = w->flags;
+    int old_min_w = w->min_w;
+    int old_min_h = w->min_h;
     mark_window(id);
     /* A Ring-3 app could otherwise pass GUI_CANVAS_DESKTOP and paint over the
      * desktop layer; only the canvas that legitimately owns it may set it. */
@@ -4911,8 +4914,12 @@ int gui_canvas_config(const struct gui_canvas_cfg *cfg) {
         if (nh < 1) nh = 1;
         if (nw > CANVAS_MAX_W) nw = CANVAS_MAX_W;
         if (nh > CANVAS_MAX_H) nh = CANVAS_MAX_H;
-        if (!canvas_ensure_buf(cs, nw, nh))
+        if (!canvas_ensure_buf(cs, nw, nh)) {
+            w->flags = old_flags;
+            w->min_w = old_min_w;
+            w->min_h = old_min_h;
             return -1;
+        }
         canvas_w = nw;
         canvas_h = nh;
         if (focus_win == id)
@@ -4937,8 +4944,14 @@ int gui_canvas_config(const struct gui_canvas_cfg *cfg) {
         if (dh > CANVAS_MAX_H) dh = CANVAS_MAX_H;
         if (dw < 160) dw = 160;
         if (dh < 110) dh = 110;
-        if (!canvas_ensure_buf(canvas_active, dw, dh))
+        if (!canvas_ensure_buf(canvas_active, dw, dh)) {
+            w->flags = old_flags;
+            w->min_w = old_min_w;
+            w->min_h = old_min_h;
+            if (was_active)
+                canvas_set_fullscreen_window(id, 1);
             return -1;
+        }
         canvas_w = dw;
         canvas_h = dh;
         w->x = 0;
@@ -4966,8 +4979,14 @@ int gui_canvas_config(const struct gui_canvas_cfg *cfg) {
     if (nw + 4 > scr_w) nw = scr_w - 4;
     if (nh + TITLE_H + 2 > TASKBAR_Y - UI_TOP_Y) nh = TASKBAR_Y - UI_TOP_Y - TITLE_H - 2;
     if (nw != canvas_w || nh != canvas_h) {
-        if (!canvas_ensure_buf(canvas_active, nw, nh))
+        if (!canvas_ensure_buf(canvas_active, nw, nh)) {
+            w->flags = old_flags;
+            w->min_w = old_min_w;
+            w->min_h = old_min_h;
+            if (was_active)
+                canvas_set_fullscreen_window(id, 1);
             return -1;
+        }
         canvas_w = nw;
         canvas_h = nh;
         w->w = canvas_w + 4;
