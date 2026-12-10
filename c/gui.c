@@ -1238,6 +1238,28 @@ static void canvas_put(int slot) {
 
 /* Close/exit paths only mark the slot closed; page frees happen here in task
  * 0 context, never in IRQ context. */
+/* Kernel-internal synchronous reclaim (selftest/diagnostic syscall context).
+ * IF=0 means task0 cannot compose concurrently; only closed, unborrowed slots
+ * are freed.  Normal application teardown still goes through the task0 path. */
+void gui_reap_closed_now(void) {
+    for (int i = 0; i < canvas_live; i++) {
+        struct canvas_state *cs = &canvases[i];
+        if (cs->open || cs->refs != 0 || (!cs->buf && !cs->back))
+            continue;
+        gui_lock();
+        if (cs->reaping || cs->open || cs->refs != 0) {
+            gui_unlock();
+            continue;
+        }
+        cs->reaping = 1;
+        gui_unlock();
+        canvas_free_bufs(i);
+        gui_lock();
+        cs->reaping = 0;
+        gui_unlock();
+    }
+}
+
 void gui_reap_canvases(void) {
     extern int kernel_current_task_slot(void);
     if (kernel_current_task_slot() != 0) {
@@ -3095,6 +3117,9 @@ int gui_selftest(void) {
         gui_canvas_cmd(&cmd);
         gui_canvas_present();
         gui_canvas_close();
+        /* reclaim the closed slot before the next iteration so 16 MiB boots
+         * do not accumulate three full buffers. */
+        gui_reap_closed_now();
     }
     focus_window(WIN_C0);
     return 1;
