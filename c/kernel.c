@@ -2750,6 +2750,12 @@ static void fpu_task_default(u8 *dst) {
         dst[i] = fpu_default[i];
 }
 
+int kernel_current_task_slot(void) {
+    if (scheduler_active && current_task >= 0 && current_task < task_cap)
+        return current_task;
+    return -1;
+}
+
 u32 kernel_current_pid(void) {
     if (scheduler_active && current_task >= 0 && current_task < task_cap)
         return tasks[current_task].pid;
@@ -10066,6 +10072,16 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
         task_set_errno(K_ENOSYS);
         SYS_RET(frame) = 0xFFFFFFFFu;
         gui_sys_print("[ring3] unknown syscall.\n");
+    }
+    {
+        extern int gui_lock_depth_now(void);
+        extern u32 gui_contract_error_count(void);
+        static u8 contract_reported;
+        if (!contract_reported &&
+            (gui_lock_depth_now() != 0 || gui_contract_error_count() != 0u)) {
+            contract_reported = 1;
+            serial_puts("[gui] contract violation (lock depth/leak)\r\n");
+        }
     }
 }
 
