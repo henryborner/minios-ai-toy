@@ -9007,6 +9007,24 @@ struct user_win_create {
 
 /* v2.1: explicit multi-window control.  The actual drawing/event path still
  * uses the legacy Canvas primitives after the task is bound to a handle. */
+static int canvas_cmd_from_user(struct gui_canvas_cmd *cmd, u32 ptr);
+static int canvas_event_to_user(u32 out, const struct gui_canvas_event *ev);
+
+static int win_enter(u32 handle, u32 *saved) {
+    if (current_task <= 0 || current_task >= task_cap)
+        return -1;
+    if (handle == 0u || !gui_canvas_handle_ok(handle))
+        return -1;
+    *saved = tasks[current_task].canvas_handle;
+    tasks[current_task].canvas_handle = handle;
+    return 0;
+}
+
+static void win_leave(u32 saved) {
+    if (current_task > 0 && current_task < task_cap)
+        tasks[current_task].canvas_handle = saved;
+}
+
 static void sys_win_ctl(u32 arg, u32 frame) {
     (void)arg;
     u32 op = SYS_ARG1(frame);
@@ -9084,6 +9102,103 @@ static void sys_win_ctl(u32 arg, u32 frame) {
     } else if (op == 8) {
         task_canvas_wait_any_block(a1, frame);
         return;
+    } else if (op == 10) {
+        struct gui_canvas_cmd cmd;
+        u32 saved;
+        if (!canvas_cmd_from_user(&cmd, a2)) {
+            r = -1;
+        } else if (win_enter(a1, &saved) < 0) {
+            r = -1;
+        } else {
+            r = gui_canvas_cmd(&cmd);
+            win_leave(saved);
+        }
+    } else if (op == 11) {
+        struct gui_canvas_event ev;
+        u32 saved;
+        if (!user_ptr_writable(a2, sizeof(struct user_canvas_event))) {
+            r = 0;
+        } else if (win_enter(a1, &saved) < 0) {
+            r = 0;
+        } else {
+            r = gui_canvas_event(&ev);
+            win_leave(saved);
+            if (r)
+                r = canvas_event_to_user(a2, &ev) ? 1 : 0;
+        }
+    } else if (op == 12) {
+        u32 saved;
+        if (win_enter(a1, &saved) < 0)
+            r = -1;
+        else {
+            gui_canvas_present();
+            win_leave(saved);
+            r = 0;
+        }
+    } else if (op == 13) {
+        u32 saved;
+        if (win_enter(a1, &saved) < 0)
+            r = -1;
+        else {
+            gui_canvas_batch((int)a2);
+            win_leave(saved);
+            r = 0;
+        }
+    } else if (op == 14) {
+        u32 saved;
+        if (win_enter(a1, &saved) < 0)
+            r = -1;
+        else {
+            gui_canvas_capture((int)a2);
+            win_leave(saved);
+            r = 0;
+        }
+    } else if (op == 15) {
+        struct gui_canvas_cfg cfg;
+        u32 saved;
+        if (!copy_from_user(&cfg, a2, sizeof(cfg)))
+            r = -1;
+        else if (win_enter(a1, &saved) < 0)
+            r = -1;
+        else {
+            r = gui_canvas_config(&cfg);
+            win_leave(saved);
+        }
+    } else if (op == 16) {
+        char title[32];
+        u32 saved;
+        if (!copy_str_from_user(title, sizeof(title), a2))
+            r = -1;
+        else if (win_enter(a1, &saved) < 0)
+            r = -1;
+        else {
+            r = gui_canvas_set_title(title);
+            win_leave(saved);
+        }
+    } else if (op == 17) {
+        u32 saved;
+        int wh[2];
+        if (win_enter(a1, &saved) < 0)
+            r = -1;
+        else {
+            wh[0] = gui_canvas_w();
+            wh[1] = gui_canvas_h();
+            win_leave(saved);
+            r = copy_to_user(a2, wh, sizeof(wh)) ? 0 : -1;
+        }
+    } else if (op == 18) {
+        u32 saved;
+        if (a1 == 0xFFFFFFFFu) {
+            task_canvas_wait_any_block(a2, frame);
+            return;
+        }
+        if (win_enter(a1, &saved) < 0) {
+            SYS_RET(frame) = 0;
+            return;
+        }
+        task_canvas_wait_block(a2, frame);
+        win_leave(saved);
+        return;
     }
     SYS_RET(frame) = (u32)r;
 }
@@ -9149,20 +9264,62 @@ static void sys_canvas(u32 arg, u32 frame) {
     }
 }
 
+static int canvas_cmd_from_user(struct gui_canvas_cmd *cmd, u32 ptr) {
+    if (!copy_from_user(cmd, ptr, sizeof(*cmd)))
+        return 0;
+    u32 need = 0;
+    if (cmd->op == 4) {
+        if (!cmd->text || cmd->len > 256u)
+            return 0;
+        need = cmd->len;
+    } else if (cmd->op == 7) {
+        if (!cmd->text || cmd->w == 0u || cmd->h == 0u ||
+            cmd->w > 1024u || cmd->h > 768u ||
+            (cmd->h && cmd->w > 0xFFFFFFFFu / cmd->h))
+            return 0;
+        need = cmd->w * cmd->h;
+        if (cmd->len < need)
+            return 0;
+    } else if (cmd->op == 9) {
+        if (!cmd->text || cmd->len > 10240u || (cmd->len % 20u) != 0u)
+            return 0;
+        need = cmd->len;
+    } else if (cmd->op == 10) {
+        if (!cmd->text || cmd->w == 0u || cmd->h == 0u ||
+            cmd->w > 1024u || cmd->h > 768u ||
+            (cmd->h && cmd->w > 0x3FFFFFFFu / cmd->h))
+            return 0;
+        need = cmd->w * cmd->h * 4u;
+        if (cmd->len < need)
+            return 0;
+    } else if (cmd->text) {
+        need = cmd->len;
+    }
+    if (need && !user_ptr_ok((u32)cmd->text, need))
+        return 0;
+    return 1;
+}
+
+static int canvas_event_to_user(u32 out, const struct gui_canvas_event *ev) {
+    struct user_canvas_event ue;
+    ue.type = ev->type;
+    ue.x = ev->x;
+    ue.y = ev->y;
+    ue.buttons = ev->buttons;
+    ue.key = ev->key;
+    ue.closed = ev->closed;
+    ue.width = ev->width;
+    ue.height = ev->height;
+    return copy_to_user(out, &ue, sizeof(ue));
+}
+
 static void sys_canvas_cmd(u32 arg, u32 frame) {
     (void)arg;
-    u32 ptr = SYS_ARG1(frame);
     struct gui_canvas_cmd cmd;
-    if (copy_from_user(&cmd, ptr, sizeof(cmd))) {
-        int r = -1;
-        if (cmd.text && user_ptr_ok((u32)cmd.text, cmd.len))
-            r = gui_canvas_cmd(&cmd);
-        else if (!cmd.text && cmd.op != 4)
-            r = gui_canvas_cmd(&cmd);
-        SYS_RET(frame) = (u32)r;
-    } else {
+    if (canvas_cmd_from_user(&cmd, SYS_ARG1(frame)))
+        SYS_RET(frame) = (u32)gui_canvas_cmd(&cmd);
+    else
         SYS_RET(frame) = 0xFFFFFFFFu;
-    }
 }
 
 static void sys_canvas_event(u32 arg, u32 frame) {
@@ -9171,18 +9328,8 @@ static void sys_canvas_event(u32 arg, u32 frame) {
     int r = 0;
     if (user_ptr_writable(out, sizeof(struct user_canvas_event))) {
         struct gui_canvas_event ev;
-        if (gui_canvas_event(&ev)) {
-            struct user_canvas_event ue;
-            ue.type = ev.type;
-            ue.x = ev.x;
-            ue.y = ev.y;
-            ue.buttons = ev.buttons;
-            ue.key = ev.key;
-            ue.closed = ev.closed;
-            ue.width = ev.width;
-            ue.height = ev.height;
-            r = copy_to_user(out, &ue, sizeof(ue)) ? 1 : 0;
-        }
+        if (gui_canvas_event(&ev))
+            r = canvas_event_to_user(out, &ev) ? 1 : 0;
     }
     SYS_RET(frame) = (u32)r;
 }

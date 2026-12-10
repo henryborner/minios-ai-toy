@@ -1,7 +1,7 @@
 # MiniOS v2 窗口直接 syscall 设计（去掉 bind+旧 syscall 双调用）
 
-> 状态：设计草案，未实现。
-> 基线：`v2-protected-c` @ `3527408`。
+> 状态：op10–18 已实现并通过 build/smoke/UI demo；文档保留设计与错误语义。
+> 基线：`v2-protected-c` @ `3527408`，实现提交见文末。
 > 目标：让 `minios_win_draw/event/present/...` **每次只走一次 `int 0x80`**，内核显式解析 handle；旧 `minios_canvas_*` ABI 与 `ui_kit` 保持不动。
 
 ## 1. 问题
@@ -13,6 +13,12 @@ minios_win_draw(win, cmd)
   -> minios_canvas_bind(win)    /* int 0x80: 写 task.canvas_handle */
   -> syscall 26 (canvas cmd)    /* int 0x80: 再读 handle */
 ```
+
+**收益校准**：`ui_app.h` + `ui_kit` 的现有应用通常每帧 `minios_canvas_bind()` 一次后批量跑旧 `minios_canvas_*`，并不是“每条绘制两次 syscall”。本设计真正的价值是：
+
+- 去掉 `minios_win_*` 偷偷改写 `task.canvas_handle` 的副作用；
+- `ui_app_drain_window()` 的 `minios_win_event()`、以及直接手写 `minios_win_draw()` 的程序 syscall 减半；
+- 为后续把 `win_enter` 换成显式 `cs*`、彻底移除 `canvas_active` 铺好用户态 ABI。
 
 每个绘制/事件/present 都是两次 syscall。副作用：
 
@@ -47,9 +53,9 @@ minios_win_draw(win, cmd)
 |---|---|---|---|---|
 | 10 | draw | handle | `struct gui_canvas_cmd *` | 0 / -1 |
 | 11 | event | handle | `struct gui_canvas_event *` | 1 有事件 / 0 无 |
-| 12 | present | handle | 0 | 0 |
-| 13 | batch | handle | on | 0 |
-| 14 | capture | handle | flags | 0 |
+| 12 | present | handle | 0 | 0 / -1 |
+| 13 | batch | handle | on | 0 / -1 |
+| 14 | capture | handle | flags | 0 / -1 |
 | 15 | config | handle | `struct gui_canvas_cfg *` | 0 / -1 |
 | 16 | title | handle | `const char *` | 0 / -1 |
 | 17 | size | handle | `int wh[2]` | 0 / -1 |
@@ -73,6 +79,8 @@ minios_win_draw(win, cmd)
 
 ```c
 static int win_enter(u32 handle, u32 *saved) {
+    if (current_task <= 0 || current_task >= task_cap)
+        return -1;
     if (handle == 0u || !gui_canvas_handle_ok(handle))
         return -1;
     *saved = tasks[current_task].canvas_handle;
@@ -81,11 +89,14 @@ static int win_enter(u32 handle, u32 *saved) {
 }
 
 static void win_leave(u32 saved) {
-    tasks[current_task].canvas_handle = saved;
+    if (current_task > 0 && current_task < task_cap)
+        tasks[current_task].canvas_handle = saved;
 }
 ```
 
 `win_enter` 在 syscall 的 IF=0 区间内运行；`win_leave` 必须在返回用户态前执行。
+
+若 `saved` 指向的旧窗口在 wait 阻塞期间被销毁，`win_leave(saved)` 会写回一个过期 handle；之后任何依赖它的 syscall 都会被 `handle_ok` 拒绝。调用方若需要继续绘制，应显式重新 bind。这是“恢复旧值”相对“永久覆盖”的代价，必须在文档/SDK 注释中写明。
 
 ### 4.2 draw
 
@@ -96,28 +107,33 @@ else if (win_enter(a1, &saved) < 0) { r=-1; }
 else { r = gui_canvas_cmd(&cmd); win_leave(saved); }
 ```
 
-`canvas_cmd_from_user()` 必须从旧 `sys_canvas_cmd` 抽出，原样保留：
+`canvas_cmd_from_user()` 必须从旧 `sys_canvas_cmd` 抽出，但不要照搬 `!cmd.text && cmd.op != 4` 这种魔数；按“是否需要 payload”显式分流：
 
-- `cmd.text && user_ptr_ok(cmd.text, cmd.len)`；
-- `!cmd.text && cmd.op != 4` 的特例；
-- 结构体尺寸校验。
+- `op == 4`（text）：`text && len <= 256 && user_ptr_ok(text, len)`；
+- `op == 7`（8bpp blit）：`text && w/h 合法 && len >= w*h && user_ptr_ok(text, w*h)`；
+- `op == 9`（circle batch）：`text && len <= 10240 && len % 20 == 0 && user_ptr_ok(text, len)`；
+- `op == 10`（32bpp blit）：`text && w/h 合法 && len >= w*h*4 && user_ptr_ok(text, w*h*4)`；
+- 其他 op：不要求 text，但 `text != NULL` 时也要校验 `len`（防止未来 op 误用）。
 
-**只 `copy_from_user` 结构体是不够的**：`gui_canvas_cmd()` 会直接解引用 `cmd->text`，不校验会让 ring3 把内核地址当文本/像素源，造成内核内存泄露或 #PF。
+注意 `user_ptr_ok(ptr, 0)` 的边界：`ptr != NULL && len == 0` 必须显式拒绝 payload op，不能把内核指针当合法地址放过。**只 `copy_from_user` 结构体是不够的**：`gui_canvas_cmd()` 会直接解引用 `cmd->text`。
 
 ### 4.3 event
 
 ```c
 struct gui_canvas_event ev;
-if (!user_ptr_writable(a2, sizeof(ev))) { r=0; }
+if (!user_ptr_writable(a2, sizeof(struct user_canvas_event))) { r=0; }
 else if (win_enter(a1, &saved) < 0) { r=0; }
 else {
     r = gui_canvas_event(&ev);   /* 已 qtail++ */
     win_leave(saved);
-    if (r && !copy_to_user(a2, &ev, sizeof(ev))) r=0;
+    if (r && !canvas_event_to_user(a2, &ev)) r=0;
 }
 ```
 
-必须**先校验用户可写、再弹事件**；否则事件已经被消费、`copy_to_user` 失败后应用永远收不到，且与“无事件”无法区分。`win_leave` 后再写回，避免用户内存异常处理期间仍绑定临时 handle。
+- 不能直接 `copy_to_user(a2, &ev, sizeof(ev))`：现网 `sys_canvas_event()` 是逐字段转成 `struct user_canvas_event` 再拷贝；内核内部结构以后加字段/改对齐时，直接整块拷贝会静默破坏 ABI 或泄露内核栈。
+- 抽 `canvas_event_to_user(u32 out, const struct gui_canvas_event *ev)`，旧 `sys_canvas_event` 与 op11 共用。
+- 必须先 `user_ptr_writable` 再弹事件；否则事件已被消费、拷贝失败后应用永远收不到。
+- 静态断言同时覆盖 `sizeof(struct user_canvas_event)` 与 `sizeof(struct gui_canvas_event)`。
 
 ### 4.4 wait
 
@@ -144,15 +160,16 @@ wait 会阻塞并切换任务；`task.canvas_handle` 在阻塞期间保持临时
 - batch：`win_enter` → `gui_canvas_batch(on)` → `win_leave`。
 - capture：`win_enter` → `gui_canvas_capture(flags)` → `win_leave`。
 - config：`copy_from_user(cfg)` → `win_enter` → `gui_canvas_config(&cfg)` → `win_leave`。
-- title：`copy_str_from_user(k_title, 64, a2)` → `win_enter` → `gui_canvas_set_title(k_title)` → `win_leave`；不要在内核里直接解引用用户串。
+- title：`copy_str_from_user(k_title, 32, a2)` → `win_enter` → `gui_canvas_set_title(k_title)` → `win_leave`。`cs->title` 只有 32 字节（31 字符 + NUL），不能按 64 拷；`a2 == NULL` 返回 -1，不当作“清空标题”。
 - size：`win_enter` → 取 `int wh[2] = {gui_canvas_w(), gui_canvas_h()}` → `win_leave` → `copy_to_user(a2, wh, 8)`。SDK 侧必须用局部 `int wh[2]` 接收，再分别写 `*w/*h`，不能把调用者的两个独立指针直接传给内核。
+- op17 与 op4：op4 返回完整 `gui_win_info`（含 title/flags/visible），op17 只是轻量 size 快捷路径；保留 op17 是为了 `minios_win_size()` 不引入完整结构拷贝，但两者语义必须一致。
 
 ## 5. SDK 改动
 
 - `minios_win_draw()`：去掉 `minios_canvas_bind`，改为 op10。
 - `minios_win_event()`：去掉 bind，op11。
 - `minios_win_present/batch/capture/config/title/size`：op12–17。
-- `minios_win_wait()`：op18；`MINIOS_WIN_ANY` 仍转 op8。
+- `minios_win_wait()`：op18；`MINIOS_WIN_ANY` 仍转 op8。多窗口事件循环应统一用 `minios_win_wait(MINIOS_WIN_ANY, ...)`；单窗口 `minios_win_wait(win, long_timeout)` 在同进程其他窗口有事件时会被伪唤醒并返回 0，SDK 注释必须写清。
 - `minios_win_draw` 的 `struct minios_canvas_cmd` 指针直接传内核，内核 `copy_from_user`。
 - legacy `minios_canvas_*` 不变；`minios_canvas_bind` 保留给旧代码/特殊场景。
 
@@ -216,3 +233,18 @@ wait 会阻塞并切换任务；`task.canvas_handle` 在阻塞期间保持临时
 - 不做可抢占合成器；
 - 不删除 legacy `minios_canvas_*`；
 - 不改 `SYS_CANVAS_CTL` 旧 op 语义。
+
+## 12. 实现状态
+
+已实现：
+
+- `win_enter/win_leave`（拒绝 0、current_task 边界、恢复旧绑定）；
+- `canvas_cmd_from_user()`：op4/7/9/10 payload 显式校验；
+- `canvas_event_to_user()`：旧 `sys_canvas_event` 与 op11 共用；
+- op10 draw、op11 event、op12 present、op13 batch、op14 capture、op15 config、op16 title、op17 size、op18 wait；
+- SDK `minios_win_draw/event/wait/batch/present/capture/config/title/size` 改为单次 syscall；
+- `MINIOS_WIN_ANY` 走 op18→op8 分支。
+
+验证：`build_c.py`、`smoke_test.py`、`ui_close_test`、`ui_modal_test`、`MULTIWIN/UIDEMO/FDEMO/WDEMO`、Notepad（Ctrl+F）全部通过。
+
+已知未做：op17 与 op4 信息字段重复但保留；单窗口 wait 的伪唤醒仍存在，多窗口请用 `MINIOS_WIN_ANY`；`canvas_active` 全局游标仍未完全移除。

@@ -350,67 +350,103 @@ int minios_win_get_info(minios_win_t win, struct minios_win_info *out);
 int minios_win_wait_any(uint32_t timeout_ms);
 int minios_canvas_bind(minios_win_t win);
 
+struct minios_canvas_cfg {
+    uint32_t w, h, min_w, min_h, flags;
+};
+
 static inline int minios_win_draw(minios_win_t win,
                                   const struct minios_canvas_cmd *cmd) {
-    int r = minios_canvas_bind(win);
-    if (r < 0)
-        return r;
     uint32_t ret;
     __asm__ __volatile__("int $0x80"
                          : "=a"(ret)
-                         : "a"(26u), "b"((uint32_t)cmd)
+                         : "a"(46u), "b"(10u), "c"((uint32_t)win),
+                           "d"((uint32_t)cmd)
                          : "memory", "cc");
     return (int)ret;
 }
 static inline int minios_win_event(minios_win_t win,
                                    struct minios_canvas_event *ev) {
-    if (minios_canvas_bind(win) < 0)
-        return 0;
-    return minios_canvas_event(ev);
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80"
+                         : "=a"(ret)
+                         : "a"(46u), "b"(11u), "c"((uint32_t)win),
+                           "d"((uint32_t)ev)
+                         : "memory", "cc");
+    return (int)ret;
 }
 static inline int minios_win_wait(minios_win_t win, uint32_t timeout_ms) {
-    if (win == MINIOS_WIN_ANY)
-        return minios_win_wait_any(timeout_ms);
-    if (minios_canvas_bind(win) < 0)
-        return 0;
-    return minios_canvas_wait(timeout_ms);
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80"
+                         : "=a"(ret)
+                         : "a"(46u), "b"(18u), "c"((uint32_t)win),
+                           "d"(timeout_ms)
+                         : "memory", "cc");
+    return (int)ret;
 }
 static inline int minios_win_batch(minios_win_t win, int on) {
-    if (minios_canvas_bind(win) < 0)
-        return -1;
-    minios_canvas_batch(on);
-    return 0;
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80"
+                         : "=a"(ret)
+                         : "a"(46u), "b"(13u), "c"((uint32_t)win),
+                           "d"((uint32_t)on)
+                         : "memory", "cc");
+    return (int)ret;
 }
 static inline int minios_win_present(minios_win_t win) {
-    if (minios_canvas_bind(win) < 0)
-        return -1;
-    minios_canvas_present();
-    return 0;
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80"
+                         : "=a"(ret)
+                         : "a"(46u), "b"(12u), "c"((uint32_t)win)
+                         : "memory", "cc");
+    return (int)ret;
 }
 static inline int minios_win_capture(minios_win_t win, int flags) {
-    if (minios_canvas_bind(win) < 0)
-        return -1;
-    return minios_canvas_capture(flags);
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80"
+                         : "=a"(ret)
+                         : "a"(46u), "b"(14u), "c"((uint32_t)win),
+                           "d"((uint32_t)flags)
+                         : "memory", "cc");
+    return (int)ret;
 }
 static inline int minios_win_config(minios_win_t win, int w, int h,
                                     int min_w, int min_h, uint32_t flags) {
-    if (minios_canvas_bind(win) < 0)
-        return -1;
-    return minios_canvas_config(w, h, min_w, min_h, flags);
+    struct minios_canvas_cfg cfg;
+    cfg.w = (uint32_t)w;
+    cfg.h = (uint32_t)h;
+    cfg.min_w = (uint32_t)min_w;
+    cfg.min_h = (uint32_t)min_h;
+    cfg.flags = flags;
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80"
+                         : "=a"(ret)
+                         : "a"(46u), "b"(15u), "c"((uint32_t)win),
+                           "d"((uint32_t)&cfg)
+                         : "memory", "cc");
+    return (int)ret;
 }
 static inline int minios_win_set_title(minios_win_t win, const char *title) {
-    if (minios_canvas_bind(win) < 0)
-        return -1;
-    return minios_canvas_set_title(title);
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80"
+                         : "=a"(ret)
+                         : "a"(46u), "b"(16u), "c"((uint32_t)win),
+                           "d"((uint32_t)title)
+                         : "memory", "cc");
+    return (int)ret;
 }
 static inline int minios_win_size(minios_win_t win, int *w, int *h) {
-    if (minios_canvas_bind(win) < 0) {
-        if (w) *w = 0;
-        if (h) *h = 0;
-        return -1;
+    int wh[2] = { 0, 0 };
+    uint32_t ret;
+    __asm__ __volatile__("int $0x80"
+                         : "=a"(ret)
+                         : "a"(46u), "b"(17u), "c"((uint32_t)win),
+                           "d"((uint32_t)wh)
+                         : "memory", "cc");
+    if ((int)ret == 0) {
+        if (w) *w = wh[0];
+        if (h) *h = wh[1];
     }
-    minios_canvas_size(w, h);
-    return 0;
+    return (int)ret;
 }
 
 static inline int minios_klog_read(char *buf, uint32_t cap) {
