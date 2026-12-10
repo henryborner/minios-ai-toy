@@ -369,6 +369,8 @@ static inline int minios_win_event(minios_win_t win,
     return minios_canvas_event(ev);
 }
 static inline int minios_win_wait(minios_win_t win, uint32_t timeout_ms) {
+    if (win == MINIOS_WIN_ANY)
+        return minios_win_wait_any(timeout_ms);
     if (minios_canvas_bind(win) < 0)
         return 0;
     return minios_canvas_wait(timeout_ms);

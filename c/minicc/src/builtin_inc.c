@@ -2154,6 +2154,7 @@ static const char hdr_minios[] =
 "    return minios_canvas_event(ev);\n"
 "}\n"
 "static inline int minios_win_wait(minios_win_t win, uint32_t timeout_ms) {\n"
+"    if (win == MINIOS_WIN_ANY) return minios_win_wait_any(timeout_ms);\n"
 "    if (minios_canvas_bind(win) < 0) return 0;\n"
 "    return minios_canvas_wait(timeout_ms);\n"
 "}\n"
