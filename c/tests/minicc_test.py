@@ -1507,7 +1507,8 @@ class GuestSession:
     """One QEMU boot with a dynamically allocated HMP monitor port."""
 
     def __init__(self, image: Path, log: Path, readonly: bool = True,
-                 boot_wait: float = 5.0):
+                 boot_wait: float = 5.0,
+                 extra_drives: list[Path] | None = None):
         self.image = image
         self.log = log
         self.port = free_port()
@@ -1525,6 +1526,10 @@ class GuestSession:
             "-serial", f"file:{log}",
             "-rtc", "base=localtime",
         ]
+        # Extra data disks ride on IDE; the kernel auto-mounts FAT32 volumes as
+        # D:, E:, ... in block-device order (c/kernel.c blk_init loop).
+        for extra in extra_drives or []:
+            cmd += ["-drive", f"file={extra},if=ide,format=raw"]
         self.err_path = log.with_suffix(".qemu.err")
         self.err_file = open(self.err_path, "wb")
         self.proc = subprocess.Popen(cmd, stdout=self.err_file,
