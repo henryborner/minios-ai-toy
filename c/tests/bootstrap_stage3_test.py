@@ -3,27 +3,29 @@
 
 Proof outline
 -------------
-1. A flat, 15-character-safe copy of the MiniCC sources is prepared in a
-   private temp directory (`td/src/S01.C` .. `td/src/S13.C`, one file per
-   `c/minicc/src/*.c`, plus `MINICC.H`, `CODEGEN_X86.H`, `CG_INTERNAL.H`,
-   a compact `RT_EMBED.H` that embeds `RT_BLOB.BIN` through MiniCC's own
-   ISO C23 `#embed`, and a standalone `SHA256.C`).
+1. A flat, 8.3-safe copy of the MiniCC sources is prepared in a private temp
+   directory (`td/src/S01.C` .. `td/src/S13.C`, one file per
+   `c/minicc/src/*.c`, plus `MINICC.H`, `CGX86.H`, `CGINT.H`, a compact
+   `RT_EMBED.H` that embeds `RT_BLOB.BIN` through MiniCC's own ISO C23
+   `#embed`, and a standalone `SHA256.C`).
 2. The host stage-1 compiler (`minicc_host.exe`) compiles those exact files
    with the exact command line the guest will use, producing `CC2.BIN`.
    `SHA-256(CC2.BIN)` is recorded.
-3. One dedicated 1.44 MB bootstrap floppy is assembled (boot sector + kernel
-   + pack + stage2 + a MiniFS holding ONLY the bootstrap inputs) and booted
-   read-only in QEMU on a dynamically allocated monitor port.
+3. Those files (plus `CC2.BIN` and a host-built `FATBIG.BIN`) are written to a
+   40 MB FAT32 data disk; the **unmodified retail `MiniOS-C.img`** boots with
+   that disk attached and the kernel auto-mounts it as `D:`.
 4. INSIDE MiniOS:
-       cc -DMINICC_GUEST S01.C .. S13.C -o CC3.BIN     (stage-2 compiles itself)
-       exec CC3.BIN HELLO.C -o H3.BIN ; exec H3.BIN   (stage-3 runs)
-       exec CC3.BIN SHA256.C -o SHA256.BIN            (stage-3 compiles SHA-256)
-       exec SHA256.BIN CC3.BIN                        (stage-3 hashes itself)
-   and `SHA-256(CC3.BIN)` must equal `SHA-256(CC2.BIN)` bit for bit.
+       exec D:/CC2.BIN -DMINICC_GUEST -O1 D:/S01.C .. D:/S13.C -o D:/CC3.BIN
+       exec D:/CC3.BIN D:/HELLO.C -o D:/H3.BIN ; exec D:/H3.BIN   (stage-3 runs)
+       exec D:/CC3.BIN D:/SHA256.C -o D:/SHA256.BIN
+       exec D:/SHA256.BIN D:/CC3.BIN                  (stage-3 hashes itself)
+       exec D:/FATBIG.BIN                             (1 MiB write/read-back)
+   `SHA-256(CC3.BIN)` must equal `SHA-256(CC2.BIN)` bit for bit, and the host
+   reads CC3.BIN back out of the FAT32 image as an independent check.
 
 Every QEMU process here is spawned on a free TCP port and reaped through its
-own HMP `quit`; no other QEMU instance is ever touched and the production
-`MiniOS-C.img` is never modified.
+own HMP `quit`; no other QEMU instance is ever touched and the retail
+`MiniOS-C.img` is only ever attached read-only.
 """
 from __future__ import annotations
 
@@ -44,7 +46,6 @@ sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ROOT / "c"))
 
 import minicc_test as mt  # noqa: E402
-import build_c as bc  # noqa: E402
 import fat32_image  # noqa: E402
 
 MINICC = ROOT / "c" / "minicc"
@@ -53,10 +54,10 @@ GEN_DIR = MINICC / "gen"
 BUILD_DIR = MINICC / "build"
 EXAMPLES = MINICC / "examples"
 UMPZ_LOAD_MAX = 0x00380000
-# M15: the compressed payload is staged in MODULE_HEAP (1 MiB) when it cannot
-# share the 3.5 MiB BIG_CODE_PHYS window (0x400000..0x780000) with the inflated
-# image.
-UMPZ_SCRATCH_MAX = 0x00100000
+# The compiler's own UMP1 emitter (cg_emit_ump1) enforces image+bss <= 3.5 MiB
+# unless --allow-large-image is passed; keep the host stage-2 check in step with
+# it.  The kernel staging window (BIG_CODE_STAGE_MAX, 4 MiB) is larger and only
+# bounds the on-disk image.
 
 # Flat, 8.3-safe names for the stage-3 data disk.  The write loop only uses
 # SRC_HEADER_MAP (three files under c/minicc/src); rt_embed.h lives in
@@ -353,8 +354,8 @@ def strip_c_comments(text: str) -> str:
     ISO C23 6.4.9 replaces each comment with a single space; that is exactly
     what this does, and newlines inside block comments are preserved so line
     numbering would even survive `__LINE__`.  The 30/31-header compiler tree
-    is ~863 KB of which ~124 KB is prose, and removing it is what keeps the
-    bootstrap MiniFS inside FS_MAX_BYTES on a single 1.44 MB floppy.
+    is ~863 KB of which ~124 KB is prose, and removing it keeps the staged tree comfortably inside the
+    40 MB FAT32 data disk.
 
     Both the host stage-1 and the guest stage-2 compile these stripped bytes,
     so the stage-2 -> stage-3 fixed point is unaffected.  Verified offline:
@@ -407,8 +408,8 @@ def minify_flat_source(data: bytes) -> bytes:
     """Drop indentation/blank lines outside string and character literals.
 
     The token stream is unchanged; only inter-token whitespace disappears.
-    M19c: this keeps the 13-file compiler (including asm_x86.c) plus its
-    compressed stage-2 image inside one 1.44 MB boot floppy.
+    The 13-file compiler (including asm_x86.c) and the runtime blobs now
+    ride on the FAT32 data disk, not inside the boot floppy.
     """
     text = data.decode("latin-1")
     out: list[str] = []
@@ -444,7 +445,7 @@ def minify_flat_source(data: bytes) -> bytes:
 
 
 def stage_flat_source(path: Path) -> bytes:
-    """Read one host source file and produce the bytes the floppy will hold."""
+    """Read one host source file and produce the bytes the data disk will hold."""
     text = path.read_bytes().decode("latin-1")
     return minify_flat_source(
         strip_c_comments(flat_include_rewrite(text)).encode("latin-1"))
@@ -467,7 +468,7 @@ def prepare_source_tree(td: Path) -> list[str]:
     for i, path in enumerate(sources, 1):
         name = f"S{i:02d}.C"
         # latin-1 round-trips every byte, so CRLF/LF and 8-bit comments are
-        # read exactly; the floppy copy is the commented-stripped form that
+        # read exactly; the staged copy is the comment-stripped form that
         # both the host stage-1 and the guest stage-2 compile.
         data = stage_flat_source(path)
         (src / name).write_bytes(data)
@@ -585,68 +586,6 @@ def build_data_disk(td: Path) -> Path:
     print(f"[m13c] data disk: {img.stat().st_size:,} B, {info['entries']} files, "
           f"{total:,} B payload")
     return img
-
-
-def assemble_floppy(td: Path, names: list[str]) -> tuple[Path, bytes, int]:
-    boot = (ROOT / "c" / "build" / "boot.bin").read_bytes()
-    kernel = (ROOT / "c" / "build" / "kernel.bin").read_bytes()
-    stage2 = (ROOT / "c" / "build" / "stage2.bin").read_bytes()
-    if len(boot) != bc.BOOT_SIZE:
-        raise SystemExit(f"boot.bin is {len(boot)} bytes, expected 512")
-    if len(stage2) != bc.STAGE2_SIZE:
-        raise SystemExit(f"stage2.bin is {len(stage2)} bytes, expected 512")
-    if len(kernel) > bc.KERNEL_MAX:
-        raise SystemExit(f"kernel.bin is {len(kernel)} bytes, over "
-                         f"{bc.KERNEL_MAX}")
-
-    # `pack` is never used by this test (the shell `run` command is not used),
-    # so an empty MPK1 pack keeps the layout byte-for-byte compatible with
-    # c/build_c.py without shipping any program binaries on the floppy.
-    pack = bc.build_pack([])
-
-    src = td / "src"
-    files: list[tuple[str, Path]] = [
-        ("SHELL.MEX", ROOT / "c" / "build" / "shell.mex"),
-        ("CC.BIN", td / "CC2.UMPZ"),
-        ("RT_BLOB.BIN", src / "RT_BLOB.BIN"),
-        ("RT_SLIM.BIN", src / "RT_SLIM.BIN"),
-        ("RT_EMBED.H", src / "RT_EMBED.H"),
-        ("MINICC.H", src / "MINICC.H"),
-        ("CODEGEN_X86.H", src / "CODEGEN_X86.H"),
-        ("CG_INTERNAL.H", src / "CG_INTERNAL.H"),
-    ]
-    files += [(name, src / name) for name in names]
-    files += [("HELLO.C", src / "HELLO.C"), ("SHA256.C", src / "SHA256.C")]
-
-    fs = bc.build_minifs(files)
-    if len(fs) > bc.FS_MAX_BYTES:
-        raise SystemExit(f"MiniFS {len(fs):,} B exceeds FS_MAX_BYTES "
-                         f"{bc.FS_MAX_BYTES:,} B")
-    if bc.FS_OFFSET + len(fs) > bc.SAVEFS_LBA * 512:
-        raise SystemExit(f"MiniFS {len(fs):,} B does not fit before "
-                         f"SAVEFS_LBA {bc.SAVEFS_LBA}")
-
-    image = bytearray(bc.FLOPPY_SIZE)
-    image[0:bc.BOOT_SIZE] = boot
-    image[bc.BOOT_SIZE:bc.BOOT_SIZE + len(kernel)] = kernel
-    image[bc.PACK_OFFSET:bc.PACK_OFFSET + len(pack)] = pack
-    image[bc.STAGE2_OFFSET:bc.STAGE2_OFFSET + bc.STAGE2_SIZE] = stage2
-    image[bc.FS_OFFSET:bc.FS_OFFSET + len(fs)] = fs
-    if len(image) != bc.FLOPPY_SIZE:
-        raise SystemExit(f"bootstrap image is {len(image)} bytes, expected "
-                         f"{bc.FLOPPY_SIZE:,}")
-
-    out = td / "MiniOS-bootstrap.img"
-    out.write_bytes(image)
-    if out.stat().st_size != bc.FLOPPY_SIZE:
-        raise SystemExit("bootstrap floppy has the wrong size on disk")
-    free = bc.SAVEFS_LBA * 512 - (bc.FS_OFFSET + len(fs))
-    print(f"[m13c] floppy: boot 512 B + kernel {len(kernel):,} B + pack "
-          f"{len(pack):,} B + stage2 512 B + MiniFS {len(fs):,} B "
-          f"({free:,} B free before SAVEFS_LBA) = {len(image):,} B "
-          f"(MiniFS {len(fs):,} / {bc.FS_MAX_BYTES:,} B, "
-          f"{bc.FS_MAX_BYTES - len(fs):,} B free)")
-    return out, fs, len(kernel)
 
 
 def guest_cmd(session: "mt.GuestSession", cmdline: str, token: bytes,
