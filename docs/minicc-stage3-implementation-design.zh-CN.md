@@ -1,6 +1,6 @@
 # stage-3 FAT32 数据盘实现设计（v3）
 
-状态：**三轮独立评审通过，可冻结**（v3 已采纳第三轮的 5 条文字/断言建议）。
+状态：**已冻结**（三轮评审 + 第四轮确认 5 条建议；按本文档实现 I1–I6）。
 
 上游：[docs/minicc-stage3-capacity-design.zh-CN.md](minicc-stage3-capacity-design.zh-CN.md)（v2，Phase 0 已通过）。
 
@@ -74,8 +74,8 @@
    CC2 `image+bss ≈ 1,025,072 B`。
 5. FAT32 8.3：base ≤ 8、ext ≤ 3；`CODEGEN_X86.H`/`CG_INTERNAL.H` 超标 → 改名。
 6. 根目录一簇 16 项（spc=1）；数据盘 23 个文件 → 2 簇（32 项），
-   guest 在 I3 写 S01.O / S02.O / BIG.BIN 三项 → 26；I4 再写 CC3/H3/SHA256/BIG 四项
-→ **27 ≤ 32**。
+   guest 在 I3 写 S01.O / S02.O / BIG.BIN 三项 → 26。I3 与 I4 是**两次独立运行**：
+I4 从 23 项起写 CC3/H3/SHA256/BIG 四项 → **27 ≤ 32**。
 7. 内核 boot 自动挂载 IDE 数据盘为 `D:`（Phase 0：`[blk] mounted D: (ATA)`）。
 8. `#embed "RT_BLOB.BIN"` 按当前文件目录解析（`D:/RT_EMBED.H` → `D:/RT_BLOB.BIN`）。
 9. `-c` 在 guest 可用（`main.c:256` 设 `obj_mode`，`:418` 走 ELF 输出）。
@@ -217,7 +217,7 @@ FATBIG.BIN
 
 - `td/src` 里 `CC2.BIN` 已由 `build_stage2()` 生成，`build_data_disk` 直接用它，
   **不要**在列表里再加一次；
-- 前 16 项落在根目录簇 2，其余落在簇 3；I3 的 `S01.C` 读 `CGINT.H`（第 17 项），
+- 前 16 项落在根目录簇 2，其余落在簇 3；I3 的 `S01.C`（#2）读 `CGINT.H`（#17），
   `S02.C` 读 `RT_EMBED.H`（第 20 项）并触发 `#embed "RT_BLOB.BIN"`（第 18 项），
   两者都在簇 3 → 覆盖第二簇。
 
@@ -275,7 +275,7 @@ fail:
 | I3 | 头名改名 + `build_data_disk` + `FATBIG.BIN`；冒烟：`-c S01.C`、`-c S02.C`、`exec D:/FATBIG.BIN` | 三条都 PASS；证明根目录两簇、三头、`#embed`、1 MB 写读 |
 | I4 | 完整 13 TU + HELLO + SHA256 + 宿主读回 | `BOOTSTRAP STAGE-3 FIXED-POINT PASS` |
 | I5 | 删 `assemble_floppy`/UMPZ/旧命令；`--keep` 改数据盘 | 重跑 I4；`--test-frontend`、smoke |
-| I6 | 关 XF-BOOTSTRAP-002；更新 `xfail.md`、capacity doc 旧头名、docstring | grep 无活跃旧名；本地长测通过 |
+| I6 | 关 XF-BOOTSTRAP-002；更新 `xfail.md`、复核 capacity doc 头名（已改）、改 docstring | grep 无活跃旧名；本地长测通过 |
 
 ---
 
