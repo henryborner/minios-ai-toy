@@ -1,6 +1,7 @@
-# stage-3 FAT32 数据盘实现设计（v3）
+# stage-3 FAT32 数据盘实现设计（v4）
 
-状态：**v4，已吸收第三方（Gemini）评审的 6 条必须项；待第五轮子代理复核后冻结**。
+状态：**已冻结（v4）**。五轮评审通过：三轮子代理 + 第三方 Gemini + 第五轮确认；
+I2 的 `data_img` 构造与标题/命令占位已按第五轮补齐。按本文档实现 I1–I6。
 
 上游：[docs/minicc-stage3-capacity-design.zh-CN.md](minicc-stage3-capacity-design.zh-CN.md)（v2，Phase 0 已通过）。
 
@@ -11,13 +12,15 @@
 ### v1 → v2（第一轮评审）
 
 删启动器（shell 实为 `LINE_MAX 384`）、不重构 `fat32_test.py`、头文件改名、
-根目录跨簇、`FILE=` 正则、补 `-DMINICC_GUEST`、`sync` 只告警、4 MiB 上限。
+根目录跨簇、`FILE=` 正则、补 `-DMINICC_GUEST`、`sync` 只告警、4 MiB 上限
+（v4 已更正：编译器自身仍是 3.5 MiB，见 §3.4）。
 
 ### v2 → v3（第二轮评审，全部为"按 v2 字面实现会失败"或门禁缺口）
 
 1. **`prepare_source_tree` 的头文件循环也硬编码了旧名**（`bootstrap_stage3_test.py:465-467`），
    只改 `HEADER_MAP` 会产生"旧名头文件 + 新名 include"，`build_stage2` 立即失败。
-   v3 规定：该循环直接迭代 `HEADER_MAP.items()`，全仓不再出现第二份映射。
+   v3 规定：该循环改为单一来源（v4 进一步拆成 `SRC_HEADER_MAP` 与 `HEADER_MAP`
+两张表：写入 3 个、include 重写 4 个，见 §5.3）。
 2. **I3 的 `S01.C` 触发不了 `#embed`**：`S01`=`asm_x86.c` 只 include 三个头；
    `#embed "RT_BLOB.BIN"` 在 **`S02`=`builtin_inc.c`**。v3 的 I3 改跑**两条**
    `-c`：`S01.C`（三个头）和 `S02.C`（`RT_EMBED.H` + `#embed`）。
@@ -34,8 +37,8 @@
 8. **spawn 失败仍会等满 600s**：shell 的 `Exec failed` 只走 console，不镜像串口。
    v3 明确接受这一点（I3 提前暴露路径问题），不再声称"没有 600s 问题"。
 9. **I3 增加 1 MB 写/读回程序 `FATBIG.BIN`**，把"大文件写 + flush"风险从 I4 提前。
-10. **旧文档/docstring 清理**：`bootstrap_stage3_test.py:6-22` 整段 docstring、
-    `docs/minicc-stage3-capacity-design.zh-CN.md:95` 的旧头名在 I6 一并更新。
+10. **旧文档/docstring 清理**：`bootstrap_stage3_test.py:6-22` 整段 docstring 在 I6
+    更新；`docs/minicc-stage3-capacity-design.zh-CN.md:95` 的头名**已更新**，I6 只复核。
 
 ### v3 → v4（第三方 Gemini 评审，必须项）
 
@@ -120,12 +123,12 @@ I4 从 23 项起写 CC3/H3/SHA256/BIG 四项 → **27 ≤ 32**。
 ```
 host:
   prepare_source_tree(td)      # 13 个 S??.C + MINICC.H/CGX86.H/CGINT.H + RT blobs
-  build_stage2(td, names)      # minicc_host -O1 -DMINICC_GUEST → td/src/CC2.BIN
+  build_stage2(td, names)      # minicc_host <OPT_FLAGS> -DMINICC_GUEST → td/src/CC2.BIN
   build_fatbig(td)             # minicc_host 编 td/src/FATBIG.BIN（1MB 写/读回）
   build_data_disk(td)          # 40 MB FAT32，固定顺序 23 个文件
 
 guest（零售 MiniOS-C.img + 数据盘）:
-  exec D:/CC2.BIN -DMINICC_GUEST -O1 D:/S01.C … D:/S13.C -o D:/CC3.BIN
+  exec D:/CC2.BIN -DMINICC_GUEST <OPT_FLAGS> D:/S01.C … D:/S13.C -o D:/CC3.BIN
   exec D:/CC3.BIN D:/HELLO.C  -o D:/H3.BIN
   exec D:/H3.BIN                                   # [minicc-hello] PASS
   exec D:/CC3.BIN D:/SHA256.C -o D:/SHA256.BIN
@@ -211,7 +214,7 @@ HEADER_MAP = {**SRC_HEADER_MAP, "rt_embed.h": "RT_EMBED.H"}
 |---|---|
 | `build_data_disk(td) -> Path` | 固定顺序取 `td/src/` 文件（含 `CC2.BIN`），断言 23 个唯一名，再 `build_image()` |
 | `build_fatbig(td)` | 宿主编 `td/src/FATBIG.BIN`（5.7；必须落在 `td/src`，否则 23 项断言失败） |
-| `guest_cmd(s, cmd, ok_token, fail_tokens=(), timeout=...)` | 新增多 token 轮询：命中任一 `fail_tokens`（含换行）立即抛错，不等满超时；`minicc_test.py` 不动 |
+| `guest_cmd(s, cmd, ok_token, fail_tokens=(), timeout=...)` | 新增多 token 轮询：`fail_tokens` 里的 token **不带换行**，轮询内部按"命中且后面有 `\n`"判断，命中立即抛错；`minicc_test.py` 不动 |
 | `run_bootstrap(td, data_img, scale)` | 断言 `mt.IMAGE` 1,474,560 B 且只读；`GuestSession(..., extra_drives=[data_img])`；**先等 `b"[blk] mounted D:"`（20s）再发命令** |
 | `read_back_fat32(img, "CC3.BIN")` | `read_file()` 读回 |
 | `main()` | 删 UMPZ/assemble_floppy；前置检查改为 `mt.IMAGE`（存在且 1,474,560 B）、`rt_blob.bin`、`rt_slim_blob.bin`、`c/tests/FATBIG.C`；`--keep` 保留数据盘 + 日志；保留 `--opt/--timeout-scale`，guest 命令从 `OPT_FLAGS` **动态拼装**（不能写死 `-O1`，否则 `--opt -O0` 时与宿主 CC2 不一致） |
@@ -309,8 +312,8 @@ fail:
 | 步 | 内容 | 门禁 |
 |---|---|---|
 | I1 | `fat32_image.py` 构造 + `read_file` | 自检脚本：23 个文件逐字节回读；MBR 0x55AA；FAT1==FAT2；根目录簇 2→3、簇 2 无 0x00；`len<32` 时断言末尾 0x00，`==32` 时断言 32 槽非零 + EOC；FSInfo 数值；根目录无 `0x08` 卷标；**显式 32 个成功 + 第 33 个抛错** |
-| I2 | `GuestSession.extra_drives` | 不做 `--host-only`（它不经过 `GuestSession`）；改为直接实例化两次：`extra_drives=None` 能正常启动，`extra_drives=[data_img]` 的串口出现 `[blk] mounted D:` |
-| I3 | 头名改名 + `build_data_disk` + `FATBIG.BIN`；冒烟三条：`exec D:/CC2.BIN -c D:/S01.C -o D:/S01.O`、`exec D:/CC2.BIN -c D:/S02.C -o D:/S02.O`、`exec D:/FATBIG.BIN` | 等 `[minicc] OK D:/S01.O`、`[minicc] OK D:/S02.O`、`FATBIG:OK`；证明根目录两簇、三头、`#embed`、1 MB 写读 |
+| I2 | `GuestSession.extra_drives` | 不做 `--host-only`（它不经过 `GuestSession`）；I2 里**先用 I1 的构造器造最小盘** `data_img = build_image(td/"i2.img", {"SEED.TXT": b"x"})`，再实例化两次：`extra_drives=None` 能启动、`extra_drives=[data_img]` 的串口出现 `[blk] mounted D:` |
+| I3 | 头名改名 + `build_data_disk` + `FATBIG.BIN`；冒烟三条：`exec D:/CC2.BIN -DMINICC_GUEST <OPT_FLAGS> -c D:/S01.C -o D:/S01.O`、`… S02.C -o D:/S02.O`、`exec D:/FATBIG.BIN` | 等 `[minicc] OK D:/S01.O`、`[minicc] OK D:/S02.O`、`FATBIG:OK`；证明根目录两簇、三头、`#embed`、1 MB 写读 |
 | I4 | 完整 13 TU + HELLO + SHA256 + 宿主读回 | `BOOTSTRAP STAGE-3 FIXED-POINT PASS` |
 | I5 | 删 `assemble_floppy`/UMPZ/旧命令；`--keep` 改数据盘 | 重跑 I4；`--test-frontend`、smoke |
 | I6 | 关 XF-BOOTSTRAP-002；更新 `xfail.md`、复核 capacity doc 头名（已改）、改 docstring | grep 无活跃旧名；本地长测通过 |
