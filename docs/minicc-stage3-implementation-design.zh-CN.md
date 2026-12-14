@@ -1,6 +1,6 @@
 # stage-3 FAT32 数据盘实现设计（v3）
 
-状态：**设计草案 v3（第二轮评审后修订），待最终冻结**。
+状态：**三轮独立评审通过，可冻结**（v3 已采纳第三轮的 5 条文字/断言建议）。
 
 上游：[docs/minicc-stage3-capacity-design.zh-CN.md](minicc-stage3-capacity-design.zh-CN.md)（v2，Phase 0 已通过）。
 
@@ -74,7 +74,8 @@
    CC2 `image+bss ≈ 1,025,072 B`。
 5. FAT32 8.3：base ≤ 8、ext ≤ 3；`CODEGEN_X86.H`/`CG_INTERNAL.H` 超标 → 改名。
 6. 根目录一簇 16 项（spc=1）；数据盘 23 个文件 → 2 簇（32 项），
-   guest 还会写 CC3/H3/SHA256 三项 → 26 ≤ 32。
+   guest 在 I3 写 S01.O / S02.O / BIG.BIN 三项 → 26；I4 再写 CC3/H3/SHA256/BIG 四项
+→ **27 ≤ 32**。
 7. 内核 boot 自动挂载 IDE 数据盘为 `D:`（Phase 0：`[blk] mounted D: (ATA)`）。
 8. `#embed "RT_BLOB.BIN"` 按当前文件目录解析（`D:/RT_EMBED.H` → `D:/RT_BLOB.BIN`）。
 9. `-c` 在 guest 可用（`main.c:256` 设 `obj_mode`，`:418` 走 ELF 输出）。
@@ -89,7 +90,7 @@
 host:
   prepare_source_tree(td)      # 13 个 S??.C + MINICC.H/CGX86.H/CGINT.H + RT blobs
   build_stage2(td, names)      # minicc_host -O1 -DMINICC_GUEST → td/src/CC2.BIN
-  build_fatbig(td)             # minicc_host 编 FATBIG.BIN（1MB 写/读回）
+  build_fatbig(td)             # minicc_host 编 td/src/FATBIG.BIN（1MB 写/读回）
   build_data_disk(td)          # 40 MB FAT32，固定顺序 23 个文件
 
 guest（零售 MiniOS-C.img + 数据盘）:
@@ -174,7 +175,7 @@ HEADER_MAP = {
 | 新/改 | 说明 |
 |---|---|
 | `build_data_disk(td) -> Path` | 固定顺序取 `td/src/` 文件（含 `CC2.BIN`），断言 23 个唯一名，再 `build_image()` |
-| `build_fatbig(td)` | 宿主编 `FATBIG.BIN`（5.7） |
+| `build_fatbig(td)` | 宿主编 `td/src/FATBIG.BIN`（5.7；必须落在 `td/src`，否则 23 项断言失败） |
 | `run_bootstrap(td, data_img, scale)` | 断言 `mt.IMAGE` 1,474,560 B 且只读；`GuestSession(..., extra_drives=[data_img])` |
 | `read_back_fat32(img, "CC3.BIN")` | `read_file()` 读回 |
 | `main()` | 删 UMPZ/assemble_floppy；`--keep` 保留数据盘 + 日志；保留 `--opt/--timeout-scale` |
@@ -216,8 +217,9 @@ FATBIG.BIN
 
 - `td/src` 里 `CC2.BIN` 已由 `build_stage2()` 生成，`build_data_disk` 直接用它，
   **不要**在列表里再加一次；
-- 前 16 项落在根目录簇 2，其余落在簇 3；I3 的 `S02.C` 会读 `CGINT.H`（簇 3）和
-  `RT_EMBED.H` → 覆盖第二簇。
+- 前 16 项落在根目录簇 2，其余落在簇 3；I3 的 `S01.C` 读 `CGINT.H`（第 17 项），
+  `S02.C` 读 `RT_EMBED.H`（第 20 项）并触发 `#embed "RT_BLOB.BIN"`（第 18 项），
+  两者都在簇 3 → 覆盖第二簇。
 
 ### 5.7 `c/tests/FATBIG.C`（新，宿主编译）
 
@@ -258,7 +260,8 @@ fail:
 }
 ```
 
-宿主用 `minicc_host` 编成 `FATBIG.BIN` 放进数据盘；I3 里运行一次，提前验证
+宿主用 `minicc_host` 编成 `td/src/FATBIG.BIN`（与 CC2.BIN 同目录，供 `build_data_disk`
+统一取件）；I3 里运行一次，提前验证
 1 MB 写/flush/回读。
 
 ---
@@ -267,7 +270,7 @@ fail:
 
 | 步 | 内容 | 门禁 |
 |---|---|---|
-| I1 | `fat32_image.py` 构造 + `read_file` | 自检脚本：22/23 文件逐字节回读；MBR 0x55AA；FAT1==FAT2；根目录簇 2→3、簇 2 无 0x00、终止符在末尾；FSInfo 数值；第 33 项抛错 |
+| I1 | `fat32_image.py` 构造 + `read_file` | 自检脚本：23 个文件逐字节回读；MBR 0x55AA；FAT1==FAT2；根目录簇 2→3、簇 2 无 0x00、终止符在末尾；FSInfo 数值；**显式 32 个成功 + 第 33 个抛错** |
 | I2 | `GuestSession.extra_drives` | `minicc_test.py --host-only` PASS（默认 None 不变） |
 | I3 | 头名改名 + `build_data_disk` + `FATBIG.BIN`；冒烟：`-c S01.C`、`-c S02.C`、`exec D:/FATBIG.BIN` | 三条都 PASS；证明根目录两簇、三头、`#embed`、1 MB 写读 |
 | I4 | 完整 13 TU + HELLO + SHA256 + 宿主读回 | `BOOTSTRAP STAGE-3 FIXED-POINT PASS` |
@@ -278,8 +281,8 @@ fail:
 
 ## 7. 风险
 
-- **`add_file()` 的 32 项容量**：数据盘 23 项 + guest 写 3 项 = 26，余 6 项；第 33 项
-  直接报错，不写坏盘。
+- **`add_file()` 的 32 项容量**：数据盘 23 项；I3 后 26 项、I4 后 27 项（CC3/H3/
+  SHA256/BIG），余 5 项；第 33 项直接报错，不写坏盘。
 - **FAT32 大文件**：`FATBIG.BIN` 在 I3 覆盖 1 MB 写/读；驱动用 u32 size/offset，
   无硬上限。
 - **spawn 失败**：接受 600s 超时（`Exec failed` 不镜像串口）；I3 的 `-c` 冒烟能
