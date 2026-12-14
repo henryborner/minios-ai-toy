@@ -11,19 +11,19 @@ behavior, how to detect it, and what closes it.  An XPASS (the case starts
 behaving correctly) must be removed or moved to "Closed" in the same commit;
 do not silently leave a stale xfail.
 
-Last audit: 2026-12-09 (host compiler `c/minicc/build/minicc_host.exe`,
-compile checks + `objdump`, plus a QEMU probe for XF-ASSIGN-006).
+Last audit: 2026-12-14 (stage-3 moved to the retail image + FAT32 data disk;
+assignment xfails re-checked 2026-12-09 with compile/objdump/QEMU probes).
 
 ## Active
 
-| ID | Pattern | Current behavior | Detection / reproducer | Closes when |
-|---|---|---|---|---|
-| XF-BOOTSTRAP-002 | `bootstrap_stage3_test.py` fixed point | stage-3 prepares 13 stripped sources + headers + `RT_BLOB` + `CC2.UMPZ` ≈ **1,279,488 B**, over the 1,011,712-byte MiniFS by **267,776 B**.  `build_c.py`'s `build_minifs` raises first, so the test reports `SystemExit: MiniFS too large` before its own assert | `python c/tests/bootstrap_stage3_test.py` | `docs/minicc-stage3-capacity-design.zh-CN.md` (v2): keep the retail floppy untouched and put the test payload on a 40 MB FAT32 data disk (`D:` is auto-mounted at boot); compression is the fallback.  Phase 0 spike must first confirm the four checks in the doc |
+**None.** Every known xfail is closed. A new entry must come with a minimal
+reproducer, its detection method, and what closes it.
 
 ## Closed (verified, do not re-add)
 
 | ID | Pattern | Closed by / evidence |
 |---|---|---|
+| XF-BOOTSTRAP-002 | `bootstrap_stage3_test.py` needed a 1.28 MB private floppy (1,279,488 B > the 1,011,712-byte MiniFS) | stage-3 now boots the **unmodified retail `MiniOS-C.img`** plus a 40 MB FAT32 data disk (`D:` auto-mounted at boot) and runs `exec D:/CC2.BIN -DMINICC_GUEST -O1 … -o D:/CC3.BIN`. Verified 2026-12-14: `BOOTSTRAP STAGE-3 FIXED-POINT PASS`, CC2 == guest CC3 == host read-back, SHA-256 `7211cee0…733c06`, 1,023,904 B |
 | XF-ASSIGN-001 | Any bit-field whose **declared type** is `_BitInt(N>64)` | used to compile as a whole-object copy, ignoring `bit_offset`/`bit_width`.  The parser now rejects it with `bit-field of _BitInt wider than 64 bits is not supported`; supporting it properly would mean rewriting the bit-field read/store contract | `expected_fail_test.py` case `wide_bitfield` |
 | XF-ASSIGN-002 | `_Atomic _Complex z; z = w;`, `_Atomic _BitInt(65) w; w = x;` | codegen rejects with `unsupported atomic complex/wide assignment`; `expected_fail_test.py` CASES covers it (`atomic_complex`, `atomic_wide`), gate PASS (13 cases) |
 | XF-ASSIGN-003 | `_Atomic float/double a; a += x;` (and complex/wide compound) | rejected with `unsupported atomic floating-point compound assignment`; `expected_fail_test.py` case `atomic_fp_add` |
@@ -42,3 +42,6 @@ compile checks + `objdump`, plus a QEMU probe for XF-ASSIGN-006).
 - XF-ASSIGN-004 has an instruction-level gate (`test_xf004_volatile_rmw`) and
   XF-ASSIGN-006 has a runtime regression (`T_XF006.C`); neither needs a manual
   probe.
+- `bootstrap_stage3_test.py` is a local long test (~2.5 min, host CC2 build +
+  QEMU); it is not wired into CI, so keep running it after changes that touch
+  the data-disk builder, the header map or the guest flow.

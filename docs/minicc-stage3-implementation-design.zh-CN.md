@@ -1,7 +1,14 @@
 # stage-3 FAT32 数据盘实现设计（v4）
 
-状态：**已冻结（v4）**。五轮评审通过：三轮子代理 + 第三方 Gemini + 第五轮确认；
-I2 的 `data_img` 构造与标题/命令占位已按第五轮补齐。按本文档实现 I1–I6。
+状态：**已实现（2026-12-14）**。I1–I6 全部落地：
+- I1 `c/tests/fat32_image.py`（构造器 + `read_file` + 自检：23 项回读、FAT1==FAT2、
+  2 簇根目录、32+1 边界、无 0x08 卷标）；
+- I2 `GuestSession(extra_drives=...)`（默认 None 行为不变，数据盘挂载实测）；
+- I3 头文件改名 `CGX86.H`/`CGINT.H`、`build_data_disk()`、`FATBIG.BIN`，三条冒烟通过；
+- I4 完整 13 TU 定点：CC2 == guest CC3 == 宿主读回，SHA-256 `7211cee0…733c06`，
+  1,023,904 B；
+- I5 删除 `assemble_floppy`/UMPZ/旧命令路径，重跑定点 + frontend + smoke；
+- I6 `xfail.md` 关闭 XF-BOOTSTRAP-002，capacity doc 与本文件状态更新。
 
 上游：[docs/minicc-stage3-capacity-design.zh-CN.md](minicc-stage3-capacity-design.zh-CN.md)（v2，Phase 0 已通过）。
 
