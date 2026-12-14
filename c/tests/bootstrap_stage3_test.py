@@ -87,21 +87,18 @@ GUEST_CMD_LIMIT = 380
 # asm_x86.c, so a hardcoded range(1, 13) would silently drop the 13th file.
 STAGE3_SRC_NAMES = [f"S{i:02d}.C" for i in range(
     1, len(sorted(SRC_DIR.glob("*.c"))) + 1)]
-STAGE3_CMD = ("cc -DMINICC_GUEST "
-              + " ".join(STAGE3_SRC_NAMES)
-              + " -o CC3.BIN")
-
 # M19c: the bootstrap now exercises the optimized compiler by default; the
 # `--opt -O0` switch still restores the exact unoptimized bootstrap.
 OPT_FLAGS = ["-O1"]
 
 
-def stage3_cmd() -> str:
-    """The guest `cc` line, with the selected -O level on both stages."""
-    cmd = ("cc " + "".join(f"{flag} " for flag in OPT_FLAGS)
-           + STAGE3_CMD[len("cc "):])
-    assert len(cmd) <= SHELL_CMD_LIMIT, (
-        f"stage-3 command is {len(cmd)} bytes, over the {SHELL_CMD_LIMIT}-byte "
+def build_stage3_cmd() -> str:
+    """The guest command that compiles CC3 from the FAT32 data disk."""
+    parts = ["exec", "D:/CC2.BIN", "-DMINICC_GUEST", *OPT_FLAGS,
+             *(f"D:/{name}" for name in STAGE3_SRC_NAMES), "-o", "D:/CC3.BIN"]
+    cmd = " ".join(parts)
+    assert len(cmd) <= GUEST_CMD_LIMIT, (
+        f"stage-3 command is {len(cmd)} bytes, over the {GUEST_CMD_LIMIT}-byte "
         "guest shell buffer")
     return cmd
 
@@ -653,62 +650,111 @@ def assemble_floppy(td: Path, names: list[str]) -> tuple[Path, bytes, int]:
 
 
 def guest_cmd(session: "mt.GuestSession", cmdline: str, token: bytes,
-              timeout: float, label: str) -> float:
-    """Type one shell command and wait for its COM1 marker."""
+              timeout: float, label: str,
+              fail_tokens: tuple[bytes, ...] = ()) -> float:
+    """Type one shell command and wait for its COM1 marker.
+
+    `fail_tokens` are matched as whole lines; hitting one raises immediately
+    instead of waiting out the timeout (the compiler's `[minicc] FAIL` line and
+    the FATBIG failure marker both end with a newline).
+    """
     offset = mt.log_size(session.log)
     print(f"[m13c] guest: {cmdline}")
     start = time.time()
     session.hmp.type(cmdline + "\n")
-    try:
-        mt.wait_serial(session.log, token, offset, timeout)
-    except AssertionError as exc:
+    deadline = time.time() + timeout
+    found = False
+    while time.time() < deadline:
+        data = mt.log_bytes(session.log)[offset:]
+        for bad in fail_tokens:
+            idx = data.find(bad)
+            if idx >= 0 and b"\n" in data[idx:]:
+                exc = AssertionError(
+                    f"{label}: guest reported {bad!r} for {cmdline!r}\n"
+                    + data[-1500:].decode("ascii", "replace"))
+                mt.qemu_died(session, exc)
+                raise exc
+        idx = data.find(token)
+        if idx >= 0 and b"\n" in data[idx:]:
+            found = True
+            break
+        time.sleep(0.2)
+    if not found:
+        exc = AssertionError(
+            f"{label}: timed out after {timeout:.0f}s waiting for {token!r}\n"
+            + mt.log_bytes(session.log)[offset:][-1500:].decode("ascii", "replace"))
         mt.qemu_died(session, exc)
-        raise
+        raise exc
     elapsed = time.time() - start
     print(f"[m13c] guest: {label} in {elapsed:.1f}s")
     time.sleep(mt.GUEST_SETTLE)
     return elapsed
 
 
-def run_bootstrap(td: Path, img: Path, scale: float) -> tuple[int, str, float]:
+def _wait_blk_mount(session: "mt.GuestSession", seconds: float) -> bool:
+    deadline = time.time() + seconds
+    while time.time() < deadline:
+        if b"[blk] mounted D:" in mt.log_bytes(session.log):
+            return True
+        time.sleep(0.2)
+    return False
+
+
+def run_bootstrap(td: Path, data_img: Path,
+                  scale: float) -> tuple[int, str, int, str, float]:
+    """Boot the retail image + data disk and run the fixed-point compile."""
     log = td / "bootstrap.log"
-    print("[m13c] booting private bootstrap floppy (read-only) with "
-          "CC.BIN = MiniCC-built stage-2 compiler")
+    print("[m13c] booting the retail MiniOS-C.img (read-only) with the FAT32 "
+          "data disk on D:")
 
     def timeout(base: float) -> float:
         return base * scale
 
-    with mt.GuestSession(img, log, readonly=True) as s:
-        cmd3 = stage3_cmd()
-        if len(cmd3) > SHELL_CMD_LIMIT:
-            raise SystemExit(f"guest command is {len(cmd3)} chars, over "
-                             f"the {SHELL_CMD_LIMIT}-byte shell buffer")
+    with mt.GuestSession(mt.IMAGE, log, readonly=True,
+                         extra_drives=[data_img]) as s:
+        if not _wait_blk_mount(s, 20.0):
+            raise AssertionError("the data disk was never mounted as D:\n"
+                                 + mt.log_bytes(log)[-1500:].decode("ascii", "replace"))
 
         # (a) Stage-2 CC2.BIN compiles its own sources into CC3.BIN.
-        cc3_seconds = guest_cmd(s, cmd3, b"[minicc] OK CC3.BIN",
-                                timeout(base=420.0), label="stage-2 built CC3.BIN")
+        cc3_seconds = guest_cmd(
+            s, build_stage3_cmd(), b"[minicc] OK D:/CC3.BIN",
+            timeout(600.0), "stage-2 built CC3.BIN",
+            fail_tokens=(b"[minicc] FAIL",))
 
         # (b) Stage-3 CC3.BIN compiles and runs the HELLO.C smoke program.
-        guest_cmd(s, "exec CC3.BIN HELLO.C -o H3.BIN", b"[minicc] OK H3.BIN",
-                  timeout(base=300.0), label="stage-3 built H3.BIN")
-        guest_cmd(s, "exec H3.BIN", b"[minicc-hello] PASS",
-                  timeout(base=120.0), label="stage-3 H3.BIN ran")
+        guest_cmd(s, "exec D:/CC3.BIN D:/HELLO.C -o D:/H3.BIN",
+                  b"[minicc] OK D:/H3.BIN", timeout(300.0),
+                  "stage-3 built H3.BIN", fail_tokens=(b"[minicc] FAIL",))
+        guest_cmd(s, "exec D:/H3.BIN", b"[minicc-hello] PASS",
+                  timeout(120.0), "stage-3 H3.BIN ran")
 
         # (c) Stage-3 CC3.BIN compiles SHA256.C, which hashes CC3.BIN itself.
-        guest_cmd(s, "exec CC3.BIN SHA256.C -o SHA256.BIN",
-                  b"[minicc] OK SHA256.BIN", timeout(base=300.0),
-                  label="stage-3 built SHA256.BIN")
-        guest_cmd(s, "exec SHA256.BIN CC3.BIN", b"[bootstrap] FILE=CC3.BIN",
-                  timeout(base=180.0), label="stage-3 hashed CC3.BIN")
+        guest_cmd(s, "exec D:/CC3.BIN D:/SHA256.C -o D:/SHA256.BIN",
+                  b"[minicc] OK D:/SHA256.BIN", timeout(300.0),
+                  "stage-3 built SHA256.BIN", fail_tokens=(b"[minicc] FAIL",))
+        guest_cmd(s, "exec D:/SHA256.BIN D:/CC3.BIN",
+                  b"[bootstrap] FILE=", timeout(180.0),
+                  "stage-3 hashed CC3.BIN")
+
+        # (d) 1 MiB write/read-back on the data disk.
+        guest_cmd(s, "exec D:/FATBIG.BIN", b"FATBIG:OK", timeout(180.0),
+                  "FATBIG 1 MiB write/read", fail_tokens=(b"FATBIG:FAIL",))
+
+        # (e) Flush, then prove the shell processed the previous command.
+        s.hmp.type("sync\n")
+        time.sleep(0.5)
+        guest_cmd(s, "metrics", b"[metrics]", timeout(60.0), "sync + metrics")
 
     text = mt.log_bytes(log).decode("ascii", "replace")
-    m = re.search(r"\[bootstrap\] FILE=CC3\.BIN SIZE=(\d+) "
+    if "[fat32] flush:" in text:
+        raise AssertionError("FAT32 flush reported an error:\n" + text[-1500:])
+    m = re.search(r"\[bootstrap\] FILE=(?:D:/)?CC3\.BIN SIZE=(\d+) "
                   r"SHA256=([0-9a-f]{64})", text)
     if not m:
-        tail = text[-2500:]
         raise AssertionError("[bootstrap] summary line missing; serial tail:\n"
-                             + tail)
-    return int(m.group(1)), m.group(2), cc3_seconds
+                             + text[-2500:])
+    return int(m.group(1)), m.group(2), len(text), text, cc3_seconds
 
 
 def main() -> int:
@@ -718,19 +764,23 @@ def main() -> int:
     parser.add_argument("--timeout-scale", type=float, default=1.0,
                         help="multiply every guest compile timeout")
     parser.add_argument("--keep", metavar="DIR", default=None,
-                        help="copy the prepared tree/floppy here for debugging")
+                        help="copy the prepared tree/data disk here for debugging")
     parser.add_argument("--opt", default="-O1", metavar="FLAG",
                         help="MiniCC optimisation flag, e.g. -O1 (default: -O1)")
     args = parser.parse_args(_opt_argv(sys.argv[1:]))
     OPT_FLAGS = [args.opt] if args.opt else []
 
-    for name in ("boot.bin", "kernel.bin", "stage2.bin"):
-        path = ROOT / "c" / "build" / name
-        if not path.exists():
-            raise SystemExit(f"missing {path}; run: python c/build_c.py")
-    if not (BUILD_DIR / "rt_blob.bin").exists():
-        raise SystemExit("missing c/minicc/build/rt_blob.bin; run: "
-                         "python c/minicc/build_minicc.py --rt-only")
+    if not mt.IMAGE.is_file():
+        raise SystemExit(f"missing {mt.IMAGE}; run: python c/build_c.py")
+    if mt.IMAGE.stat().st_size != mt.FLOPPY_SIZE:
+        raise SystemExit(f"{mt.IMAGE} is {mt.IMAGE.stat().st_size:,} B, "
+                         f"expected {mt.FLOPPY_SIZE:,}")
+    for name in ("rt_blob.bin", "rt_slim_blob.bin"):
+        if not (BUILD_DIR / name).exists():
+            raise SystemExit(f"missing {BUILD_DIR / name}; run: "
+                             "python c/minicc/build_minicc.py --rt-only")
+    if not (ROOT / "c" / "tests" / "FATBIG.C").is_file():
+        raise SystemExit("missing c/tests/FATBIG.C")
 
     t0 = time.time()
     with tempfile.TemporaryDirectory(prefix="m13c-stage3-") as raw_td:
@@ -746,51 +796,42 @@ def main() -> int:
                   f"data={stats.get('data', 0):,}")
             print(f"[m13c] SHA-256(CC2.BIN) = {cc2_sha}")
 
-            raw_size, payload = bc.compress_umpz(td / "src" / "CC2.BIN",
-                                                td / "CC2.UMPZ")
-            packed = (td / "CC2.UMPZ").stat().st_size
-            if raw_size > UMPZ_LOAD_MAX:
-                raise SystemExit(f"CC2.BIN raw image {raw_size:,} B exceeds "
-                                 f"the 3.5 MiB code window 0x{UMPZ_LOAD_MAX:x}")
-            if payload > UMPZ_SCRATCH_MAX:
-                raise SystemExit(f"UMPZ payload {payload:,} B exceeds the "
-                                 f"1 MiB MODULE_HEAP scratch window "
-                                 f"0x{UMPZ_SCRATCH_MAX:x}")
-            staging = ("in-place" if raw_size + payload <= UMPZ_LOAD_MAX
-                       else "MODULE_HEAP")
-            print(f"[m13c] CC.BIN = UMPZ {packed:,} B (payload {payload:,} B, "
-                  f"raw+payload {raw_size + payload:,} B, staging {staging})")
+            build_fatbig(td)
+            data_img = build_data_disk(td)
+            guest_size, guest_sha, _log_len, _log_text, seconds = \
+                run_bootstrap(td, data_img, args.timeout_scale)
 
-            img, _fs, _kernel = assemble_floppy(td, names)
-            cc3_size, cc3_sha, seconds = run_bootstrap(td, img,
-                                                       args.timeout_scale)
+            host_bytes = fat32_image.read_file(data_img, "CC3.BIN")
+            if host_bytes is None:
+                raise AssertionError("CC3.BIN is missing from the data disk")
+            host_sha = hashlib.sha256(host_bytes).hexdigest()
+            print(f"[m13c] CC3.BIN: guest {guest_size:,} B {guest_sha}; "
+                  f"host read-back {len(host_bytes):,} B {host_sha}")
+            print(f"[m13c] in-guest stage-2 -> stage-3 compile: {seconds:.1f}s")
 
-            print(f"[m13c] CC3.BIN: {cc3_size:,} B, "
-                  f"SHA-256 = {cc3_sha}")
-            print(f"[m13c] in-guest stage-2 -> stage-3 compile: "
-                  f"{seconds:.1f}s")
-
-            if cc3_size != cc2_size or cc3_sha != cc2_sha:
+            if not (guest_size == len(host_bytes) == cc2_size
+                    and guest_sha == host_sha == cc2_sha):
                 raise AssertionError(
                     "stage-3 fixed point broken: "
                     f"CC2 {cc2_size:,} B {cc2_sha} vs "
-                    f"CC3 {cc3_size:,} B {cc3_sha}")
+                    f"guest {guest_size:,} B {guest_sha} vs "
+                    f"host {len(host_bytes):,} B {host_sha}")
 
             print(f"BOOTSTRAP STAGE-3 FIXED-POINT PASS: "
-                  f"SHA-256(CC2.BIN) == SHA-256(CC3.BIN) == {cc3_sha} "
-                  f"({cc3_size:,} bytes)")
+                  f"SHA-256(CC2.BIN) == SHA-256(CC3.BIN) == {host_sha} "
+                  f"({cc2_size:,} bytes)")
 
             if args.keep:
                 keep = Path(args.keep)
                 keep.mkdir(parents=True, exist_ok=True)
                 shutil.copytree(td / "src", keep / "src", dirs_exist_ok=True)
-                shutil.copyfile(img, keep / img.name)
+                shutil.copyfile(data_img, keep / data_img.name)
                 shutil.copyfile(td / "bootstrap.log", keep / "bootstrap.log")
                 print(f"[m13c] artifacts copied to {keep}")
         finally:
             mt.assert_no_stray_qemu(td)
 
-    print(f"[m13c] done in {time.time() - t0:.1f}s; temporary floppy removed")
+    print(f"[m13c] done in {time.time() - t0:.1f}s; temporary data disk removed")
     return 0
 
 
