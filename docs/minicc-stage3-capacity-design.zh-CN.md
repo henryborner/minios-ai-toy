@@ -92,7 +92,8 @@ F 的关键事实（已核对代码）：
 - 用 `create_seeded_fat32_disk()`（抽到共享模块或直接 import）造 40 MB、spc=1 的
   数据盘，预置：
   - `S01.C`…`S13.C`（当前拍平/去注释后的字节，保持不变）；
-  - `MINICC.H` / `CODEGEN_X86.H` / `CG_INTERNAL.H`；
+  - `MINICC.H` / `CGX86.H` / `CGINT.H`（stage-3 的 staged tree 里 `CODEGEN_X86.H`
+    和 `CG_INTERNAL.H` 因超出 FAT32 8.3 名长而改名，见实现设计 §5.3）；
   - `RT_BLOB.BIN` / `RT_SLIM.BIN` / `RT_EMBED.H`；
   - `HELLO.C` / `SHA256.C`；
   - 视 Phase 0 结果决定是否放 `CC2.BIN`（若零售 `CC.BIN` 与 CC2 同哈希则不放）。
