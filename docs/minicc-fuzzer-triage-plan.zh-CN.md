@@ -239,3 +239,23 @@ v *= 0.25;                              /* MiniCC: re=inf im=-nan; gcc: re=inf i
 - 待观察：下一周期看这批（221+221 等计数）是否消失；若仍有残留，再从原始 seed
   按新判据归约。
 
+### 12. 第四轮：干净周期（验证方法收敛）
+
+`2437336` 上的完整 60 分钟周期（fuzzer 报告 `bugs/summary.md`）：
+
+```
+Csmith 367/162/324 archived 0 | Csmith-C23 625/119/238 archived 0
+Modern-C 1094/713/1426 archived 0 | Inline-ASM 1780 archived 0
+libFuzzer 210 exec archived 0 | Runtime diff 15364/15364 archived 0
+Minimized reproducers 0
+No differential failure or sanitizer crash was observed in this run.
+```
+
+即：把 harness 的 FP 模型（SSE）、栈对齐（`-mstackrealign`）、最小化判据
+（`-Werror=return-type`）、生成器 UB（clamp）、运行时构建方式逐一与 MiniCC 的
+实际 ABI/模型对齐之后，**一个完整周期的 6 引擎全部零归档**；编译器源码从未改动。
+
+结论：此前"一直有 bug"主要是验证方法本身的问题（用不同 ABI/FP 模型的工具链
+互相对比 + 生成器/最小化器产生 UB），不是 MiniCC codegen 的 bug；修正验证方法
+后收敛。旧的 4 个 `compile-error` 和旧归档仍需按新方法复核。
+
