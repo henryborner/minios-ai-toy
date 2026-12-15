@@ -193,3 +193,27 @@ v *= 0.25;                              /* MiniCC: re=inf im=-nan; gcc: re=inf i
 - `bugs/` 积压回放/清理（工作流 D）尚未做；旧 c23 归档是用旧生成器产出的，
   其中不少属于已定位的 UB，需要按 seed 重新生成后再判定。
 
+### 仍未做
+
+- 服务器 daemon 下一轮（拉取镜像仓新 `main` 后）观察 60 分钟：c23/csmith-c23 是否
+  还有 `checksum-mismatch` 新增；若有，按新判据重新归约原始 seed（不要用旧的
+  `minimized_*`）。
+- 4 个 `compile-error` 尚未逐个看。
+- `bugs/` 积压回放/清理（工作流 D）尚未做；旧 c23 归档是用旧生成器产出的，
+  其中不少属于已定位的 UB，需要按 seed 重新生成后再判定。
+
+### 10. 第二轮：修复工具后的 60 分钟周期
+
+- 修复后的第一轮：**rt 15297/15297 pass、cmsmith/csmith-c23/asm/fuzz 均 0 archived**，
+  新发现只有 1 个 c23 seed（`1219725943`，O0/O1 各一条）。
+- 该 seed 定位：首处分歧在 `mf_013` 的 `h = mc_zh(h, v4)`，`v4` 是
+  `double _Complex`；与 SSE 参考差 1 ulp，与 x87 参考完全一致。
+- 根因：C23 运行时的 `rt_complex.o` 是 `clang -m32` 默认 x87 编译的，
+  `__rt_cmul_d` 里的中间乘积保持 80 位精度；参考程序用的是 SSE。用
+  `-msse2 -mfpmath=sse` 重编 `rt_complex.o` 后，同 seed 的 MiniCC 输出
+  `checksum = 3FF6FC2D`，与参考完全一致。
+- 修复：`cloud_fuzzer.py:_build_c23_runtime()` 给 `rt_bitint.c`、`rt_complex.c`、
+  `rt_math_pred.c` 全部加 `-msse2 -mfpmath=sse`（镜像仓 `98c4487`），fuzzer 已重启。
+- 结论更新：截至目前，**两轮新周期都没有留下被证实的 MiniCC codegen bug**；
+  旧归档里的差异需要按 seed 用当前生成器/SSE 运行时重新生成后再判定。
+
