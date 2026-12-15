@@ -1,0 +1,152 @@
+# MiniCC 差分 fuzzer 积压清理与真 bug 修复规划（v1）
+
+状态：**规划草案**。目标是把 fuzzer 从"每天上万条噪声"恢复成"可信的信号源"，
+然后修掉已确认的真实 C23 codegen 差异。
+
+---
+
+## 1. 已确认的事实（2026-12-15 实测）
+
+fuzzer 服务在 `/opt/minicc-fuzzer`，测试镜像仓 `b66a640` 构建出的编译器；
+该 commit 之后镜像仓 `src/` 未变，**所以这些结论对当前主仓 HEAD（`4543689`）
+同样成立**。`bugs/` 目录现存约 1158 个 `.c`。
+
+| 类别 | 数量 | 验证结论 |
+|---|---|---|
+| `checksum-mismatch [c23-O0/O1]` | 各 410 | 真 bug。原始 `checksum-mismatch_c23-O0_seed1014680559.c`（35 KB）在本机/服务器复跑：MiniCC `checksum = 1022753F`，gcc-16 `-m32 -std=c23 -O0 -fsanitize=undefined` 输出 `checksum = DDD1131A`；参考端 UBSan 不报警 |
+| `checksum-mismatch [csmithc23-O0/O1]` | 各 26 | 至少一部分与 c23 同类，待归并 |
+| `compile-error` | 4 | MiniCC 拒绝 gcc 接受的程序，待验证 |
+| `rt-mismatch [i386]` | 1388 | **fuzzer harness bug**，不是运行时 bug（见 §2） |
+| `minimized_*` | 22 | **当前这批基本无效**：cvise 把函数体砍成 `{ }`（非 void 返回值的空函数），产生 UB，两个编译器输出完全凭运气 |
+
+### 1.1 rt-mismatch 的根因：堆基址停在旧布局
+
+- `tools/rt_fuzzer.py` 生成的 syscall shim 和 `rt_driver` 把堆映射在
+  `0x00500000`（`rt_fuzzer.py:48` 的 `base`、`:1235` 的 `mmap`）；
+- `rt/rt_malloc.c` 现在用 `RT_HEAP_BASE = 0x01A00000`，`rt_heap_init()`
+  见 `cur < RT_HEAP_BASE` 直接失败，`malloc/calloc` 全部返回 `NULL`
+  （`rt_malloc.c:57-62`, `:160-161`）；
+- 日志 `full:calloc(1) returned NULL` 即此。1388 个文件、16515 次 malloc、
+  5509 次 calloc 计数全部是这一个原因。
+
+### 1.2 minimized 为什么会坏
+
+`tools/cloud_fuzzer.py:_interesting_script()` 的 cvise 判定**已经**用
+gcc-16 + `-fsanitize=undefined` 编译并跑参考程序（失败即不"有趣"），但：
+
+- 参考编译带 `-w`，**关掉了 `-Wreturn-type`**；
+- C 的"非 void 函数执行到末尾"不是 UBSan 默认能报的 UB，于是空函数体
+  被保留下来，两边各返回各的寄存器值，差异"复现"了，但不是真差异。
+
+所以最小化产物不可作为修复依据，必须从原始文件归约并把"缺 return"挡掉。
+
+---
+
+## 2. 工作流 A：修 rt_fuzzer 堆基址（先做，最小改动）
+
+**改动面**：仅镜像仓 `minicc-ai-toy/tools/rt_fuzzer.py`（主仓没有此文件）。
+
+- `:48` shim 的 `base` 从 `0x00500000` 改为 `0x01A00000`；`:1235` 的 `mmap`
+  地址同步；映射的 4 MiB 窗口需满足 `base + 4 MiB <= RT_HEAP_LIMIT(0x09A00000)`
+  （0x01A00000 + 0x400000 = 0x05A00000，满足）。
+- 同时把 shim 的 `end` 和 `rt_shim_brk_cur` 初始值同步到新基址
+  （`rt_syscall.h` 是生成文本，在 `rt_fuzzer.py` 里一并改）。
+
+**验收**：
+
+1. 重建 `librt_full.so` / `librt_slim.so` / `rt_driver`；
+2. 跑一个 rt 批次（几分钟）后 `bugs/` 不再新增 `rt-mismatch ... malloc/calloc`；
+3. 若改后 shadow stack/glibc 映射冲突导致 mmap 失败，记录失败点、回退并
+   改设计（例如把映射改到 `0x01A00000` 以外但让 shim 返回
+   `RT_HEAP_BASE`；**不要改 `rt/rt_malloc.c` 去迁就 harness**）。
+
+**风险**：32 位进程里 0x01A00000 可能已被别的映射占用；已在服务器上用一个
+最小 32 位程序实测 `mmap(0x01A00000, 4 MiB, ... MAP_FIXED)` 成功
+（`mmap=0x1a00000`, rc=0），Phase 0 预检通过。
+
+---
+
+## 3. 工作流 B：让最小化产物可信（改动 `cloud_fuzzer.py`）
+
+1. `_interesting_script()` 的参考编译加上 `-Werror=return-type`
+   （gcc-16 支持），把"非 void 空函数"排除出 interesting 条件；
+   可选再加 `-Werror=implicit-function-declaration`。
+2. 判定顺序保持"参考程序 exit 0 + 两边输出不同"；对 `c23/csmith-c23` 的
+   Rust/链接参数补上 `rt_math_pred.o` 和 `-I/usr/include/csmith`（目前 log
+   里的 reproduce 命令行缺这两项，人工复现会失败）。
+3. 对现存 22 个 `minimized_*`：用新判据复跑，**不通过的保留原名移到 `stale/`
+   或删除**，通过的重新进入待修队列；不改原始 reproducer。
+4. 验证：手动用 `minicc-cvise` 跑一个原始 c23 文件，产出的最小文件必须
+   两编译器都能编译、参考端零 UBSan、差异稳定。
+
+---
+
+## 4. 工作流 C：定位并修 C23 checksum-mismatch（主体）
+
+**起点**：`checksum-mismatch_c23-O0_seed1014680559.c`（35 KB，已确认可复现）。
+
+步骤：
+
+1. **换更小的稳定复现**：用工作流 B 改过的判据对原始文件重新 cvise
+   （或手工二分）；保留"gcc-16 + UBSan 零报警"和"MiniCC 与参考输出不同"。
+2. **归类**：结合 410+410 个 c23 原始文件与 26+26 个 csmithc23 文件，跑一次
+   离线归类（同样的编译/链接/运行命令），按签名或源码特征分组；先挑出现
+   次数最多的组。目的大概率是 1–3 个 codegen 根因，而不是 800 个独立 bug。
+3. **根因定位**：对最小案例对比 MiniCC 与 gcc 的反汇编/中间结果，重点检查
+   （按历史经验排序）：`_BitInt` 位域/转换、复合赋值、浮点比较与转换、
+   `inline`/`static inline` 语义、`volatile`/原子、指针别名、结构体初始化、
+   变参/函数调用 ABI。找出具体代码生成路径。
+4. **修复**：遵守项目流程（子代理/第三方复核 → 门禁）。修复后：
+   - 用 fuzzer 的全量原始 reproducer 回放，统计"修掉多少、还剩多少"；
+   - `T_ASSIGN`、矩阵 `-O0/-O1`、host corpus、stage-3、smoke、`--test-frontend`；
+   - 必要的 codegen 形状断言（M18 风格）加进 `test_frontend.c`。
+5. **compile-error 4 个**：单独看是否属于同一根因（parser 拒绝合法 C23），
+   能一并修就修，不能就记录并开 xfail。
+
+**验收**：至少这一类 c23 差异消失；fuzzer 下一轮（60 min）无同类新增，
+或数量显著下降。
+
+---
+
+## 5. 工作流 D：积压回放与清理（可与 C 并行/最后做）
+
+- 写一个离线回放脚本（在服务器上，不进主仓）：对 `bugs/*.c` 逐个按各自
+  日志的命令重跑当前编译器，输出表格：`file | 类别 | 现在是否仍复现 | 根因分组`；
+- 对 `stale`/已修/无效的项，从 `bugs/` 归档或删除，避免下一次 summary 的
+  "Top failure signatures" 被旧数据污染；
+- summary.md 的"计数"应改为**本轮新增**而不是累积，减少误读。
+
+---
+
+## 6. 执行顺序与门禁
+
+| 步骤 | 内容 | 门禁 |
+|---|---|---|
+| A | rt_fuzzer.py 基址修正 | 服务器短跑：无 malloc/calloc mismatch |
+| B | cloud_fuzzer.py 判据修正（-Werror=return-type 等） | cvise 复试一个原文件，产出可复现且参考端干净；重判 22 个旧最小化 |
+| C1 | 原始 c23 reproducer 重新归约 → 最小案例 | 两边编译过、参考端 UBSan 干净、输出稳定不同 |
+| C2 | 根因 + 修复 | 最小案例一致；全量回放计数下降；本地门禁 + CI |
+| D | 回放/清理 | 回放表；`bugs/` 不再有已失效项 |
+
+每个代码改动照旧：提交主仓、同步镜像仓（`src/` 变化时）、`rt_fuzzer.py` /
+`cloud_fuzzer.py` 只在镜像仓，提交到镜像仓 `main`。
+
+## 7. 风险与未决
+
+- **`rt_driver` 在 0x01A00000 的 mmap 是否被占用**：A 的 Phase 0；失败则改设计。
+- **c23 差异可能有多个根因**：410 个文件不能假设同源；C2 前先归类。
+- **cvise 预算**：35 KB 文件、判据变严后归约可能很慢；失败则手工二分或
+  找最小子程序，不阻塞整体。
+- **fuzzer 仍在跑旧 commit**：镜像仓 `src/` 没有新改动，但若 C2 改动
+  `src/`，需要等 daemon 自动 pull/rebuild 后再看新结论。
+- **"rt-mismatch 全消"的期望**：修 A 后如果还有少量真正的 rt 差异，属新信号，
+  再按 C 的流程处理。
+
+## 8. 决策（本次规划）
+
+1. 先修 harness 噪声（A、B），再修编译器真 bug（C）；不要对着无效的
+   `minimized_*` 直接改代码。
+2. 修复只动 `src/` 相关路径，不为了 fuzzer 去改 `rt_malloc.c` 的基址语义。
+3. 归约判据必须包含参考端的 `-Werror=return-type`；否则最小化产物不可信。
+4. 回放/统计脚本放服务器侧，避免主仓噪声；`cloud_fuzzer.py` / `rt_fuzzer.py`
+   的改动提交镜像仓。
