@@ -217,3 +217,25 @@ v *= 0.25;                              /* MiniCC: re=inf im=-nan; gcc: re=inf i
 - 结论更新：截至目前，**两轮新周期都没有留下被证实的 MiniCC codegen bug**；
   旧归档里的差异需要按 seed 用当前生成器/SSE 运行时重新生成后再判定。
 
+### 11. 第三轮：SSE 运行时之后的崩溃样本
+
+- 用 `98c4487` 跑的周期里 c23/csmith-c23 又出现一批（`Modern-C archived 6 /
+  dedup 436`，签名计数 221+221、31+31），但首个样本是 **MiniCC 编译的程序
+  段错误**（`MiniCC exit -11`，参考端 `checksum = 81A77DB3`）。
+- 定位：`seed 1799192685` 的 `mf_008`；插桩和逐步缩小后得到最小复现：
+
+  ```c
+  unsigned _BitInt(65) v = 12345uwb;
+  v = v * ((unsigned _BitInt(65))10uwb);
+  ```
+
+  MiniCC 编译后崩溃、gcc 输出 `1e23a`。
+- gdb：`__bi_mul` 里 `movaps %xmm0,0x40(%esp)` 拒绝非 16 字节对齐的栈——
+  clang `-m32` 假设调用点 16 字节栈对齐，而 MiniCC 生成的调用方只保持 4 字节。
+  运行时对象是 fuzzer 用 clang 编的；真实 MiniOS 里运行时由 MiniCC 自己编，
+  不会出 movaps，所以这仍是 **host 差分 harness 的 ABI 问题**。
+- 修复：给三个 C23 运行时对象的 clang 编译加 `-mstackrealign`（镜像仓
+  `2437336`），fuzzer 已重启。最小复现加该标志后输出 `1e23a`，与 gcc 一致。
+- 待观察：下一周期看这批（221+221 等计数）是否消失；若仍有残留，再从原始 seed
+  按新判据归约。
+
