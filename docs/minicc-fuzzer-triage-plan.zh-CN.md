@@ -259,3 +259,16 @@ No differential failure or sanitizer crash was observed in this run.
 互相对比 + 生成器/最小化器产生 UB），不是 MiniCC codegen 的 bug；修正验证方法
 后收敛。旧的 4 个 `compile-error` 和旧归档仍需按新方法复核。
 
+### 13. 收尾：4 个 compile-error 复核
+
+归档 `b66a640_20261215T055610Z` 里的 compile-error 只有 1 个 seed（232344078，
+O0/O1 各一份 + 两份 minimized）。原始文件第 269 行：
+
+```c
+l_220 == (p_4 , g_274)      /* l_220: float * ; g_274: uint32_t * */
+```
+
+`float *` 与 `uint32_t *` 比较是 C 的约束违规（需要诊断）；gcc 那边只是用 `-w`
+把警告压掉了，MiniCC 报 `comparison of incompatible pointer types` 是**正确的**。
+因此这也不是 MiniCC 的 bug，fuzzer 积压清零，没有未决项。
+
