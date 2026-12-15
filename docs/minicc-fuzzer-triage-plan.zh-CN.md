@@ -150,3 +150,46 @@ gcc-16 + `-fsanitize=undefined` 编译并跑参考程序（失败即不"有趣"�
 3. 归约判据必须包含参考端的 `-Werror=return-type`；否则最小化产物不可信。
 4. 回放/统计脚本放服务器侧，避免主仓噪声；`cloud_fuzzer.py` / `rt_fuzzer.py`
    的改动提交镜像仓。
+
+---
+
+## 9. 执行结果（2026-12-15）
+
+全部改动在镜像仓 `minicc-ai-toy` 的 `tools/`（主仓没有这些文件）：
+
+| 提交 | 内容 | 验证 |
+|---|---|---|
+| `08f0f07` | A：`rt_fuzzer.py` 堆基址 `0x00500000` → `0x01A00000`（shim、mmap、end 同步）；B：`cloud_fuzzer.py` 参考编译与 cvise interestingness 加 `-Werror=return-type`，reproduce 提示补 `rt_math_pred.o` | 服务器 `/tmp` 拷贝里跑 2 分钟 rt 批次：**4469/4469 pass，0 archived**（之前全是 calloc NULL）；新判据下 CVS 无效最小化被 `-Werror=return-type` 拒绝，原始文件正常通过 |
+| `d41115e` | 参考编译加 `-msse2 -mfpmath=sse`（MiniCC 的 `FLT_EVAL_METHOD` 是 0，gcc -m32 默认 x87 是 2） | 抽样 6 个原始 c23 bug：3 个改为与 MiniCC 完全一致；另外 3 个仍有差异，进入下一步根因 |
+| `55175e1` | `csmith_modern.py`：real→float/float complex 转换前在 double 里 clamp 到 ±FLT_MAX | 用新生成器跑 6 个新 seed，MiniCC 与 SSE 参考全部一致；另外 2 个 seed 被 gcc-16 的 `.base64` 汇编器问题过滤（环境已知限制） |
+
+### 剩余差异的根因（已定位到生成器 UB，不是 MiniCC codegen bug）
+
+以 `seed 1021146333` 为例，最小定位到：
+
+```c
+unsigned _BitInt(129) x = 0x1170530FBEE5287C3749270920A1BBD2Buwb; /* ≈3.7e38 */
+float _Complex v = (float _Complex)x;   /* float 溢出成 inf */
+v *= 0.25;                              /* MiniCC: re=inf im=-nan; gcc: re=inf im=0 */
+```
+
+- 该 `_BitInt(129)` 值超出 `FLT_MAX`，C 6.3.1.4 的整数→浮点转换是 UB；UBSan
+  不检测整数→浮点溢出，所以它溜进了 fuzzer 的"有效程序"；
+- 溢出后 `inf` 参与 `_Complex float *= double`，MiniCC 按朴素公式算出
+  `inf*0 = NaN` 的虚部，gcc 对"复数乘实数"有特殊化（虚部 0），于是 checksum 不同；
+- `seed 1038258472` 的 `mf_000` 同样是 `unsigned _BitInt(238)` 字面量转 `float`
+  溢出；`seed 1014680559` 是 `FLT_EVAL_METHOD` 差异（见 `d41115e`）。
+
+所以截至本次确认结果，**还没有一个被证实是 MiniCC codegen 的真 bug**：
+一个样本是参考端 x87 多余精度，另两个样本都是生成器产生 UB 后被复杂数 NaN
+处理放大的差异。生成器已 clamp，后续新生成的程序不会再踩这个坑。
+
+### 仍未做
+
+- 服务器 daemon 下一轮（拉取镜像仓新 `main` 后）观察 60 分钟：c23/csmith-c23 是否
+  还有 `checksum-mismatch` 新增；若有，按新判据重新归约原始 seed（不要用旧的
+  `minimized_*`）。
+- 4 个 `compile-error` 尚未逐个看。
+- `bugs/` 积压回放/清理（工作流 D）尚未做；旧 c23 归档是用旧生成器产出的，
+  其中不少属于已定位的 UB，需要按 seed 重新生成后再判定。
+
