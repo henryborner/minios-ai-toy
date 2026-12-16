@@ -2347,6 +2347,10 @@ _Static_assert(UMPZ_STAGE_PHYS == BIG_CODE_STAGE,
 #define BIG_STACK_SIZE   (BIG_STACK_PAGES * 0x1000u)
 #define BIG_HEAP_SIZE    (BIG_HEAP_PAGES * 0x1000u)
 
+/* Kernel pipes: a small fixed pool of 4 KiB ring buffers.  Each pipe end is
+ * reference counted (readers / writers) and a task can hold extra references
+ * through pipe_dup_r/w; see the pipe section for the full rules. */
+#define NPIPES 4
 
 struct task {
     u32 esp;
@@ -2398,6 +2402,8 @@ struct task {
     u8 pipe_r_id;
     u8 stdio_in_pipe;
     u8 stdio_out_pipe;
+    u8 pipe_dup_r[NPIPES]; /* extra read references held by this task */
+    u8 pipe_dup_w[NPIPES]; /* extra write references held by this task */
     u8 bg;
     u8 is_shell;
     u8 esc_seq[4];
@@ -2881,13 +2887,18 @@ _Static_assert(sizeof(struct fd_entry) * MAX_FDS <= 4096,
 
 
 #define RAMFILE_INIT_CAP 32
-#define NPIPES 4
 struct kpipe {
     u32 phys;
     u32 owner_pid;   /* who may destroy or close it; 0 = unowned */
     u16 head, tail, count;
-    u8 open_w, open_r;
+    u16 pad0;
+    u32 readers;     /* read-end references = init_r + task held refs */
+    u32 writers;     /* write-end references = init_w + task held refs */
+    u32 gen;         /* bumped on free; stops stale blocked waiters */
+    u8 init_r;       /* floating read ref created by reset, not yet taken */
+    u8 init_w;       /* floating write ref created by reset, not yet taken */
     u8 used;
+    u8 pad1;
 };
 static struct kpipe pipes[NPIPES];
 /* Dynamic RAMFS: zero static BSS, grows file table and per-file page tables on demand. */
@@ -3896,6 +3907,10 @@ static int task_create(const char *name, const u8 *src, const u8 *end) {
     tasks[slot].pipe_r_id = 0;
     tasks[slot].stdio_in_pipe = 0;
     tasks[slot].stdio_out_pipe = 0;
+    for (int di = 0; di < NPIPES; di++) {
+        tasks[slot].pipe_dup_r[di] = 0;
+        tasks[slot].pipe_dup_w[di] = 0;
+    }
     tasks[slot].bg = 0;
     tasks[slot].is_shell = 0;
     tasks[slot].esc_pos = 0;
@@ -4169,6 +4184,10 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
     tasks[slot].pipe_r_id = 0;
     tasks[slot].stdio_in_pipe = 0;
     tasks[slot].stdio_out_pipe = 0;
+    for (int di = 0; di < NPIPES; di++) {
+        tasks[slot].pipe_dup_r[di] = 0;
+        tasks[slot].pipe_dup_w[di] = 0;
+    }
     tasks[slot].bg = 0;
     tasks[slot].is_shell = 0;
     tasks[slot].esc_pos = 0;
@@ -6332,56 +6351,214 @@ static void wake_pipe_tasks(int id) {
 
 static int pipe_wait_ready(int id, int write);
 
+/* ------------------------------------------------------------------------- */
+/* Kernel pipes: endpoint reference counting                                 */
+/*                                                                           */
+/* Each pipe has a read end and a write end.  Every end is reference counted */
+/* (`readers` / `writers`): reset() creates one floating reference per end   */
+/* (`init_r` / `init_w`) that the first task taking the end over converts    */
+/* into its own reference; later holders add one.  A task holds an end as    */
+/* its primary slot (pipe_r_id / pipe_w_id) or through the extra references  */
+/* created by dup (pipe_dup_r[] / pipe_dup_w[]).  A close only drops what    */
+/* the caller actually holds, so one holder leaving never cuts off another.  */
+/* EOF / EPIPE happen when the last writer / last reader goes away.          */
+/* ------------------------------------------------------------------------- */
+
+static int pipe_task_holds(int t, int id, int write) {
+    if (t < 0 || t >= task_cap)
+        return 0;
+    if (write)
+        return tasks[t].pipe_w_id == (u8)(id + 1) || tasks[t].pipe_dup_w[id] != 0;
+    return tasks[t].pipe_r_id == (u8)(id + 1) || tasks[t].pipe_dup_r[id] != 0;
+}
+
+/* Includes TASK_DONE slots: a task not yet finally freed still owns its refs. */
+static int pipe_any_holder(int id, int write) {
+    for (int t = 1; t < task_cap; t++)
+        if (pipe_task_holds(t, id, write))
+            return 1;
+    return 0;
+}
+
+static void pipe_zero_task_refs(int t, int id) {
+    if (t < 0 || t >= task_cap)
+        return;
+    if (tasks[t].pipe_r_id == (u8)(id + 1))
+        tasks[t].pipe_r_id = 0;
+    if (tasks[t].pipe_w_id == (u8)(id + 1))
+        tasks[t].pipe_w_id = 0;
+    if (tasks[t].stdio_in_pipe == (u8)(id + 1))
+        tasks[t].stdio_in_pipe = 0;
+    if (tasks[t].stdio_out_pipe == (u8)(id + 1))
+        tasks[t].stdio_out_pipe = 0;
+    tasks[t].pipe_dup_r[id] = 0;
+    tasks[t].pipe_dup_w[id] = 0;
+}
+
 static void pipe_free(int id) {
     if (id < 0 || id >= NPIPES)
         return;
+    u32 flags = irq_save_flags();
+    for (int t = 1; t < task_cap; t++)
+        pipe_zero_task_refs(t, id);
     if (pipes[id].phys) {
         frame_free_pages(pipes[id].phys, 1);
         pipes[id].phys = 0;
     }
     pipes[id].head = pipes[id].tail = pipes[id].count = 0;
-    pipes[id].open_w = pipes[id].open_r = 0;
+    pipes[id].readers = 0;
+    pipes[id].writers = 0;
+    pipes[id].init_r = 0;
+    pipes[id].init_w = 0;
     pipes[id].owner_pid = 0u;
     pipes[id].used = 0;
+    pipes[id].gen++;
     wake_pipe_tasks(id);
+    irq_restore_flags(flags);
 }
 
-static void pipe_close_write(int id) {
-    if (id < 0 || id >= NPIPES)
+/* After a count changed: wake waiters, free the slot once nobody can use it. */
+static void pipe_after_change(int id) {
+    if (!pipes[id].used)
         return;
-    pipes[id].open_w = 0;
-    if (!pipes[id].open_r)
+    if (pipes[id].readers == 0 && pipes[id].writers == 0)
         pipe_free(id);
     else
         wake_pipe_tasks(id);
 }
 
-static void pipe_close_read(int id) {
-    if (id < 0 || id >= NPIPES)
-        return;
-    pipes[id].open_r = 0;
-    if (!pipes[id].open_w)
-        pipe_free(id);
+/* Give task `t` a reference on one end.  1 = success.  The caller is the
+ * trusted kernel side (spawn / console bind): permission was checked on the
+ * caller before the request reached us. */
+static int pipe_grant(int t, int id, int write) {
+    if (id < 0 || id >= NPIPES || t < 1 || t >= task_cap || !pipes[id].used)
+        return 0;
+    if (pipe_task_holds(t, id, write))
+        return 1;
+    u32 *cnt = write ? &pipes[id].writers : &pipes[id].readers;
+    u8 *init = write ? &pipes[id].init_w : &pipes[id].init_r;
+    if (*cnt == 0)
+        return 0;
+    u8 *primary = write ? &tasks[t].pipe_w_id : &tasks[t].pipe_r_id;
+    if (*primary != 0 && *primary != (u8)(id + 1)) {
+        /* The task's primary slot already names another pipe.  Keep that
+         * reference alive by moving it into the dup counter. */
+        int old = (int)*primary - 1;
+        u8 *olddup = write ? &tasks[t].pipe_dup_w[old]
+                           : &tasks[t].pipe_dup_r[old];
+        if (*olddup == 0xFF)
+            return 0;
+        (*olddup)++;
+    }
+    *primary = (u8)(id + 1);
+    if (*init) {
+        *init = 0; /* take over the floating reset reference */
+    } else {
+        (*cnt)++;
+    }
+    return 1;
+}
+
+static int pipe_claim(int id, int write) {
+    int t = current_task;
+    if (id < 0 || id >= NPIPES || t <= 0 || t >= task_cap || !pipes[id].used)
+        return 0;
+    if (pipe_task_holds(t, id, write))
+        return 1;
+    if (pipes[id].owner_pid != 0u && pipes[id].owner_pid != tasks[t].pid)
+        return 0;
+    return pipe_grant(t, id, write);
+}
+
+/* Drop one reference the current task holds on an end, or a still-floating
+ * owner reference.  Returns 0 on success, -1 when the caller holds nothing
+ * on that end. */
+static int pipe_close_self(int id, int write) {
+    int t = current_task;
+    if (id < 0 || id >= NPIPES || t <= 0 || t >= task_cap || !pipes[id].used)
+        return -1;
+    int holds;
+    if (write)
+        holds = (tasks[t].pipe_w_id == (u8)(id + 1)) + tasks[t].pipe_dup_w[id];
     else
-        wake_pipe_tasks(id);
+        holds = (tasks[t].pipe_r_id == (u8)(id + 1)) + tasks[t].pipe_dup_r[id];
+    if (holds > 0) {
+        if (write) {
+            if (tasks[t].pipe_dup_w[id] > 0)
+                tasks[t].pipe_dup_w[id]--;
+            else
+                tasks[t].pipe_w_id = 0;
+            pipes[id].writers--;
+            if (tasks[t].pipe_w_id != (u8)(id + 1) && tasks[t].pipe_dup_w[id] == 0 &&
+                tasks[t].stdio_out_pipe == (u8)(id + 1))
+                tasks[t].stdio_out_pipe = 0;
+        } else {
+            if (tasks[t].pipe_dup_r[id] > 0)
+                tasks[t].pipe_dup_r[id]--;
+            else
+                tasks[t].pipe_r_id = 0;
+            pipes[id].readers--;
+            if (tasks[t].pipe_r_id != (u8)(id + 1) && tasks[t].pipe_dup_r[id] == 0 &&
+                tasks[t].stdio_in_pipe == (u8)(id + 1))
+                tasks[t].stdio_in_pipe = 0;
+        }
+        pipe_after_change(id);
+        return 0;
+    }
+    /* Owner without a held reference (the shell's failure cleanup): only a
+     * reset reference that nobody has taken over can be released. */
+    if (pipes[id].owner_pid == tasks[t].pid) {
+        u8 *init = write ? &pipes[id].init_w : &pipes[id].init_r;
+        if (*init) {
+            *init = 0;
+            if (write)
+                pipes[id].writers--;
+            else
+                pipes[id].readers--;
+            pipe_after_change(id);
+        }
+        return 0;
+    }
+    return -1;
+}
+
+static int pipe_dup(int id, int write) {
+    int t = current_task;
+    if (id < 0 || id >= NPIPES || t <= 0 || t >= task_cap || !pipes[id].used)
+        return -1;
+    if (write ? pipes[id].writers == 0 : pipes[id].readers == 0)
+        return -1;
+    if (!pipe_task_holds(t, id, write) && pipes[id].owner_pid != tasks[t].pid)
+        return -1;
+    u8 *d = write ? &tasks[t].pipe_dup_w[id] : &tasks[t].pipe_dup_r[id];
+    if (*d == 0xFF)
+        return -1;
+    (*d)++;
+    if (write)
+        pipes[id].writers++;
+    else
+        pipes[id].readers++;
+    return 0;
 }
 
 static int pipe_reset(int id) {
     if (id < 0 || id >= NPIPES)
         return -1;
     pipe_free(id);
+    u32 flags = irq_save_flags();
     pipes[id].used = 1;
-    pipes[id].open_w = 1;
-    pipes[id].open_r = 1;
+    pipes[id].readers = 1;
+    pipes[id].writers = 1;
+    pipes[id].init_r = 1;
+    pipes[id].init_w = 1;
     pipes[id].owner_pid = (current_task > 0 && current_task < task_cap)
                               ? tasks[current_task].pid : 0u;
+    irq_restore_flags(flags);
     return 0;
 }
 
-/* A pipe is legitimately shared by the task that created it and by the
- * children it was handed to through spawn.  Everything else - any other
- * process picking an id out of the air - is refused, which is what stops one
- * Ring-3 task from freeing another's pipe page with op 0. */
+/* A task may touch a pipe when it owns it, holds either end, or when the
+ * pipe has no owner (kernel-context reset) -- plus creating a free slot. */
 static int pipe_may_use(int id) {
     if (id < 0 || id >= NPIPES)
         return 0;
@@ -6390,25 +6567,31 @@ static int pipe_may_use(int id) {
     if (!pipes[id].used)
         return 1; /* a free slot: creating it is what op 0 is for */
     if (pipes[id].owner_pid == 0u)
-        return 1; /* unowned: nothing to protect */
+        return 1; /* unowned */
     if (pipes[id].owner_pid == tasks[current_task].pid)
         return 1;
-    if (tasks[current_task].pipe_w_id == (u8)(id + 1) ||
-        tasks[current_task].pipe_r_id == (u8)(id + 1))
+    if (pipe_task_holds(current_task, id, 0) ||
+        pipe_task_holds(current_task, id, 1))
         return 1;
     return 0;
 }
 
 int kernel_pipe_alloc(void) {
-    for (int id = 0; id < NPIPES; id++)
-        if (!pipes[id].used)
-            return pipe_reset(id) == 0 ? id : -1;
-    return -1;
+    u32 flags = irq_save_flags();
+    int r = -1;
+    for (int id = 0; id < NPIPES; id++) {
+        if (!pipes[id].used) {
+            r = (pipe_reset(id) == 0) ? id : -1;
+            break;
+        }
+    }
+    irq_restore_flags(flags);
+    return r;
 }
 
 static int pipe_write(int id, const u8 *buf, u32 len) {
     if (id < 0 || id >= NPIPES || !pipes[id].used ||
-        !pipes[id].open_w || !pipes[id].open_r)
+        pipes[id].writers == 0 || pipes[id].readers == 0)
         return -1;
     if (!pipes[id].phys) {
         pipes[id].phys = frame_alloc_pages(1);
@@ -6429,10 +6612,10 @@ static int pipe_write(int id, const u8 *buf, u32 len) {
 }
 
 static int pipe_read(int id, u8 *buf, u32 max) {
-    if (id < 0 || id >= NPIPES || !pipes[id].used || !pipes[id].open_r)
+    if (id < 0 || id >= NPIPES || !pipes[id].used || pipes[id].readers == 0)
         return -1;
     if (!pipes[id].phys) {
-        if (!pipes[id].open_w && pipes[id].count == 0)
+        if (pipes[id].writers == 0 && pipes[id].count == 0)
             return -1;
         return 0;
     }
@@ -6445,7 +6628,7 @@ static int pipe_read(int id, u8 *buf, u32 max) {
     }
     if (n)
         wake_pipe_tasks(id);
-    if (n == 0 && !pipes[id].open_w)
+    if (n == 0 && pipes[id].writers == 0)
         return -1;
     return (int)n;
 }
@@ -6454,73 +6637,62 @@ static int pipe_wait_ready(int id, int write) {
     if (id < 0 || id >= NPIPES || !pipes[id].used)
         return 1;
     if (write)
-        return !pipes[id].open_r || pipes[id].count < 0x1000u;
-    return pipes[id].count > 0 || !pipes[id].open_w;
+        return pipes[id].readers == 0 || pipes[id].count < 0x1000u;
+    return pipes[id].count > 0 || pipes[id].writers == 0;
 }
 
+/* Release every reference the exiting task holds, then settle the pipes it
+ * owned: a pipe nobody holds is freed; otherwise the owner is forgotten and
+ * any reset reference still floating on either end is released so other
+ * holders observe EOF/EPIPE instead of waiting forever. */
 static void pipe_release_task(int slot) {
     if (slot < 0 || slot >= task_cap)
         return;
-    u32 w = tasks[slot].pipe_w_id;
-    u32 r = tasks[slot].pipe_r_id;
-    tasks[slot].pipe_w_id = 0;
+    u32 flags = irq_save_flags();
+    u32 pid = tasks[slot].pid;
+    for (int id = 0; id < NPIPES; id++) {
+        int r = (tasks[slot].pipe_r_id == (u8)(id + 1)) + tasks[slot].pipe_dup_r[id];
+        int w = (tasks[slot].pipe_w_id == (u8)(id + 1)) + tasks[slot].pipe_dup_w[id];
+        if (!pipes[id].used)
+            continue;
+        if (r | w) {
+            pipes[id].readers = (pipes[id].readers > (u32)r)
+                                    ? pipes[id].readers - (u32)r : 0;
+            pipes[id].writers = (pipes[id].writers > (u32)w)
+                                    ? pipes[id].writers - (u32)w : 0;
+            pipe_after_change(id);
+        }
+    }
     tasks[slot].pipe_r_id = 0;
+    tasks[slot].pipe_w_id = 0;
     tasks[slot].stdio_in_pipe = 0;
     tasks[slot].stdio_out_pipe = 0;
-    if (w && w <= NPIPES) {
-        int other_w = 0;
-        for (int t = 1; t < task_cap; t++) {
-            if (t == slot || tasks[t].state == TASK_FREE ||
-                tasks[t].state == TASK_DONE)
-                continue;
-            if (tasks[t].pipe_w_id == (u8)w || tasks[t].stdio_out_pipe == (u8)w) {
-                other_w = 1;
-                break;
-            }
-        }
-        if (!other_w)
-            pipe_close_write((int)w - 1);
+    for (int id = 0; id < NPIPES; id++) {
+        tasks[slot].pipe_dup_r[id] = 0;
+        tasks[slot].pipe_dup_w[id] = 0;
     }
-    if (r && r <= NPIPES) {
-        int other_r = 0;
-        for (int t = 1; t < task_cap; t++) {
-            if (t == slot || tasks[t].state == TASK_FREE ||
-                tasks[t].state == TASK_DONE)
-                continue;
-            if (tasks[t].pipe_r_id == (u8)r || tasks[t].stdio_in_pipe == (u8)r) {
-                other_r = 1;
-                break;
-            }
-        }
-        if (!other_r)
-            pipe_close_read((int)r - 1);
-    }
-    /* Reap pipes this task created and never handed on - otherwise the slot
-     * and its 4 KiB page leak for the rest of the boot.  A background
-     * pipeline's children may still be using one, though, so only free it
-     * when no live task holds either end; otherwise just forget the owner. */
     for (int id = 0; id < NPIPES; id++) {
         if (!pipes[id].used || pipes[id].owner_pid == 0u ||
-            pipes[id].owner_pid != tasks[slot].pid)
+            pipes[id].owner_pid != pid)
             continue;
-        int held = 0;
-        for (int t = 1; t < task_cap; t++) {
-            if (t == slot || tasks[t].state == TASK_FREE ||
-                tasks[t].state == TASK_DONE)
-                continue;
-            if (tasks[t].pipe_r_id == (u8)(id + 1) ||
-                tasks[t].pipe_w_id == (u8)(id + 1) ||
-                tasks[t].stdio_in_pipe == (u8)(id + 1) ||
-                tasks[t].stdio_out_pipe == (u8)(id + 1)) {
-                held = 1;
-                break;
-            }
-        }
-        if (held)
-            pipes[id].owner_pid = 0u;
-        else
+        if (!pipe_any_holder(id, 0) && !pipe_any_holder(id, 1)) {
             pipe_free(id);
+            continue;
+        }
+        pipes[id].owner_pid = 0u;
+        if (pipes[id].init_r) {
+            pipes[id].init_r = 0;
+            if (pipes[id].readers)
+                pipes[id].readers--;
+        }
+        if (pipes[id].init_w) {
+            pipes[id].init_w = 0;
+            if (pipes[id].writers)
+                pipes[id].writers--;
+        }
+        pipe_after_change(id);
     }
+    irq_restore_flags(flags);
 }
 
 static int pipe_block_op(int id, int write, u8 *buf, u32 len) {
@@ -6528,12 +6700,13 @@ static int pipe_block_op(int id, int write, u8 *buf, u32 len) {
         return -1;
     if (len == 0)
         return 0;
+    u32 gen = pipes[id].gen;
     for (;;) {
         u32 flags = irq_save_flags();
         int n = write ? pipe_write(id, buf, len)
                       : pipe_read(id, buf, len);
         if (n != 0 || pipe_wait_ready(id, write)) {
-            if (write && n == 0 && !pipes[id].open_r)
+            if (write && n == 0 && pipes[id].readers == 0)
                 n = -1;
             irq_restore_flags(flags);
             return n;
@@ -6547,6 +6720,13 @@ static int pipe_block_op(int id, int write, u8 *buf, u32 len) {
         tasks[current_task].state = TASK_BLOCKED;
         irq_restore_flags(flags);
         sched_yield();
+        /* A reset/free while we slept invalidates this wait: the new
+         * incumbent pipe must not be read or written by a stale waiter. */
+        if (pipes[id].gen != gen) {
+            tasks[current_task].wait_pipe = 0;
+            tasks[current_task].wait_pipe_write = 0;
+            return -1;
+        }
         tasks[current_task].wait_pipe = 0;
         tasks[current_task].wait_pipe_write = 0;
     }
@@ -6555,29 +6735,37 @@ static int pipe_block_op(int id, int write, u8 *buf, u32 len) {
 int kernel_pipe_abort(int id) {
     if (id < 0 || id >= NPIPES)
         return 0;
-    pipe_close_write(id);
-    pipe_close_read(id);
+    pipe_free(id);
     return 1;
 }
 
 int kernel_pipe_bind_console(int console, int id, int write) {
-    if (id < 0 || id >= NPIPES || console < 0)
+    if (id < 0 || id >= NPIPES || console < 0 || !pipes[id].used)
         return 0;
+    u32 flags = irq_save_flags();
     for (int t = 1; t < task_cap; t++) {
         if (tasks[t].state == TASK_FREE || tasks[t].state == TASK_DONE)
             continue;
         if ((int)tasks[t].console_id != console)
             continue;
-        if (write)
-            tasks[t].pipe_w_id = (u8)(id + 1);
-        else
-            tasks[t].pipe_r_id = (u8)(id + 1);
-        return 1;
+        u8 ok = (u8)pipe_grant(t, id, write);
+        irq_restore_flags(flags);
+        return ok ? 1 : 0;
     }
-    if (write)
-        pipe_close_write(id);
-    else
-        pipe_close_read(id);
+    if (write) {
+        if (pipes[id].init_w && pipes[id].writers) {
+            pipes[id].init_w = 0;
+            pipes[id].writers--;
+            pipe_after_change(id);
+        }
+    } else {
+        if (pipes[id].init_r && pipes[id].readers) {
+            pipes[id].init_r = 0;
+            pipes[id].readers--;
+            pipe_after_change(id);
+        }
+    }
+    irq_restore_flags(flags);
     return 0;
 }
 
@@ -9515,7 +9703,7 @@ static void sys_pipe_call(u32 arg, u32 frame) {
     int op = (int)(a1 & 0xFF);
     int r = -1;
     /* A single bounds check for every op.  op 0 used to rely on
-     * pipe_may_use() for this, so once that test was narrowed to ops 1..6 the
+     * pipe_may_use() for this, so once that test was narrowed to ops 1..8 the
      * `pipes[id].used` below became a Ring-0 read at an offset the caller
      * chooses (`id` is a1 >> 8). */
     if (id < 0 || id >= NPIPES) {
@@ -9523,7 +9711,7 @@ static void sys_pipe_call(u32 arg, u32 frame) {
         SYS_RET(frame) = 0xFFFFFFFFu;
         return;
     }
-    if (op >= 1 && op <= 6 && !pipe_may_use(id)) {
+    if (op >= 1 && op <= 8 && !pipe_may_use(id)) {
         task_set_errno(K_EBADF);
         SYS_RET(frame) = 0xFFFFFFFFu;
         return;
@@ -9542,53 +9730,71 @@ static void sys_pipe_call(u32 arg, u32 frame) {
         r = pipe_reset(id);
     } else if (op == 1) {
         if (a3 <= 4096 && user_ptr_ok(a2, a3)) {
-            if (current_task > 0 && current_task < task_cap &&
-                id >= 0 && id < NPIPES)
-                tasks[current_task].pipe_w_id = (u8)(id + 1);
+            if (current_task > 0 && current_task < task_cap) {
+                if (!pipe_claim(id, 1)) {
+                    task_set_errno(K_EBADF);
+                    SYS_RET(frame) = 0xFFFFFFFFu;
+                    return;
+                }
+            }
             r = pipe_block_op(id, 1, (u8 *)a2, a3);
         }
     } else if (op == 2) {
         if (a3 <= 4096 && user_ptr_writable(a2, a3)) {
-            if (current_task > 0 && current_task < task_cap &&
-                id >= 0 && id < NPIPES)
-                tasks[current_task].pipe_r_id = (u8)(id + 1);
+            if (current_task > 0 && current_task < task_cap) {
+                if (!pipe_claim(id, 0)) {
+                    task_set_errno(K_EBADF);
+                    SYS_RET(frame) = 0xFFFFFFFFu;
+                    return;
+                }
+            }
             r = pipe_block_op(id, 0, (u8 *)a2, a3);
         }
     } else if (op == 3) {
-        if (id >= 0 && id < NPIPES) {
-            if (current_task > 0 && current_task < task_cap &&
-                tasks[current_task].pipe_w_id == (u8)(id + 1))
-                tasks[current_task].pipe_w_id = 0;
-            pipe_close_write(id);
-        }
-        r = 0;
+        r = pipe_close_self(id, 1);
+        if (r < 0)
+            task_set_errno(K_EBADF);
     } else if (op == 4) {
-        if (id >= 0 && id < NPIPES) {
-            if (current_task > 0 && current_task < task_cap &&
-                tasks[current_task].pipe_r_id == (u8)(id + 1))
-                tasks[current_task].pipe_r_id = 0;
-            pipe_close_read(id);
-        }
-        r = 0;
+        r = pipe_close_self(id, 0);
+        if (r < 0)
+            task_set_errno(K_EBADF);
     } else if (op == 5) {
         /* Non-blocking write for the shell's redirection pump: 0 when the
          * pipe is full, -1 when the reader is gone.  Without this the pump
          * treated the unsupported op as a broken pipe and closed the write
          * end before writing anything. */
         if (a3 <= 4096 && (!a3 || user_ptr_ok(a2, a3))) {
-            if (current_task > 0 && current_task < task_cap &&
-                id >= 0 && id < NPIPES)
-                tasks[current_task].pipe_w_id = (u8)(id + 1);
+            if (current_task > 0 && current_task < task_cap) {
+                if (!pipe_claim(id, 1)) {
+                    task_set_errno(K_EBADF);
+                    SYS_RET(frame) = 0xFFFFFFFFu;
+                    return;
+                }
+            }
             r = pipe_write(id, (const u8 *)a2, a3);
         }
     } else if (op == 6) {
         /* Non-blocking read: 0 when empty, -1 at end of file. */
         if (a3 <= 4096 && (!a3 || user_ptr_writable(a2, a3))) {
-            if (current_task > 0 && current_task < task_cap &&
-                id >= 0 && id < NPIPES)
-                tasks[current_task].pipe_r_id = (u8)(id + 1);
+            if (current_task > 0 && current_task < task_cap) {
+                if (!pipe_claim(id, 0)) {
+                    task_set_errno(K_EBADF);
+                    SYS_RET(frame) = 0xFFFFFFFFu;
+                    return;
+                }
+            }
             r = pipe_read(id, (u8 *)a2, a3);
         }
+    } else if (op == 7) {
+        /* DUP_READ: one more read reference held by this task. */
+        r = pipe_dup(id, 0);
+        if (r < 0)
+            task_set_errno(K_EBADF);
+    } else if (op == 8) {
+        /* DUP_WRITE: one more write reference held by this task. */
+        r = pipe_dup(id, 1);
+        if (r < 0)
+            task_set_errno(K_EBADF);
     }
     SYS_RET(frame) = (u32)r;
 }
@@ -9818,16 +10024,18 @@ static void sys_spawn_ex(u32 arg, u32 frame) {
                     tasks[child].console_id =
                         (tasks[cur].console_id < kbd_console_count)
                             ? tasks[cur].console_id : 0u;
+                /* Give the child its own reference on the handed-over ends.
+                 * A claim fails only when that end is already closed; in
+                 * that case the redirection field is left unset instead of
+                 * handing the child a reference that does not exist. */
                 if (req.pipe_in >= 0 && req.pipe_in < NPIPES &&
-                    pipes[req.pipe_in].used && pipe_may_use(req.pipe_in)) {
-                    tasks[child].pipe_r_id = (u8)(req.pipe_in + 1);
+                    pipes[req.pipe_in].used && pipe_may_use(req.pipe_in) &&
+                    pipe_grant(child, req.pipe_in, 0))
                     tasks[child].stdio_in_pipe = (u8)(req.pipe_in + 1);
-                }
                 if (req.pipe_out >= 0 && req.pipe_out < NPIPES &&
-                    pipes[req.pipe_out].used && pipe_may_use(req.pipe_out)) {
-                    tasks[child].pipe_w_id = (u8)(req.pipe_out + 1);
+                    pipes[req.pipe_out].used && pipe_may_use(req.pipe_out) &&
+                    pipe_grant(child, req.pipe_out, 1))
                     tasks[child].stdio_out_pipe = (u8)(req.pipe_out + 1);
-                }
             }
         }
     }
@@ -10500,9 +10708,6 @@ void kmain(void) {
             __asm__ __volatile__("hlt");
     }
 }
-
-
-
 
 
 

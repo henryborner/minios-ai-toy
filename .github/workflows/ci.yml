@@ -80,6 +80,9 @@ jobs:
       - name: Run MiniOS SDK v1 & MEX end-to-end suite
         run: python3 c/tests/sdk_mex_test.py
 
+      - name: Run kernel pipe reference counting, dup and multi reader/writer suite
+        run: python3 c/tests/pipe_refcount_test.py
+
       - name: Run MiniCC full host corpus + self-hosted in-guest E2E suite
         run: python3 c/tests/minicc_test.py
 

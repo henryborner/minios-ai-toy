@@ -96,6 +96,10 @@ extern "C" {
 #define MINIOS_PIPE_CLOSE       3
 #define MINIOS_PIPE_CLOSE_WRITE 3
 #define MINIOS_PIPE_CLOSE_READ  4
+#define MINIOS_PIPE_WRITE_NB    5
+#define MINIOS_PIPE_READ_NB     6
+#define MINIOS_PIPE_DUP_READ    7
+#define MINIOS_PIPE_DUP_WRITE   8
 
 /* ---- Data structures ---- */
 #define MINIOS_FS_MINIFS     1u

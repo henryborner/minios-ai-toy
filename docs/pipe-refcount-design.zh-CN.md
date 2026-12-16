@@ -1,6 +1,6 @@
 # 管道端引用计数 / dup / 多读者写者 设计（v2，已吸收评审）
 
-状态：**设计 v2**（v1 经独立评审后修订）。日期：2026-12-16。
+状态：**已实现**（设计 v2，v1 经独立评审后修订；2026-12-16 落地）。日期：2026-12-16。
 
 v1 → v2 的修订点（评审意见见 §8）：
 
@@ -305,3 +305,49 @@ u8 pipe_dup_w[NPIPES];
 | 20 | 缺用例 | 补 T12–T19 |
 | 23 | spawn 在 claim 前就 TASK_READY | 保持顺序（syscall IF=0）；claim 可重入 no-op |
 | 24 | claim 返回值约定 | §4.2 R2 写明 |
+
+## 9. 实现记录（2026-12-16）
+
+### 改动文件
+
+| 文件 | 内容 |
+|---|---|
+| `c/kernel.c` | `kpipe` 计数 / init / gen 字段；`struct task` 的 `pipe_dup_r/w`（两个构造点清零）；`pipe_task_holds / pipe_any_holder / pipe_zero_task_refs / pipe_after_change / pipe_grant / pipe_claim / pipe_close_self / pipe_dup`；重写 `pipe_free / reset / write / read / wait_ready / release_task / block_op`、`kernel_pipe_abort / bind_console / alloc`；`sys_pipe_call` 加 op7/8、claim 与权限；spawn 用 `pipe_grant` |
+| `sdk/include/minios.h` | `MINIOS_PIPE_WRITE_NB 5`、`READ_NB 6`、`DUP_READ 7`、`DUP_WRITE 8` |
+| `c/minicc/rt/include/minios.h` | 同上（与 sdk 逐字节相同） |
+| `c/minicc/rt/rt_syscall.h` | 同上 |
+| `c/minicc/src/builtin_inc.c` | 内嵌副本同步 4 个常量 |
+| `c/mpy_port/modminios.c` | `minios.pipe_dup_read(id)` / `minios.pipe_dup_write(id)` |
+| `c/tests/sdk_fixtures/pipe_ref_test.c` | `PIREF.MEX` fixture：父进程驱动 T1–T19，子进程按 argv 模式复跑自己 |
+| `c/tests/pipe_refcount_test.py` | 独立 QEMU 驱动：构建 / 注入 fixture、检查 `[piperef] <name> PASS` 行 |
+| `.github/workflows/ci.yml` | 在 SDK/MEX 套件之后加 pipe refcount 步骤 |
+
+### 验证结果
+
+- `python c/build_c.py`：`MiniOS-C.img = 1,474,560 B`，`kernel.bin = 183,516 B`
+  （≤ 262,144），`__bss_end = 0x35e034`（< 0x400000）。
+- `python tools/check_header_sync.py`：OK。
+- `python tools/smoke_test.py`：PASS。
+- `python c/tests/kernel_k9_test.py`：PASS（含 pipe EBADF 断言）。
+- `python c/tests/sdk_mex_test.py`：6/6 PASS（abi_suite 的 pipe IPC/status）。
+- `python c/tests/shell_mex_test.py`：8/8 PASS（重定向 / 管道 / 后台作业）。
+- `python c/tests/pipe_refcount_test.py`：20 个标记全 PASS，`[piperef] ALL PASS`：
+  t1_multi_writer、t2_multi_reader、t3_dup_write、t4_dup_read_exit、
+  t5_dup_limit、t6_non_holder_close、t7_permission、t8_reset_invalidates、
+  t9_writer_epipe、t10_no_leak、t12_reset_wakes_waiter、t13_owner_close_unheld、
+  t14a_owner_exit_plain、t14b_owner_exit_holder、t15_kill_holder、
+  t16_stdio_other_pipe、t17_stdio_close、t18_dup_closed_end、
+  t19a_same_task_both、t19b_pipe_in_eq_out。
+- `mirror`（minicc-ai-toy）：同步 `src/`、`rt/`、`test_frontend.c` 后
+  `python build_minicc.py --rt-only --test-frontend --host --cc` PASS
+  （1623 checks，0 failures）。
+
+### 测试过程中的约定 / 发现
+
+- `SYS_PIPE` 单次 op1/op5 写最多 4096 字节（`a3 <= 4096` 门）；超过会被拒，
+  测试用两次 4096 填满后阻塞。
+- 一个 pipe 只有一个共享缓冲，`pipe_in == pipe_out` 时父进程不能一边写一边读
+  （会读回自己刚写的字节）；T19b 用 READ_NB 先占读端、等孩子完成后才读回复。
+- 退出 / kill 释放引用走 `pipe_release_task`；T15 覆盖 kill 路径，T10 每轮
+  200 次 reset/write/dup/close 后比较 `free_frames`（差值 ≤ 16）。
+
