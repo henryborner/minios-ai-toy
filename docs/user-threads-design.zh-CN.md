@@ -801,3 +801,11 @@ leader 被拒的安全路径成立。
   `slot == current_task` invlpg 判断要换成"该 vm 是当前加载的 vm"；`task_ps`/`kernel_task_snapshot`
   的 pages 字段、`console_fg_slot` 等按 tid 的启发式要按 §8 的 leader 规则改；`task_clear_all`/
   `switch_task` 仍是无用函数（本次只做了字段替换，未调用）。
+- **阶段 A 代码复审修复**（随后的提交）：`task_abort_slot` 先把槽置成不可调度的
+  `TASK_DONE + reap_pending=0 + parent_pid=0` 再调用可睡眠的 `task_free_frames`，最后才置
+  `TASK_FREE`（否则 spawn 后 argv 失败的 READY 子任务可能在 `kernel_ata_lock` 睡眠窗口被调度）；
+  `adopt_children` 在把 DONE 子进程 `parent_pid` 清 0 后若 `task_can_retire` 立即
+  `task_retire_slot`（修复"父进程没 wait 就退出 → 已被 reap 的 DONE 子槽泄漏"；旧代码靠
+  `reap_pending` 还留着才被发现，新 reaper 会清它）；reaper 的 retire/drop_vm 段包在
+  `irq_save_flags/irq_restore_flags` 里；`vm_put_slot` 加 `refs==0` 双释放防回绕；删除无用且
+  现在会空解引用的 `task_clear_all()`（`switch_task` 仍未用、保留）。

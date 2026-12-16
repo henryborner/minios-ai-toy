@@ -3488,50 +3488,6 @@ static void task_free_heap(int slot) {
     tasks[slot].vm->heap_phys = 0;
 }
 
-static void __attribute__((unused)) task_clear_all(void) {
-    for (int t = 0; t < task_cap; t++) {
-        if (tasks[t].state != TASK_FREE) {
-            if (tasks[t].vm->code_phys)
-                frame_free_pages(tasks[t].vm->code_phys, tasks[t].vm->code_pages);
-            if (tasks[t].vm->stack_phys)
-                frame_free_pages(tasks[t].vm->stack_phys, tasks[t].vm->stack_pages);
-            task_free_heap(t);
-        }
-        tasks[t].state = TASK_FREE;
-        tasks[t].reap_pending = 0;
-        tasks[t].frames_freed = 0;
-        tasks[t].stop_prev_state = 0;
-        tasks[t].vm->code_phys = 0;
-        tasks[t].vm->stack_phys = 0;
-        tasks[t].vm->heap_phys = 0;
-        tasks[t].vm->code_pages = 0;
-        tasks[t].vm->stack_pages = 0;
-        tasks[t].vm->heap_pages = 0;
-        tasks[t].name[0] = 0;
-        tasks[t].pid = 0;
-        tasks[t].parent_pid = 0;
-        tasks[t].waiting_pid = WAIT_NONE;
-        tasks[t].wait_status = 0;
-        tasks[t].sleep_until = 0;
-        tasks[t].exit_code = 0;
-        tasks[t].cpu_ticks = 0;
-        tasks[t].console_id = 0;
-        tasks[t].kill_pending = 0;
-        tasks[t].sig_pending = 0;
-        tasks[t].sig_ignored = 0;
-        tasks[t].wait_kbd = 0;
-        tasks[t].wait_fdc = 0;
-        tasks[t].wait_canvas = 0;
-        tasks[t].wait_mutex = 0;
-        tasks[t].kesp = 0;
-        tasks[t].tf = 0;
-        tasks[t].vm->shared_ro = 0;
-        if (tasks[t].fds)
-            for (int f = 0; f < MAX_FDS; f++)
-                tasks[t].fds[f].used = 0;
-    }
-}
-
 static void task_tables_grow(void) {
     int ncap = task_cap ? task_cap * 2 : TASK_INIT_CAP;
     u32 bytes = (u32)(ncap * sizeof(struct task));
@@ -3747,6 +3703,10 @@ static void vm_put_slot(int slot) {
     struct vmspace *vm = tasks[slot].vm;
     if (!vm)
         return;
+    if (vm->refs == 0) {        /* guard against a double put wrapping u16 */
+        tasks[slot].vm = 0;
+        return;
+    }
     if (--vm->refs > 0) {
         tasks[slot].vm = 0;
         return;
@@ -4565,19 +4525,30 @@ static void task_free_frames(int slot) {
 static void task_abort_slot(int slot) {
     if (slot <= 0 || slot >= task_cap)
         return;
-    task_free_frames(slot);
-    tasks[slot].state = TASK_FREE;
+    /* The slot may be a fully created TASK_READY child whose argv build just
+     * failed.  Make it non-runnable *before* task_free_frames(), which can
+     * sleep in kernel_ata_lock: the scheduler must never pick a half-built
+     * child.  DONE + reap_pending==0 + parent_pid==0 is invisible to the
+     * scheduler, the reaper, wait and the kill scanners. */
+    u32 flags = irq_save_flags();
+    tasks[slot].state = TASK_DONE;
     tasks[slot].reap_pending = 0;
-    tasks[slot].frames_freed = 0;
+    tasks[slot].parent_pid = 0;
+    irq_restore_flags(flags);
+    task_free_frames(slot);
     tasks[slot].stop_prev_state = 0;
     tasks[slot].joinable = 0;
     tasks[slot].join_taken = 0;
     tasks[slot].join_tid = 0;
-    tasks[slot].parent_pid = 0;
     tasks[slot].waiting_pid = WAIT_NONE;
     tasks[slot].wait_status = 0;
     if (tasks[slot].vm)
         vm_put_slot(slot);
+    /* FREE only after vm_put_slot cleared the vm pointer: task_alloc_slot
+     * must never see a FREE slot with vm != 0. */
+    tasks[slot].state = TASK_FREE;
+    tasks[slot].reap_pending = 0;
+    tasks[slot].frames_freed = 0;
 }
 
 /* A DONE task may leave its slot for parent wait / join.  These two helpers
@@ -4620,11 +4591,13 @@ static void task_reap_done(void) {
             task_free_frames(t);
         if (tasks[t].state != TASK_DONE || !tasks[t].frames_freed || tasks[t].freeing)
             continue;
+        u32 retire_flags = irq_save_flags();
         tasks[t].reap_pending = 0;
         if (task_can_retire(t))
             task_retire_slot(t);
         else
             task_drop_vm(t);
+        irq_restore_flags(retire_flags);
     }
 }
 
@@ -5743,8 +5716,13 @@ static int task_wait_block(u32 want_pid, int nohang, u32 frame) {
 static void adopt_children(int slot) {
     u32 pid = tasks[slot].pid;
     for (int t = 1; t < task_cap; t++) {
-        if (tasks[t].state != TASK_FREE && tasks[t].parent_pid == pid)
+        if (tasks[t].state != TASK_FREE && tasks[t].parent_pid == pid) {
             tasks[t].parent_pid = 0;
+            /* A DONE child that was already reaped has reap_pending==0, so
+             * the reaper will not look at it again: retire it here. */
+            if (task_can_retire(t))
+                task_retire_slot(t);
+        }
     }
 }
 
