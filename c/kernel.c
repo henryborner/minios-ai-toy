@@ -2356,10 +2356,8 @@ _Static_assert(UMPZ_STAGE_PHYS == BIG_CODE_STAGE,
  * one task per vmspace (refs==1); user threads (stage B) will share it.
  * The fields are the ones that used to live in struct task: code/heap/stack
  * mappings, the PAE page directory and the shared read-only image slot. */
-#define VM_MAX 64
 struct vmspace {
     u16 refs;
-    u8 used;
     u8 shared_ro;
     u64 *pd;
     u32 pd_phys;
@@ -2375,7 +2373,6 @@ struct vmspace {
     u32 heap_pages;
     u32 pid;
 };
-static struct vmspace vm_pool[VM_MAX];
 static struct vmspace vm0;      /* static fake vm for task 0 (kernel task) */
 
 struct task {
@@ -3681,17 +3678,15 @@ static int task_fill_pd(int slot) {
 static int vm_alloc(int slot) {
     if (slot <= 0 || slot >= task_cap || tasks[slot].vm)
         return 0;
-    for (int i = 0; i < VM_MAX; i++) {
-        struct vmspace *v = &vm_pool[i];
-        if (!v->used) {
-            memset(v, 0, sizeof(*v));
-            v->used = 1;
-            v->refs = 1;
-            tasks[slot].vm = v;
-            return 1;
-        }
-    }
-    return 0;
+    /* One zeroed kernel page holds the vmspace.  Allocation is bounded only
+     * by the free-frame pool (the object is returned in vm_put_slot when the
+     * last reference goes away); there is no fixed number of address spaces. */
+    struct vmspace *v = (struct vmspace *)kernel_alloc_pages_zero(1);
+    if (!v)
+        return 0;
+    v->refs = 1;
+    tasks[slot].vm = v;
+    return 1;
 }
 
 /* Drop this slot's reference to its address space.  When the last reference
@@ -3756,8 +3751,8 @@ static void vm_put_slot(int slot) {
     vm->shared_ro = 0;
     vm->refs = 0;
     vm->pid = 0;
-    vm->used = 0;
     tasks[slot].vm = 0;
+    kernel_free_pages_ptr(vm, 1);   /* the vmspace object itself */
 }
 
 static void vbe_init(void) {
@@ -4329,7 +4324,6 @@ static void start_tasks(int first) {
 static void sched_init_task0(void) {
     task_tables_init();
     memset(&vm0, 0, sizeof(vm0));
-    vm0.used = 1;
     vm0.refs = 1;
     tasks[0].vm = &vm0;
     tasks[0].state = TASK_RUNNING;

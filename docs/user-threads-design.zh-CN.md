@@ -168,10 +168,8 @@ swtch(&tasks[prev].kesp, tasks[next].kesp);
 ### 4.1 `struct vmspace`（引用计数；到 0 才释放）
 
 ```c
-#define VM_MAX 64              /* 静态池；进程/线程组上限（满了 CREATE/leader 创建失败） */
 struct vmspace {
     u16 refs;                  /* 仍指向它的 task 槽数（live + blocked + DONE 僵尸） */
-    u8  used;
     u8  shared_ro;             /* shared_ro_slots 下标+1（原 task.shared_ro 搬来） */
     u64 *pd;                   /* PAE PD（2 个低内存页：PD + PDPT） */
     u32 pd_phys;
@@ -186,6 +184,12 @@ struct vmspace {
     u32 pid;                   /* 组号 = leader tid */
 };
 ```
+
+`vmspace` 不是固定池：`vm_alloc()` 用 `kernel_alloc_pages_zero(1)` 从内核页分配器动态取 **1 页**
+（零初始化）当对象，`vm_put_slot()` 在最后一个引用归零、释放完内部资源后再用
+`kernel_free_pages_ptr(vm, 1)` 还掉这一页。**地址空间数量只受可用内存限制**，没有 64 个的固定上限。
+（初版设计曾用 `#define VM_MAX 64` 的静态 `vm_pool`，评审后我认为可以接受；用户指出"应该按内存而定"
+后已改成动态分配。每活一个地址空间多 1 页内核簿记开销。）
 
 **从 `struct task` 搬走**（不再留在 task）：
 `cr3, pd, pd_phys, code_phys, stack_phys, stack_va, heap_phys, code_pages, code_ro_pages,
@@ -213,7 +217,7 @@ u32 join_tid;            /* 作为 joiner 时正在等的目标 tid（0=没有�
 - 释放 code 页 / `shared_ro_slots[...].refs--`（全部引用一次做，不再按线程）；
 - 释放 leader 主栈、heap；
 - 遍历用户页表释放 PTE 页/物理页（`user_free_tables` 等价逻辑）、释放 `pd` 的两页；
-- `vm->used=0`。
+- 释放 vmspace 对象自己占的那 1 页（`kernel_free_pages_ptr(vm,1)`；task0 的静态 `vm0` 不释放）。
 > **worker 的栈是用户提供的**（静态数组/heap 内存），不是单独的内核映射，vm_free 不单独释放它。
 
 `task0`（内核假任务）不是用户线程：给它一个静态 `static struct vmspace vm0`（`pd = sched_safe_pd0`、
@@ -253,7 +257,7 @@ static void task_retire_slot(int t) {
   `task_drop_vm(t)`：在 IF=0 下 `vm=tasks[t].vm; tasks[t].vm=0; vm_put(vm)`。它只留下 DONE 槽 +
   `exit_code` 给父进程 wait（wait 不需要 vm）。`task_retire_slot` 对 `vm==0` 安全（跳过 vm_put）。
   **worker 僵尸不能 drop**（join 要验证 `tasks[tid].vm == caller.vm`、abandon 要找到它）。
-  `task_drop_vm` 让"父没 wait 的子进程"照旧在 frame 回收时释放 20 MB 映像/heap，不会把 VM_MAX 槽占满。
+  `task_drop_vm` 让"父没 wait 的子进程"照旧在 frame 回收时释放 20 MB 映像/heap。
 - **`task_can_retire(t)` 谓词集中式**（reaper、kill、wait、wake_parent、join 共用）：
 
 ```c
@@ -705,7 +709,7 @@ vm 活到最后一个槽退休，所以不会 UAF。
 4. **`SYS_THREAD=47` + op 在 EBX + req 结构体指针** 的 ABI 形式；op 4 预留。
 5. **join 不能 join leader**（leader 用 wait）；leader 退出会放弃所有未 join 的 worker 状态。
 6. **运行库线程安全不在 v1**——线程函数只用 `minios_*`/原子/自定义同步。
-7. `VM_MAX=64`、`VM_MAX_THREADS=32` 是否合适；满时返回 -1/ENOMEM。
+7. `VM_MAX_THREADS=32` 是否合适；满时返回 -1/ENOMEM。（地址空间已改为按内存动态分配，没有 64 的固定池。）
 8. 是否要增加 `SYS_THREAD_EXIT_GROUP` 显式 op（当前"leader 退出=组退出"就够了）。
 9. 现有 ui-runtime-v2 文档设想的 `SYS_SYNC` 仍未实现：是否在 E 阶段加入 futex 式等待。
 10. STOP/CONT/信号组语义、强杀持锁线程的安全点：v1 已知限制，后续再设计。
@@ -773,9 +777,10 @@ leader 被拒的安全路径成立。
 - `struct vmspace` 接管了 `cr3 / pd / pd_phys / code_phys / stack_phys / stack_va / heap_phys /
   code_pages / code_ro_pages / stack_pages / heap_pages / shared_ro`；`struct task` 增加
   `struct vmspace *vm`、`u8 joinable/join_taken`、`u32 join_tid`（本阶段全 0）。
-  `#define VM_MAX 64` 的静态 `vm_pool[VM_MAX]`；task0 用静态 `vm0`（`sched_init_task0` 里设好
-  `pd/cr3`）。**VM_MAX=64 是本阶段唯一的新上限**：同时存在的任务/进程超过 64 时创建失败
-  （以前由内存上限决定）。
+  task0 用静态 `vm0`（`sched_init_task0` 里设好 `pd/cr3`）。`vmspace` 对象由
+  `vm_alloc` 用 `kernel_alloc_pages_zero(1)` 动态取 1 页（初版曾用 `VM_MAX=64` 静态
+  `vm_pool`，已按用户反馈移除）：**地址空间数量只受可用内存限制**，每个活地址空间多 1 页
+  内核簿记开销，`vm_put_slot` 释放完地址空间资源后用 `kernel_free_pages_ptr(vm,1)` 还掉。
 - 约 107 处 `tasks[...].<内存字段>` 改为经 `tasks[...].vm->` 访问。页表 helper **仍以 slot 为
   参数**（内部通过 `tasks[slot].vm` 取 vm）：阶段 A 每个 vm 只有一个 task，语义不变；阶段 B
   传入的 slot 若属于线程也解析到同一个 vm。
