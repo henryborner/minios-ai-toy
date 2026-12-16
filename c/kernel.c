@@ -2352,17 +2352,18 @@ _Static_assert(UMPZ_STAGE_PHYS == BIG_CODE_STAGE,
  * through pipe_dup_r/w; see the pipe section for the full rules. */
 #define NPIPES 4
 
-struct task {
-    u32 esp;
-    u32 kesp;
-    u32 *tf;
-    u32 cr3;
+/* Address space shared by the threads of one process.  Stage A has exactly
+ * one task per vmspace (refs==1); user threads (stage B) will share it.
+ * The fields are the ones that used to live in struct task: code/heap/stack
+ * mappings, the PAE page directory and the shared read-only image slot. */
+#define VM_MAX 64
+struct vmspace {
+    u16 refs;
+    u8 used;
+    u8 shared_ro;
     u64 *pd;
     u32 pd_phys;
-    u8 *kstack;
-    u16 kstack_pages;
-    struct fd_entry *fds;
-    u32 kstack_top;
+    u32 cr3;
     u32 code_phys;
     u32 stack_phys;
     u32 stack_va;
@@ -2370,8 +2371,25 @@ struct task {
     u16 code_pages;
     u16 code_ro_pages;
     u16 stack_pages;
+    u16 pad0;
     u32 heap_pages;
-    u8 shared_ro;
+    u32 pid;
+};
+static struct vmspace vm_pool[VM_MAX];
+static struct vmspace vm0;      /* static fake vm for task 0 (kernel task) */
+
+struct task {
+    u32 esp;
+    u32 kesp;
+    u32 *tf;
+    struct vmspace *vm;
+    u8 *kstack;
+    u16 kstack_pages;
+    struct fd_entry *fds;
+    u32 kstack_top;
+    u8 joinable;
+    u8 join_taken;
+    u32 join_tid;
     u8  state;
     char name[16];
     u32 pid;
@@ -3459,36 +3477,36 @@ static u64 user_unmap_page(int slot, u32 va);
 static void user_maybe_free_table(int slot, u32 va);
 
 static void task_free_heap(int slot) {
-    for (u32 i = 0; i < tasks[slot].heap_pages; i++) {
+    for (u32 i = 0; i < tasks[slot].vm->heap_pages; i++) {
         u32 va = HEAP_VIRT_BASE + i * 0x1000u;
         u64 phys = user_unmap_page(slot, va);
         if (phys)
             frame_free_pages64(phys, 1);
         user_maybe_free_table(slot, va);
     }
-    tasks[slot].heap_pages = 0;
-    tasks[slot].heap_phys = 0;
+    tasks[slot].vm->heap_pages = 0;
+    tasks[slot].vm->heap_phys = 0;
 }
 
 static void __attribute__((unused)) task_clear_all(void) {
     for (int t = 0; t < task_cap; t++) {
         if (tasks[t].state != TASK_FREE) {
-            if (tasks[t].code_phys)
-                frame_free_pages(tasks[t].code_phys, tasks[t].code_pages);
-            if (tasks[t].stack_phys)
-                frame_free_pages(tasks[t].stack_phys, tasks[t].stack_pages);
+            if (tasks[t].vm->code_phys)
+                frame_free_pages(tasks[t].vm->code_phys, tasks[t].vm->code_pages);
+            if (tasks[t].vm->stack_phys)
+                frame_free_pages(tasks[t].vm->stack_phys, tasks[t].vm->stack_pages);
             task_free_heap(t);
         }
         tasks[t].state = TASK_FREE;
         tasks[t].reap_pending = 0;
         tasks[t].frames_freed = 0;
         tasks[t].stop_prev_state = 0;
-        tasks[t].code_phys = 0;
-        tasks[t].stack_phys = 0;
-        tasks[t].heap_phys = 0;
-        tasks[t].code_pages = 0;
-        tasks[t].stack_pages = 0;
-        tasks[t].heap_pages = 0;
+        tasks[t].vm->code_phys = 0;
+        tasks[t].vm->stack_phys = 0;
+        tasks[t].vm->heap_phys = 0;
+        tasks[t].vm->code_pages = 0;
+        tasks[t].vm->stack_pages = 0;
+        tasks[t].vm->heap_pages = 0;
         tasks[t].name[0] = 0;
         tasks[t].pid = 0;
         tasks[t].parent_pid = 0;
@@ -3507,7 +3525,7 @@ static void __attribute__((unused)) task_clear_all(void) {
         tasks[t].wait_mutex = 0;
         tasks[t].kesp = 0;
         tasks[t].tf = 0;
-        tasks[t].shared_ro = 0;
+        tasks[t].vm->shared_ro = 0;
         if (tasks[t].fds)
             for (int f = 0; f < MAX_FDS; f++)
                 tasks[t].fds[f].used = 0;
@@ -3544,9 +3562,7 @@ static void task_tables_init(void) {
 static int task_alloc_slot(void) {
     task_tables_init();
     for (int t = 1; t < task_cap; t++)
-        if (tasks[t].state == TASK_FREE ||
-            (tasks[t].state == TASK_DONE && !tasks[t].reap_pending &&
-             !tasks[t].freeing && tasks[t].frames_freed)) {
+        if (tasks[t].state == TASK_FREE) {
             tasks[t].canvas_handle = 0;
             return t;
         }
@@ -3559,10 +3575,10 @@ static inline void brk_invlpg(u32 va);
 
 static u64 *user_pte_ptr(int slot, u32 va) {
     u32 pde = va >> 21;
-    if (slot < 0 || slot >= task_cap || !tasks[slot].pd ||
+    if (slot < 0 || slot >= task_cap || !tasks[slot].vm || !tasks[slot].vm->pd ||
         pde < USER_PAE_PDE_START || pde > USER_PAE_PDE_END)
         return 0;
-    u64 pde_val = tasks[slot].pd[pde];
+    u64 pde_val = tasks[slot].vm->pd[pde];
     if (!(pde_val & 1ULL))
         return 0;
     u64 *pt = (u64 *)direct_ptr((u32)(pde_val & PAE_ADDR_MASK));
@@ -3600,16 +3616,16 @@ static int user_write_u32(int slot, u32 va, u32 val) {
 
 static int user_ensure_table(int slot, u32 va) {
     u32 pde = va >> 21;
-    if (slot < 0 || slot >= task_cap || !tasks[slot].pd ||
+    if (slot < 0 || slot >= task_cap || !tasks[slot].vm || !tasks[slot].vm->pd ||
         pde < USER_PAE_PDE_START || pde > USER_PAE_PDE_END)
         return 0;
-    if (tasks[slot].pd[pde] & 1ULL)
+    if (tasks[slot].vm->pd[pde] & 1ULL)
         return 1;
     u32 phys = frame_alloc_pages(1);
     if (!phys)
         return 0;
     frame_zero(phys, 1);
-    tasks[slot].pd[pde] = (u64)phys | 0x007ULL;
+    tasks[slot].vm->pd[pde] = (u64)phys | 0x007ULL;
     return 1;
 }
 
@@ -3641,10 +3657,10 @@ static u64 user_unmap_page(int slot, u32 va) {
 
 static void user_maybe_free_table(int slot, u32 va) {
     u32 pde = va >> 21;
-    if (slot < 0 || slot >= task_cap || !tasks[slot].pd ||
+    if (slot < 0 || slot >= task_cap || !tasks[slot].vm || !tasks[slot].vm->pd ||
         pde < USER_PAE_PDE_START || pde > USER_PAE_PDE_END)
         return;
-    u64 pde_val = tasks[slot].pd[pde];
+    u64 pde_val = tasks[slot].vm->pd[pde];
     if (!(pde_val & 1ULL))
         return;
     u32 phys = (u32)(pde_val & PAE_ADDR_MASK);
@@ -3652,7 +3668,7 @@ static void user_maybe_free_table(int slot, u32 va) {
     for (int i = 0; i < 512; i++)
         if (pt[i] & 1ULL)
             return;
-    tasks[slot].pd[pde] = 0;
+    tasks[slot].vm->pd[pde] = 0;
     if (slot == current_task)
         brk_invlpg(va & 0xFFE00000u);
     if (phys)
@@ -3669,13 +3685,13 @@ static void free_user_range(int slot, u32 va, u32 pages) {
 }
 
 static void user_free_tables(int slot) {
-    if (!tasks[slot].pd)
+    if (!tasks[slot].vm || !tasks[slot].vm->pd)
         return;
     for (u32 pde = USER_PAE_PDE_START; pde <= USER_PAE_PDE_END; pde++) {
-        u64 pde_val = tasks[slot].pd[pde];
+        u64 pde_val = tasks[slot].vm->pd[pde];
         if (pde_val & 1ULL) {
             u32 phys = (u32)(pde_val & PAE_ADDR_MASK);
-            tasks[slot].pd[pde] = 0;
+            tasks[slot].vm->pd[pde] = 0;
             if (slot == current_task)
                 brk_invlpg(pde << 21);
             frame_free_pages(phys, 1);
@@ -3689,16 +3705,99 @@ static int task_fill_pd(int slot) {
     if (!pd_phys)
         return 0;
     frame_zero(pd_phys, 2);
-    tasks[slot].pd = (u64 *)direct_ptr(pd_phys);
-    tasks[slot].pd_phys = pd_phys;
-    tasks[slot].pd[0] = (u64)(u32)task_kernel_pt[0] | 0x003ULL;
-    tasks[slot].pd[1] = (u64)(u32)task_kernel_pt[1] | 0x003ULL;
+    tasks[slot].vm->pd = (u64 *)direct_ptr(pd_phys);
+    tasks[slot].vm->pd_phys = pd_phys;
+    tasks[slot].vm->pd[0] = (u64)(u32)task_kernel_pt[0] | 0x003ULL;
+    tasks[slot].vm->pd[1] = (u64)(u32)task_kernel_pt[1] | 0x003ULL;
     u64 *pdpt = (u64 *)direct_ptr(pd_phys + 0x1000u);
     pdpt[0] = (u64)pd_phys | 0x001ULL;
     pdpt[1] = (u64)(u32)kern_pd1 | 0x001ULL;
     pdpt[2] = (u64)(u32)kern_pd2 | 0x001ULL;
     pdpt[3] = (u64)(u32)kern_pd3 | 0x001ULL;
     return 1;
+}
+
+/* Stage A: address-space objects.  vm_alloc is called by the two low-level
+ * task creators (task_create / task_create_big_ex) right after a slot has
+ * been allocated.  The vmspace owns every page-table/code/stack/heap field
+ * that used to live in struct task; the task holds one reference until its
+ * slot is retired (or a failed creation aborts the slot). */
+static int vm_alloc(int slot) {
+    if (slot <= 0 || slot >= task_cap || tasks[slot].vm)
+        return 0;
+    for (int i = 0; i < VM_MAX; i++) {
+        struct vmspace *v = &vm_pool[i];
+        if (!v->used) {
+            memset(v, 0, sizeof(*v));
+            v->used = 1;
+            v->refs = 1;
+            tasks[slot].vm = v;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Drop this slot's reference to its address space.  When the last reference
+ * goes away all address-space resources are freed.  The slot must still point
+ * at vm while the freeing runs: the page-table helpers resolve the page
+ * directory through tasks[slot].vm.  The pointer is cleared before return.
+ * Callers must not be preemptible. */
+static void vm_put_slot(int slot) {
+    struct vmspace *vm = tasks[slot].vm;
+    if (!vm)
+        return;
+    if (--vm->refs > 0) {
+        tasks[slot].vm = 0;
+        return;
+    }
+    if (vm->shared_ro >= 1 && vm->shared_ro <= SHARED_RO_SLOTS) {
+        struct shared_ro_slot *sh = &shared_ro_slots[vm->shared_ro - 1];
+        if (sh->refs)
+            sh->refs--;
+        if (!sh->refs && sh->phys) {
+            frame_free_pages(sh->phys, sh->pages);
+            sh->phys = 0;
+            sh->pages = 0;
+            sh->image = 0;
+            sh->name[0] = 0;
+        }
+        vm->shared_ro = 0;
+    }
+    if (vm->code_phys)
+        frame_free_pages(vm->code_phys, vm->code_pages);
+    else if (vm->code_pages) {
+        /* Large task: image/BSS pages are individually allocated, so walk
+         * the private tail.  Shared RO pages are owned by shared_ro_slots. */
+        for (u16 i = vm->code_ro_pages; i < vm->code_pages; i++) {
+            u32 va = BIG_USER_CODE + (u32)i * 0x1000u;
+            u64 p = user_unmap_page(slot, va);
+            if (p)
+                frame_free_pages64(p, 1);
+            user_maybe_free_table(slot, va);
+        }
+    }
+    if (vm->stack_va)
+        free_user_range(slot, vm->stack_va, vm->stack_pages);
+    task_free_heap(slot);
+    user_free_tables(slot);
+    if (vm->pd)
+        kernel_free_pages_ptr(vm->pd, 2);
+    vm->pd = 0;
+    vm->pd_phys = 0;
+    vm->cr3 = 0;
+    vm->code_phys = 0;
+    vm->stack_phys = 0;
+    vm->heap_phys = 0;
+    vm->code_pages = 0;
+    vm->code_ro_pages = 0;
+    vm->stack_pages = 0;
+    vm->heap_pages = 0;
+    vm->shared_ro = 0;
+    vm->refs = 0;
+    vm->pid = 0;
+    vm->used = 0;
+    tasks[slot].vm = 0;
 }
 
 static void vbe_init(void) {
@@ -3782,6 +3881,7 @@ static void vbe_init(void) {
 }
 
 static void task_free_frames(int slot);
+static void task_abort_slot(int slot);
 static void pipe_release_task(int slot);
 
 static void task_init_kernel_context(int slot, u32 *frame) {
@@ -3840,13 +3940,14 @@ static int task_create(const char *name, const u8 *src, const u8 *end) {
     u32 len = (u32)(end - src);
     if (len == 0 || len > 4096)
         return -1;
+    if (!vm_alloc(slot))
+        return -1;
     u32 code = frame_alloc_pages(1);
     u32 stack = frame_alloc_pages(1);
     if (!code || !stack || !task_alloc_runtime(slot, 1)) {
         if (code) frame_free_pages(code, 1);
         if (stack) frame_free_pages(stack, 1);
-        task_free_frames(slot);
-        tasks[slot].state = TASK_FREE;
+        task_abort_slot(slot);
         return -1;
     }
 
@@ -3859,14 +3960,13 @@ static int task_create(const char *name, const u8 *src, const u8 *end) {
     for (u32 i = 0; i < len; i++)
         codev[i] = src[i];
 
-    tasks[slot].stack_va = 0x00401000u;
-    tasks[slot].stack_pages = 1;
+    tasks[slot].vm->stack_va = 0x00401000u;
+    tasks[slot].vm->stack_pages = 1;
     if (!user_map_page(slot, 0x00400000u, code, 0x007) ||
         !user_map_page(slot, 0x00401000u, stack, 0x007)) {
         frame_free_pages(code, 1);
         frame_free_pages(stack, 1);
-        task_free_frames(slot);
-        tasks[slot].state = TASK_FREE;
+        task_abort_slot(slot);
         return -1;
     }
 
@@ -3882,19 +3982,23 @@ static int task_create(const char *name, const u8 *src, const u8 *end) {
 
     task_init_kernel_context(slot, frame);
     tasks[slot].kstack_top = top;
-    tasks[slot].cr3 = tasks[slot].pd_phys + 0x1000u;
-    tasks[slot].code_phys = code;
-    tasks[slot].stack_phys = 0;
-    tasks[slot].heap_phys = 0;
-    tasks[slot].code_pages = 1;
-    tasks[slot].stack_pages = 1;
-    tasks[slot].heap_pages = 0;
-    tasks[slot].shared_ro = 0;
+    tasks[slot].vm->cr3 = tasks[slot].vm->pd_phys + 0x1000u;
+    tasks[slot].vm->code_phys = code;
+    tasks[slot].vm->stack_phys = 0;
+    tasks[slot].vm->heap_phys = 0;
+    tasks[slot].vm->code_pages = 1;
+    tasks[slot].vm->stack_pages = 1;
+    tasks[slot].vm->heap_pages = 0;
+    tasks[slot].vm->shared_ro = 0;
     tasks[slot].state = TASK_READY;
     tasks[slot].reap_pending = 0;
     tasks[slot].frames_freed = 0;
+    tasks[slot].joinable = 0;
+    tasks[slot].join_taken = 0;
+    tasks[slot].join_tid = 0;
     tasks[slot].stop_prev_state = 0;
     tasks[slot].pid = next_pid++;
+    tasks[slot].vm->pid = tasks[slot].pid;
     tasks[slot].parent_pid = 0;
     tasks[slot].waiting_pid = WAIT_NONE;
     tasks[slot].wait_status = 0;
@@ -3986,21 +4090,29 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
     int slot = task_alloc_slot();
     if (slot < 0)
         return -1;
-    tasks[slot].code_phys = 0;
-    tasks[slot].code_pages = 0;
-    tasks[slot].code_ro_pages = 0;
-    if (image > BIG_IMAGE_MAX || bss > BIG_IMAGE_MAX - image || !src)
+    if (!vm_alloc(slot))
         return -1;
+    tasks[slot].vm->code_phys = 0;
+    tasks[slot].vm->code_pages = 0;
+    tasks[slot].vm->code_ro_pages = 0;
+    if (image > BIG_IMAGE_MAX || bss > BIG_IMAGE_MAX - image || !src) {
+        task_abort_slot(slot);
+        return -1;
+    }
 
     u32 image_pages = (image + 4095u) / 4096u;
     u32 code_pages = (image + bss + 4095u) / 4096u;
-    if (code_pages == 0 || code_pages > BIG_IMAGE_MAX / 4096u)
+    if (code_pages == 0 || code_pages > BIG_IMAGE_MAX / 4096u) {
+        task_abort_slot(slot);
         return -1;
+    }
     u32 ro_pages = 0;
     if (ro_size > 0 && ro_size <= image)
         ro_pages = (ro_size + 4095u) / 4096u;
-    if (ro_pages > image_pages)
+    if (ro_pages > image_pages) {
+        task_abort_slot(slot);
         return -1;
+    }
     /* Shared RO is a physical contiguous copy; keep it for small modules only.
      * A multi-megabyte Xash image is loaded page-by-page instead, so it never
      * depends on a large contiguous low-memory block. */
@@ -4058,14 +4170,13 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
     }
 
     if (!task_alloc_runtime(slot, 2)) {
-        task_free_frames(slot);
-        tasks[slot].state = TASK_FREE;
+        task_abort_slot(slot);
         return -1;
     }
-    tasks[slot].heap_pages = 0;
-    tasks[slot].stack_va = BIG_USER_STACK;
-    tasks[slot].stack_pages = 0;
-    tasks[slot].stack_phys = 0;
+    tasks[slot].vm->heap_pages = 0;
+    tasks[slot].vm->stack_va = BIG_USER_STACK;
+    tasks[slot].vm->stack_pages = 0;
+    tasks[slot].vm->stack_phys = 0;
 
     if (use_shared && shared_ro_slots[sro].phys == 0) {
         u32 sp = frame_alloc_pages(ro_pages);
@@ -4118,10 +4229,10 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
         if (!sp)
             goto map_fail;
         frame_zero64(sp, 1);
-        tasks[slot].stack_pages = i + 1;
+        tasks[slot].vm->stack_pages = i + 1;
         if (!user_map_page(slot, BIG_USER_STACK + i * 0x1000u, sp, 0x007)) {
             frame_free_pages64(sp, 1);
-            tasks[slot].stack_pages = i;
+            tasks[slot].vm->stack_pages = i;
             goto map_fail;
         }
     }
@@ -4130,10 +4241,10 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
         if (!hp)
             goto map_fail;
         frame_zero64(hp, 1);
-        tasks[slot].heap_pages = i + 1;
+        tasks[slot].vm->heap_pages = i + 1;
         if (!user_map_page(slot, BIG_USER_HEAP + i * 0x1000u, hp, 0x007)) {
             frame_free_pages64(hp, 1);
-            tasks[slot].heap_pages = i;
+            tasks[slot].vm->heap_pages = i;
             goto map_fail;
         }
     }
@@ -4154,24 +4265,28 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
 
     task_init_kernel_context(slot, frame);
     tasks[slot].kstack_top = top;
-    tasks[slot].cr3 = tasks[slot].pd_phys + 0x1000u;
-    tasks[slot].code_phys = 0;
-    tasks[slot].stack_phys = 0;
-    tasks[slot].heap_phys = 0;
-    tasks[slot].code_pages = (u16)code_pages;
-    tasks[slot].code_ro_pages = (u16)ro_pages;
-    tasks[slot].stack_pages = BIG_STACK_PAGES;
-    tasks[slot].heap_pages = BIG_HEAP_PAGES;
-    tasks[slot].shared_ro = (use_shared && ro_pages > 0 && sro >= 0)
+    tasks[slot].vm->cr3 = tasks[slot].vm->pd_phys + 0x1000u;
+    tasks[slot].vm->code_phys = 0;
+    tasks[slot].vm->stack_phys = 0;
+    tasks[slot].vm->heap_phys = 0;
+    tasks[slot].vm->code_pages = (u16)code_pages;
+    tasks[slot].vm->code_ro_pages = (u16)ro_pages;
+    tasks[slot].vm->stack_pages = BIG_STACK_PAGES;
+    tasks[slot].vm->heap_pages = BIG_HEAP_PAGES;
+    tasks[slot].vm->shared_ro = (use_shared && ro_pages > 0 && sro >= 0)
                                 ? (u8)(sro + 1)
                                 : 0;
-    if (tasks[slot].shared_ro)
+    if (tasks[slot].vm->shared_ro)
         shared_ro_slots[sro].refs++;
     tasks[slot].state = TASK_READY;
     tasks[slot].reap_pending = 0;
     tasks[slot].frames_freed = 0;
+    tasks[slot].joinable = 0;
+    tasks[slot].join_taken = 0;
+    tasks[slot].join_tid = 0;
     tasks[slot].stop_prev_state = 0;
     tasks[slot].pid = next_pid++;
+    tasks[slot].vm->pid = tasks[slot].pid;
     tasks[slot].parent_pid = 0;
     tasks[slot].waiting_pid = WAIT_NONE;
     tasks[slot].wait_status = 0;
@@ -4215,7 +4330,6 @@ map_fail:
             frame_free_pages64(p, 1);
         user_maybe_free_table(slot, va);
     }
-    task_free_frames(slot);
     if (use_shared && sro >= 0 && shared_ro_slots[sro].phys &&
         shared_ro_slots[sro].refs == 0) {
         frame_free_pages(shared_ro_slots[sro].phys,
@@ -4225,7 +4339,7 @@ map_fail:
         shared_ro_slots[sro].image = 0;
         shared_ro_slots[sro].name[0] = 0;
     }
-    tasks[slot].state = TASK_FREE;
+    task_abort_slot(slot);
     return -1;
 }
 
@@ -4254,10 +4368,14 @@ static void start_tasks(int first) {
 
 static void sched_init_task0(void) {
     task_tables_init();
+    memset(&vm0, 0, sizeof(vm0));
+    vm0.used = 1;
+    vm0.refs = 1;
+    tasks[0].vm = &vm0;
     tasks[0].state = TASK_RUNNING;
     task_set_name(0, "kernel");
-    tasks[0].cr3 = (u32)sched_safe_pdpt;
-    tasks[0].pd = sched_safe_pd0;
+    tasks[0].vm->cr3 = (u32)sched_safe_pdpt;
+    tasks[0].vm->pd = sched_safe_pd0;
     tasks[0].kstack = task0_kstack;
     tasks[0].kstack_pages = 2;
     tasks[0].kstack_top = (u32)task0_kstack + sizeof(task0_kstack);
@@ -4310,7 +4428,7 @@ static void sched_switch(int next) {
     } else {
         __asm__ __volatile__("frstor %0" : : "m"(tasks[next].fpu));
         tss.esp0 = tasks[next].kstack_top;
-        set_cr3(tasks[next].cr3);
+        set_cr3(tasks[next].vm->cr3);
     }
     current_task = next;
     tasks[next].state = TASK_RUNNING;
@@ -4386,7 +4504,7 @@ static void __attribute__((unused)) switch_task(int next) {
     tasks[next].state = TASK_RUNNING;
     quantum_ticks = 0;
     tss.esp0 = tasks[next].kstack_top;
-    set_cr3(tasks[next].cr3);
+    set_cr3(tasks[next].vm->cr3);
     switch_to(tasks[next].esp);
     for (;;) {}
 }
@@ -4420,61 +4538,78 @@ static void task_free_frames(int slot) {
         kernel_ata_unlock();
     }
     pipe_release_task(slot);
-    if (tasks[slot].shared_ro >= 1 &&
-        tasks[slot].shared_ro <= SHARED_RO_SLOTS) {
-        struct shared_ro_slot *sh = &shared_ro_slots[tasks[slot].shared_ro - 1];
-        if (sh->refs)
-            sh->refs--;
-        if (!sh->refs && sh->phys) {
-            frame_free_pages(sh->phys, sh->pages);
-            sh->phys = 0;
-            sh->pages = 0;
-            sh->image = 0;
-            sh->name[0] = 0;
-        }
-        tasks[slot].shared_ro = 0;
-    }
-    if (tasks[slot].code_phys)
-        frame_free_pages(tasks[slot].code_phys, tasks[slot].code_pages);
-    else if (tasks[slot].code_pages) {
-        /* Large task: image/BSS pages are individually allocated, so walk
-         * the private tail.  Shared RO pages are owned by shared_ro_slots. */
-        for (u16 i = tasks[slot].code_ro_pages; i < tasks[slot].code_pages; i++) {
-            u32 va = BIG_USER_CODE + (u32)i * 0x1000u;
-            u64 p = user_unmap_page(slot, va);
-            if (p)
-                frame_free_pages64(p, 1);
-            user_maybe_free_table(slot, va);
-        }
-    }
-    if (tasks[slot].stack_va)
-        free_user_range(slot, tasks[slot].stack_va, tasks[slot].stack_pages);
-    task_free_heap(slot);
+    /* Everything address-space related (code/stack/heap pages, the shared RO
+     * slot, user page tables and the PD) is released by vm_put_slot() when the
+     * last task referring to the vmspace retires.  Frames freed here are the
+     * per-thread ones: kstack and the fd table page. */
     if (slot > 0) {
-        user_free_tables(slot);
-        if (tasks[slot].pd)
-            kernel_free_pages_ptr(tasks[slot].pd, 2);
         if (tasks[slot].kstack) {
             task_guard_pte(tasks[slot].kstack, 1);
             kernel_free_pages_ptr(tasks[slot].kstack, tasks[slot].kstack_pages);
         }
         if (tasks[slot].fds)
             kernel_free_pages_ptr(tasks[slot].fds, 1);
-        tasks[slot].pd = 0;
         tasks[slot].kstack = 0;
         tasks[slot].fds = 0;
         tasks[slot].kstack_pages = 0;
-        tasks[slot].pd_phys = 0;
     }
-    tasks[slot].code_phys = 0;
-    tasks[slot].stack_phys = 0;
-    tasks[slot].heap_phys = 0;
-    tasks[slot].code_pages = 0;
-    tasks[slot].stack_pages = 0;
     flags = irq_save_flags();
     tasks[slot].frames_freed = 1;
     tasks[slot].freeing = 0;
     irq_restore_flags(flags);
+}
+
+/* Abort a slot whose creation failed before it ever ran: free whatever
+ * per-thread resources were allocated and drop the vm reference.  Unlike
+ * task_retire_slot this does not require the DONE witness. */
+static void task_abort_slot(int slot) {
+    if (slot <= 0 || slot >= task_cap)
+        return;
+    task_free_frames(slot);
+    tasks[slot].state = TASK_FREE;
+    tasks[slot].reap_pending = 0;
+    tasks[slot].frames_freed = 0;
+    tasks[slot].stop_prev_state = 0;
+    tasks[slot].joinable = 0;
+    tasks[slot].join_taken = 0;
+    tasks[slot].join_tid = 0;
+    tasks[slot].parent_pid = 0;
+    tasks[slot].waiting_pid = WAIT_NONE;
+    tasks[slot].wait_status = 0;
+    if (tasks[slot].vm)
+        vm_put_slot(slot);
+}
+
+/* A DONE task may leave its slot for parent wait / join.  These two helpers
+ * define the one true retirement predicate and the one true FREE transition:
+ * the slot's vmspace reference is dropped only here. */
+static int task_can_retire(int t) {
+    return tasks[t].state == TASK_DONE && tasks[t].frames_freed &&
+           !tasks[t].freeing && tasks[t].parent_pid == 0 &&
+           !(tasks[t].joinable && !tasks[t].join_taken);
+}
+
+/* Un-waited leader zombies must not pin their whole address space (stage A
+ * keeps the pre-refactor behavior: the memory is released as soon as frames
+ * are reaped).  Worker threads (joinable) keep the vm until join. */
+static void task_drop_vm(int t) {
+    if (!tasks[t].vm || tasks[t].joinable)
+        return;
+    vm_put_slot(t);
+}
+
+/* The only place that turns a DONE task slot into TASK_FREE. */
+static void task_retire_slot(int t) {
+    if (tasks[t].state == TASK_FREE)
+        return;
+    tasks[t].state = TASK_FREE;
+    tasks[t].reap_pending = 0;
+    tasks[t].frames_freed = 0;
+    tasks[t].joinable = 0;
+    tasks[t].join_taken = 0;
+    tasks[t].join_tid = 0;
+    if (tasks[t].vm)
+        vm_put_slot(t);
 }
 
 static void task_reap_done(void) {
@@ -4483,12 +4618,13 @@ static void task_reap_done(void) {
             continue;
         if (!tasks[t].frames_freed)
             task_free_frames(t);
-        if (tasks[t].state == TASK_DONE && tasks[t].frames_freed &&
-            !tasks[t].freeing && tasks[t].parent_pid == 0) {
-            tasks[t].reap_pending = 0;
-            tasks[t].state = TASK_FREE;
-            tasks[t].frames_freed = 0;
-        }
+        if (tasks[t].state != TASK_DONE || !tasks[t].frames_freed || tasks[t].freeing)
+            continue;
+        tasks[t].reap_pending = 0;
+        if (task_can_retire(t))
+            task_retire_slot(t);
+        else
+            task_drop_vm(t);
     }
 }
 
@@ -4519,11 +4655,8 @@ static void wake_parent(int child_slot) {
         /* Exit status has been delivered to the blocked waiter: detach parent
          * so the child slot is reaped instead of leaking as a zombie. */
         tasks[child_slot].parent_pid = 0;
-        if (tasks[child_slot].frames_freed && !tasks[child_slot].freeing) {
-            tasks[child_slot].reap_pending = 0;
-            tasks[child_slot].state = TASK_FREE;
-            tasks[child_slot].frames_freed = 0;
-        }
+        if (task_can_retire(child_slot))
+            task_retire_slot(child_slot);
         if (tasks[parent].state == TASK_STOPPED)
             tasks[parent].stop_prev_state = TASK_READY;
         else
@@ -4990,8 +5123,8 @@ void task_ps(void) {
         else if (tasks[t].state == TASK_STOPPED) state = "STOP";
         p = ps_strw(p, state, 5);
         *p++ = ' '; *p++ = ' ';
-        p = ps_u32w(p, (u32)tasks[t].code_pages + tasks[t].stack_pages +
-                         tasks[t].heap_pages, 5);
+        p = ps_u32w(p, (u32)tasks[t].vm->code_pages + tasks[t].vm->stack_pages +
+                         tasks[t].vm->heap_pages, 5);
         *p++ = ' '; *p++ = ' ';
         p = ps_u32w(p, tasks[t].cpu_ticks, 5);
         *p++ = ' '; *p++ = ' ';
@@ -5015,7 +5148,7 @@ int kernel_task_snapshot(int index, u32 *pid, int *console, u32 *state,
         *pid = tasks[t].pid;
         *console = tasks[t].console_id + 1;
         *state = tasks[t].state;
-        *pages = tasks[t].code_pages + tasks[t].stack_pages + tasks[t].heap_pages;
+        *pages = tasks[t].vm->code_pages + tasks[t].vm->stack_pages + tasks[t].vm->heap_pages;
         for (int j = 0; j < 16; j++)
             name[j] = tasks[t].name[j];
         return 1;
@@ -5190,10 +5323,8 @@ int task_kill_pid(u32 pid) {
      * slots and a killed audio task left SB16 DMA running. */
     task_release_io_owners(tpid);
     task_free_frames(target);
-    if (tasks[target].parent_pid == 0) {
-        tasks[target].state = TASK_FREE;
-        tasks[target].reap_pending = 0;
-        tasks[target].frames_freed = 0;
+    if (task_can_retire(target)) {
+        task_retire_slot(target);
     } else {
         tasks[target].reap_pending = 1;
         wake_parent(target);
@@ -5436,8 +5567,8 @@ static int task_create_staged(const char *name, u32 size, int *out_big,
         big = 0;
         slot = task_create(base_name, base, base + size);
         if (slot >= 0) {
-            sb = tasks[slot].stack_va;
-            st = tasks[slot].stack_va + tasks[slot].stack_pages * 0x1000u;
+            sb = tasks[slot].vm->stack_va;
+            st = tasks[slot].vm->stack_va + tasks[slot].vm->stack_pages * 0x1000u;
         }
     } else {
         gui_sys_print("[disk] binary too large (need UMP1/MEX1).\n");
@@ -5503,7 +5634,7 @@ static int user_str_ok(u32 ptr, u32 max);
 /* Copy a user-space argv array onto a child's user stack. */
 static int build_user_args_on_stack(int slot, u32 argc, u32 uargv,
                                     u32 stack_base, u32 stack_top) {
-    if (argc > 32 || tasks[slot].stack_va == 0)
+    if (argc > 32 || tasks[slot].vm->stack_va == 0)
         return 0;
     u32 sp = stack_top;
     u32 ptrs[32];
@@ -5564,8 +5695,7 @@ static int task_spawn_args(const char *name, u32 argv, u32 argc) {
     tasks[child].console_id = tasks[current_task].console_id;
 
     if (!build_user_args_on_stack(child, argc, argv, stack_base, stack_top)) {
-        tasks[child].state = TASK_FREE;
-        task_free_frames(child);
+        task_abort_slot(child);
         return 0;
     }
     return (int)tasks[child].pid;
@@ -5591,9 +5721,9 @@ static int task_wait_block(u32 want_pid, int nohang, u32 frame) {
         u32 status = tasks[child].exit_code;
         if (!tasks[child].frames_freed)
             task_free_frames(child);
-        tasks[child].state = TASK_FREE;
-        tasks[child].reap_pending = 0;
-        tasks[child].frames_freed = 0;
+        tasks[child].parent_pid = 0;
+        if (task_can_retire(child))
+            task_retire_slot(child);
         SYS_RET(frame) = status;
         return 0;
     }
@@ -5761,7 +5891,7 @@ void run_task_demo(void) {
 
 static int build_args_on_stack(int slot, u32 argc, const char *const *argv,
                                u32 stack_base, u32 stack_top) {
-    if (argc > 32 || tasks[slot].stack_va == 0)
+    if (argc > 32 || tasks[slot].vm->stack_va == 0)
         return 0;
     u32 sp = stack_top;
     u32 ptrs[32];
@@ -5955,8 +6085,7 @@ int kernel_spawn_shell(int cid, int is_login) {
     if (is_login)
         argv[argc++] = "--login";
     if (!build_args_on_stack(slot, (u32)argc, argv, sb, st)) {
-        tasks[slot].state = TASK_FREE;
-        task_free_frames(slot);
+        task_abort_slot(slot);
         irq_restore_flags(flags);
         return 0;
     }
@@ -5983,8 +6112,7 @@ int kernel_spawn_desktop(void) {
     tasks[slot].bg = 1;
     const char *argv[2] = { "files", "--desktop" };
     if (!build_args_on_stack(slot, 2u, argv, sb, st)) {
-        tasks[slot].state = TASK_FREE;
-        task_free_frames(slot);
+        task_abort_slot(slot);
         irq_restore_flags(flags);
         return 0;
     }
@@ -6012,8 +6140,7 @@ static int kernel_spawn_bg_app(const char *name) {
     tasks[slot].is_shell = 0;
     tasks[slot].bg = 1;
     if (!build_args_on_stack(slot, 0u, (const char *const *)0, sb, st)) {
-        tasks[slot].state = TASK_FREE;
-        task_free_frames(slot);
+        task_abort_slot(slot);
         irq_restore_flags(flags);
         return 0;
     }
@@ -6078,8 +6205,7 @@ static int run_user_module_ex(const char *name, int argc,
     }
     if (argc > 0 &&
         !build_args_on_stack(slot, (u32)argc, argv, sb, st)) {
-        tasks[slot].state = TASK_FREE;
-        task_free_frames(slot);
+        task_abort_slot(slot);
         gui_sys_print("[user-mod] argv does not fit.\n");
         __asm__ __volatile__("sti");
         return 0;
@@ -6112,8 +6238,8 @@ int run_two_python(const char *a, const char *b) {
     int s0 = task_create_big("MPY.BIN", h->image_size, h->bss_size, h->entry_offset);
     int s1 = task_create_big("MPY.BIN", h->image_size, h->bss_size, h->entry_offset);
     if (s0 < 0 || s1 < 0) {
-        if (s0 >= 0) { tasks[s0].state = TASK_FREE; task_free_frames(s0); }
-        if (s1 >= 0) { tasks[s1].state = TASK_FREE; task_free_frames(s1); }
+        if (s0 >= 0) { task_abort_slot(s0); }
+        if (s1 >= 0) { task_abort_slot(s1); }
         gui_sys_print("[py2] no dual big slots.\n");
         return 0;
     }
@@ -6123,10 +6249,8 @@ int run_two_python(const char *a, const char *b) {
                              BIG_USER_STACK + BIG_STACK_SIZE) ||
         !build_args_on_stack(s1, 2, a1, BIG_USER_STACK,
                              BIG_USER_STACK + BIG_STACK_SIZE)) {
-        tasks[s0].state = TASK_FREE;
-        tasks[s1].state = TASK_FREE;
-        task_free_frames(s0);
-        task_free_frames(s1);
+        task_abort_slot(s0);
+        task_abort_slot(s1);
         gui_sys_print("[py2] args failed.\n");
         return 0;
     }
@@ -6158,8 +6282,7 @@ int run_three_python(const char *a, const char *b, const char *c) {
         if (slots[i] < 0) {
             for (int j = 0; j < 3; j++)
                 if (slots[j] >= 0) {
-                    tasks[slots[j]].state = TASK_FREE;
-                    task_free_frames(slots[j]);
+                    task_abort_slot(slots[j]);
                 }
             gui_sys_print("[py3] no three big slots.\n");
             return 0;
@@ -6169,8 +6292,7 @@ int run_three_python(const char *a, const char *b, const char *c) {
         if (!build_args_on_stack(slots[i], 2, av[i], BIG_USER_STACK,
                                  BIG_USER_STACK + BIG_STACK_SIZE)) {
             for (int j = 0; j < 3; j++) {
-                tasks[slots[j]].state = TASK_FREE;
-                task_free_frames(slots[j]);
+                task_abort_slot(slots[j]);
             }
             gui_sys_print("[py3] args failed.\n");
             return 0;
@@ -6200,8 +6322,7 @@ int run_four_python(const char *a, const char *b, const char *c, const char *d) 
         if (slots[i] < 0) {
             for (int j = 0; j < 4; j++)
                 if (slots[j] >= 0) {
-                    tasks[slots[j]].state = TASK_FREE;
-                    task_free_frames(slots[j]);
+                    task_abort_slot(slots[j]);
                 }
             gui_sys_print("[py4] no four big slots.\n");
             return 0;
@@ -6211,8 +6332,7 @@ int run_four_python(const char *a, const char *b, const char *c, const char *d) 
         if (!build_args_on_stack(slots[i], 2, av[i], BIG_USER_STACK,
                                  BIG_USER_STACK + BIG_STACK_SIZE)) {
             for (int j = 0; j < 4; j++) {
-                tasks[slots[j]].state = TASK_FREE;
-                task_free_frames(slots[j]);
+                task_abort_slot(slots[j]);
             }
             gui_sys_print("[py4] args failed.\n");
             return 0;
@@ -6247,8 +6367,7 @@ int run_n_python(const char *const *names, int n) {
         if (slots[i] < 0) {
             for (int j = 0; j < n; j++)
                 if (slots[j] >= 0) {
-                    tasks[slots[j]].state = TASK_FREE;
-                    task_free_frames(slots[j]);
+                    task_abort_slot(slots[j]);
                 }
             return 0;
         }
@@ -6261,8 +6380,7 @@ int run_n_python(const char *const *names, int n) {
         if (!build_args_on_stack(slots[i], 2, av[i], BIG_USER_STACK,
                                  BIG_USER_STACK + BIG_STACK_SIZE)) {
             for (int j = 0; j < n; j++) {
-                tasks[slots[j]].state = TASK_FREE;
-                task_free_frames(slots[j]);
+                task_abort_slot(slots[j]);
             }
             return 0;
         }
@@ -6306,8 +6424,7 @@ int exec_file_args(const char *name, int argc, const char *const *argv) {
     slot = task_create_staged(name, size, &big, &sb, &st);
     if (slot >= 0 && argc > 0 &&
         !build_args_on_stack(slot, (u32)argc, argv, sb, st)) {
-        tasks[slot].state = TASK_FREE;
-        task_free_frames(slot);
+        task_abort_slot(slot);
         gui_sys_print("[disk] argv does not fit.\n");
         __asm__ __volatile__("sti");
         return 0;
@@ -8686,7 +8803,7 @@ static u32 map_heap_pages(int slot, u32 va, u32 count) {
 static u32 task_brk(u32 addr) {
     if (current_task < 0 || current_task >= task_cap)
         return 0xFFFFFFFFu;
-    u32 old_pages = tasks[current_task].heap_pages;
+    u32 old_pages = tasks[current_task].vm->heap_pages;
     u32 cur = HEAP_VIRT_BASE + old_pages * 0x1000u;
     if (addr == 0)
         return cur;
@@ -8702,8 +8819,8 @@ static u32 task_brk(u32 addr) {
                 frame_free_pages64(phys, 1);
             user_maybe_free_table(current_task, va);
         }
-        tasks[current_task].heap_pages = pages;
-        tasks[current_task].heap_phys = 0;
+        tasks[current_task].vm->heap_pages = pages;
+        tasks[current_task].vm->heap_phys = 0;
         return HEAP_VIRT_BASE + pages * 0x1000u;
     }
 
@@ -8718,11 +8835,11 @@ static u32 task_brk(u32 addr) {
                 frame_free_pages64(p, 1);
             user_maybe_free_table(current_task, va);
         }
-        tasks[current_task].heap_pages = old_pages;
+        tasks[current_task].vm->heap_pages = old_pages;
         return 0xFFFFFFFFu;
     }
-    tasks[current_task].heap_pages = pages;
-    tasks[current_task].heap_phys = 0;
+    tasks[current_task].vm->heap_pages = pages;
+    tasks[current_task].vm->heap_phys = 0;
     return HEAP_VIRT_BASE + pages * 0x1000u;
 }
 
@@ -9999,8 +10116,7 @@ static void sys_spawn_ex(u32 arg, u32 frame) {
                         for (u32 i = 0; i < req.argc; i++)
                             av[2 + i] = (const char *)((const u32 *)req.argv)[i];
                         if (!build_args_on_stack(child, 2 + req.argc, av, sb, st)) {
-                            tasks[child].state = TASK_FREE;
-                            task_free_frames(child);
+                            task_abort_slot(child);
                             child = -1;
                         } else {
                             pid = (int)tasks[child].pid;
@@ -10708,14 +10824,6 @@ void kmain(void) {
             __asm__ __volatile__("hlt");
     }
 }
-
-
-
-
-
-
-
-
 
 
 

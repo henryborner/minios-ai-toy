@@ -1,6 +1,6 @@
 # MiniOS 共享地址空间用户线程设计（v3，两轮独立评审后定稿）
 
-状态：**设计 v3（评审通过，可开始阶段 A 实现）**。日期：2026-12-16。基于 `v2-protected-c`
+状态：**设计 v3；阶段 A 已实现**。日期：2026-12-16。基于 `v2-protected-c`
 （代码基线 `2c70f6f`）。
 
 > v1 经独立评审，发现 6 个 blocker（vm 引用计数与 join 冲突、强杀路径提前 FREE、同步清组会阻塞、
@@ -763,3 +763,41 @@ vm 活到最后一个槽退休，所以不会 UAF。
 sub esp,12; push ecx; call edx` 后入口 `ESP≡12 mod 16`；出口 EBX=1、ECX=status、EAX=47）；
 除 current 自身外没有其它路径把 DONE task 重新置 READY；`minios_wait` 仍只找 leader；worker 杀
 leader 被拒的安全路径成立。
+
+---
+
+## 15. 阶段 A 实现记录（已提交）
+
+阶段 A 只做 `struct task` → `struct vmspace` 的机械拆分，**没有加任何新 syscall、没有改 ABI**。
+
+- `struct vmspace` 接管了 `cr3 / pd / pd_phys / code_phys / stack_phys / stack_va / heap_phys /
+  code_pages / code_ro_pages / stack_pages / heap_pages / shared_ro`；`struct task` 增加
+  `struct vmspace *vm`、`u8 joinable/join_taken`、`u32 join_tid`（本阶段全 0）。
+  `#define VM_MAX 64` 的静态 `vm_pool[VM_MAX]`；task0 用静态 `vm0`（`sched_init_task0` 里设好
+  `pd/cr3`）。**VM_MAX=64 是本阶段唯一的新上限**：同时存在的任务/进程超过 64 时创建失败
+  （以前由内存上限决定）。
+- 约 107 处 `tasks[...].<内存字段>` 改为经 `tasks[...].vm->` 访问。页表 helper **仍以 slot 为
+  参数**（内部通过 `tasks[slot].vm` 取 vm）：阶段 A 每个 vm 只有一个 task，语义不变；阶段 B
+  传入的 slot 若属于线程也解析到同一个 vm。
+- `vm_alloc(slot)` 在 `task_create` / `task_create_big_ex` 校验通过后立刻绑定（refs=1），
+  所有后续失败走 `task_abort_slot(slot)`（`task_free_frames` + 清槽 + `vm_put_slot`）。
+- `task_free_frames` 拆开：只释放每线程的 kstack/fds、kmutex、FAT32 fd flush、pipe/io 释放；
+  `code/stack/heap 页、shared_ro 引用、用户页表、PD` 全部搬进 `vm_put_slot`（`refs--` 到 0
+  时 `vm_free`，包括 `task_free_heap(slot)`）。`task.vm` 要一直有效到槽退休（DONE 僵尸仍挂在
+  vm 上）。
+- 统一退休入口：`task_can_retire(t)`、`task_retire_slot(t)`；`task_alloc_slot` 只复用
+  `TASK_FREE`（删掉原来"DONE+frames_freed 的槽也复用"的捷径）。`task_reap_done` 在
+  `task_free_frames` 后清 `reap_pending`，能退休就 `task_retire_slot`，否则对
+  `joinable==0` 的 leader 僵尸调 `task_drop_vm`（把地址空间引用提前还掉，保持未 wait 的子进程
+  照旧及时释放内存）。`wake_parent` / `task_wait_block` / `task_kill_pid` 的旧 `state=TASK_FREE`
+  都改走退休路径；wait 收割前补了 `parent_pid=0`。任务创建/spawn 失败路径统一
+  `task_abort_slot`（约 20 处）。
+- 额外守门：`user_pte_ptr/user_ensure_table/user_maybe_free_table/user_free_tables` 增加了
+  `tasks[slot].vm` 为空的判断（旧 FREE 槽/未绑定槽不再解引用 NULL）。
+- 旧测试（改后最终版本）全过：构建不变量（kernel 183,524 B ≤ 262,144、BSS end 0x35e034 < 0x400000、
+  image 1,474,560 B）；`smoke_test.py` PASS；`sdk_mex_test.py` 6/6；`shell_mex_test.py` 8/8；
+  `kernel_k9_test.py` PASS；`pipe_refcount_test.py` T1–T19 ALL PASS。CI 全套在 push 后跑。
+- 留给阶段 B/C：`user_map_page/user_unmap_page/user_maybe_free_table` 的
+  `slot == current_task` invlpg 判断要换成"该 vm 是当前加载的 vm"；`task_ps`/`kernel_task_snapshot`
+  的 pages 字段、`console_fg_slot` 等按 tid 的启发式要按 §8 的 leader 规则改；`task_clear_all`/
+  `switch_task` 仍是无用函数（本次只做了字段替换，未调用）。
