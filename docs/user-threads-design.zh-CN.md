@@ -1,11 +1,11 @@
-# MiniOS 共享地址空间用户线程设计（v2，已吸收独立评审）
+# MiniOS 共享地址空间用户线程设计（v3，两轮独立评审后定稿）
 
-状态：**设计 v2，待复审 → 实现**。日期：2026-12-16。基于 `v2-protected-c`（代码基线 `2c70f6f`，
-本文件在 `cf51665` 之后修订）。
+状态：**设计 v3（评审通过，可开始阶段 A 实现）**。日期：2026-12-16。基于 `v2-protected-c`
+（代码基线 `2c70f6f`）。
 
 > v1 经独立评审，发现 6 个 blocker（vm 引用计数与 join 冲突、强杀路径提前 FREE、同步清组会阻塞、
-> worker 杀 leader 无安全路径、join 领取非原子 等）和一批 should-fix。本 v2 全部处理，见 §13。
-> 本轮仍只做设计。
+> worker 杀 leader 无安全路径、join 领取非原子 等）和一批 should-fix。v2 全部处理（§13）；
+> v2 复审确认 6 个 blocker 全解，另提 9 条 should-fix/nit，v3 已吸收（§14）。本轮仍只做设计。
 
 ---
 
@@ -235,15 +235,25 @@ static void task_retire_slot(int t) {
 }
 ```
 
-- 把全文件所有 `state = TASK_FREE`（当前约 27 处，含创建失败/spawn 暂存失败/等待收割等）改为
-  调 retire（**创建失败时 vm 尚未绑定**的槽可以只清状态；但只要绑定了 vm 就必须 vm_put）。
+- 把全文件所有 `state = TASK_FREE`（当前约 27 处）区分两类：
+  - 对"已经完整创建、正常 DONE"的槽 → `task_retire_slot`；
+  - 对 **spawn/kernel_spawn 失败路径**上的"新生任务"（非 DONE、`frames_freed==0`、可能只初始化了
+    一半）→ 新增 `task_abort_newborn(t)`：`task_free_frames(t)`（现函数逐项判空）→ `vm_put`/清 `vm`
+    → `state=TASK_FREE`。不要拿 `task_retire_slot` 的前置条件去套它们（谓词不成立、会漏）。
+  - 只要绑定了 vm 就必须 vm_put 恰好一次（创建失败且 vm 还没绑定的槽只清状态）。
 - `task_alloc_slot` **只复用 `TASK_FREE` 槽**；删除现在的第二条"DONE + frames_freed + !reap_pending
   也复用"的捷径（它会绕过 retire/vm_put，或让未 join 僵尸的槽被抢走）。要复用 DONE 槽必须先在
   reaper/retire 路径把它正式退休。
 - `task_reap_done`：对 `DONE && reap_pending && !freeing`：
   若 `!frames_freed` 先 `task_free_frames(t)`（不 vm_put）；然后 **清 `reap_pending=0`**（否则
   `task0_wanted` 每秒都会被唤醒）；若满足下面的 `task_can_retire(t)` 就 `task_retire_slot(t)`，
-  否则留在 DONE（可 join 的僵尸）。
+  否则留在 DONE（可 join 的僵尸，或等父 wait 的 leader 僵尸）。
+- **未被 wait 的 leader 僵尸不得长期占住地址空间**（阶段 A 行为不变的要求）：reaper 对
+  `task_free_frames` 已完成、`task_can_retire==0` **且 `joinable==0`** 的 task 调用
+  `task_drop_vm(t)`：在 IF=0 下 `vm=tasks[t].vm; tasks[t].vm=0; vm_put(vm)`。它只留下 DONE 槽 +
+  `exit_code` 给父进程 wait（wait 不需要 vm）。`task_retire_slot` 对 `vm==0` 安全（跳过 vm_put）。
+  **worker 僵尸不能 drop**（join 要验证 `tasks[tid].vm == caller.vm`、abandon 要找到它）。
+  `task_drop_vm` 让"父没 wait 的子进程"照旧在 frame 回收时释放 20 MB 映像/heap，不会把 VM_MAX 槽占满。
 - **`task_can_retire(t)` 谓词集中式**（reaper、kill、wait、wake_parent、join 共用）：
 
 ```c
@@ -257,6 +267,10 @@ static int task_can_retire(int t) {
   `wake_parent`（送完状态后对 `frames_freed` 的子槽）、`task_wait_block`（收割后）等现有直接
   `state=FREE` 的地方都改 `task_retire_slot`；**joinable 且未 join_taken 的工作线程一律不得自动
   FREE**（即使 `task_kill_pid` 杀了它也一样——见 §7.4）。
+- **`task_wait_block` 的 DONE 收割分支必须先把 `tasks[child].parent_pid=0`**（现有代码没清零，
+  以前直接置 FREE 所以没暴露）：否则 `task_can_retire` 因 `parent_pid!=0` 永远为假 →
+  槽和 vm 泄漏、同一个 wait 反复返回同一状态。`wake_parent` 送状态时本就会把 child.parent_pid
+  清 0，这条只补 wait 自己收割的路径。
 - 任何 `vm_put` / vm 枚举都在 IF=0 里做完整的"指针清空 + refs 变更"；`vm_free` 不在被抢占点中等锁。
 - **task_create / task_create_big_ex / 线程创建失败路径**：vm 在分配完就绑给 task（refs=1），这样后面
   任意失败走 `task_retire_slot`→vm_put 即可释放，不会因为"末尾才绑定"而漏掉 vm/shared_ro。
@@ -332,8 +346,8 @@ struct minios_thread_req {
 - `req` 指针在可读用户区；`flags==0`；
 - `entry` 非 0、在 `[USER_BASE, USER_END)` 且所在页 present；
 - `trampoline` 同样 present；
-- `stack_top` 16 字节对齐且 `stack_top >= USER_BASE + 16`、`[stack_top-16, stack_top)` 可写
-  （内核只需要这 16 字节可用；更大栈由调用者保证）；
+- `stack_top` 16 字节对齐且 `stack_top >= USER_BASE + 32`、**`[stack_top-32, stack_top)` 可写**
+  （trampoline 实际用 `sub esp,12; push ecx; call` = 20 字节，留 32 字节余量；更大栈由调用者保证）；
 - 调用者必须是用户 task 且 `tasks[current].vm != 0`；
 - `vm->refs >= VM_MAX_THREADS` → 失败；（建议 `VM_MAX_THREADS=32`；`task_alloc_slot` 满了会
   `task_tables_grow`，可以顺便测 task 表扩容。）
@@ -394,16 +408,17 @@ __rt_thread_start:        ; EDX=entry, ECX=arg, ESP=stack_top (16-aligned)
     mov ebx, 1            ; op EXIT
     mov eax, 47           ; SYS_THREAD
     int 0x80
-.hang: hlt
-    jmp .hang
+.hang: jmp .hang          ; CPL3 不能执行 hlt（#GP）；EXIT 正常不返回
 ```
 
 - `call edx` 之前 ESP 16 字节对齐 → `entry` 入口符合 i386 SysV 的 16 字节调用约定（`ESP ≡ 12 mod 16`），
   对 Clang `-m32` 生成的 `movaps` 也安全；MiniCC 代码当然也没问题。
 - 入口返回后 EAX 即 `entry` 的 int 返回值，被送到 `SYS_THREAD EXIT`。`minios_thread_exit(status)`
   走同一个 syscall（直接；不经过 trampoline）。
-- 内核**不写**用户栈（校验 `[stack_top-16, stack_top)` 可写只为了保证 trampoline 的
+- 内核**不写**用户栈（校验 `[stack_top-32, stack_top)` 可写只为了保证 trampoline 的
   `push`/`call` 有地方可用）。（v1 不再"内核压 [top-8]/[top-4]"；由 trampoline 负责布置调用帧。）
+- `SYS_THREAD EXIT` 只读 `a2`（ECX）；trampoline 到 EXIT 时 `EDX` 仍是 entry（a3≠0），处理程序
+  必须忽略 a3，不能要求它为零。
 - 初始 `kstack`：复用现有 2 页方案（`task_init_kernel_context`），`kstack_top`、`tss.esp0` 同普通 task。
 - 首个调度：`sched_switch` 设 `tss.esp0=kstack_top`、`set_cr3(tasks[next].vm->cr3)`。
 
@@ -457,20 +472,25 @@ int sys_thread_create_from_user(struct minios_thread_req *ureq) {
 
 `sys_thread_join(tid, status_out)`：
 
-1. **先验证**：若 `status_out!=0` 必须 `user_ptr_writable(status_out,4)`，否则 -1 EFAULT（不动目标）。
+1. **入口先快速验证**：若 `status_out!=0` 必须 `user_ptr_writable(status_out,4)`，否则 -1 EFAULT。
 2. 循环（每轮在 IF=0 下取快照）：
    - `t = find_pid(tid)`；要求存在、`tasks[t].joinable`、`!join_taken`、`tasks[t].vm == caller.vm`、
      `t != current_task`；否则返回 -1 EINVAL。（caller 没有 vm / 无效也 -1。）
-   - 若 `tasks[t].state == TASK_DONE`：**在同一次 IF=0 临界区**里设 `join_taken=1` 并快照
-     `status = exit_code`，跳出循环。——这一步保证两个 joiner 只有一个成功，且发生在任何可能
-     睡眠的清理（`task_free_frames` 里的 `kernel_ata_lock`）之前。
+   - 若 `tasks[t].state == TASK_DONE`：**在同一次 IF=0 临界区**里依次做：(a) 再验一遍
+     `status_out` 可写（兄弟线程可能在 join 阻塞期间用 `brk` 缩了堆，入口那次的验证已过期）；
+     失败就返回 -1 EFAULT 且**不**设 `join_taken`；(b) 设 `join_taken=1`、快照
+     `status=exit_code`；(c) 若 `status_out!=0` **立即**写 `*status_out=status`（此后才可能睡眠）。
+     这样保证：两个 joiner 只有一个成功；校验→领取→写出之间不会被另一个线程改页表；写失败不会
+     吃掉退出状态。
    - 否则：`tasks[current].join_tid = tid; state=TASK_BLOCKED; sched_yield();` 醒来后清 join_tid，
      回到循环顶（重查：目标可能已被杀/被 leader 退出 abandon → 返回 -1）。
 3. 收集者拿到 `join_taken` 之后：若目标还 `!frames_freed`/`freeing` → 等 `freeing` 并
-   `task_free_frames(t)`（可睡眠，已有 join_taken 保护）；随后在 IF=0 里 `task_retire_slot(t)`
-   （要求 `task_can_retire` 为真：`joinable&&!join_taken` 已被置 1，可以）；`*status_out = status`；
-   返回 0。
-4. 第二个等待者醒来看到 `join_taken`/目标 FREE → -1 EINVAL。
+   `task_free_frames(t)`（可睡眠，已有 join_taken 保护）。**醒来后必须重新读 `tasks[t].state`**：
+   - 若已是 `TASK_FREE`：task0 的 reaper 已趁 `join_taken==1` 把槽退休了 → **不要再 retire**
+     （否则 double vm_put / double free）；直接返回 0（状态早已写出）。
+   - 若仍是 `TASK_DONE` 且 `task_can_retire(t)` 为真：在 IF=0 里 `task_retire_slot(t)`；
+   - 其余（`freeing` 中等）留给 reaper。返回 0。
+4. 第二个等待者醒来看到 `join_taken` 或目标 FREE → -1 EINVAL。
 5. 目标被杀（`task_mark_dead`，exit_code=0xFFFF）也可以 join → status=0xFFFF。
 
 ### 7.3 leader 退出 = 整组结束（**异步**：只标 DONE，不同步 free）
@@ -482,7 +502,8 @@ int sys_thread_create_from_user(struct minios_thread_req *ureq) {
 `task_mark_dead(int t, u32 status)`（调用者必须 IF=0，且 t != current_task）：
 
 - `state==FREE` → return；`state==DONE` → 若 `joinable && !join_taken` 则置 `joinable=0`
-  （放弃这个僵尸，允许回收）；return（保留已有 exit_code；组退出时调用方会先清零 joinable）。
+  **并把 `reap_pending=1`**（reaper 只处理 `DONE && reap_pending`；不设就会永远漏掉这个已
+  `reap_pending=0` 的僵尸）；return（保留已有 exit_code；组退出时调用方也会清零 joinable）。
 - 否则：`state=TASK_DONE; exit_code=status; reap_pending=1; frames_freed=0; kill_pending=0;`
   `thread_wake_joiners(t)`（若 joinable）；若 t 是 leader（`joinable==0`）→ `wake_parent(t)`。
   **不调用 `task_free_frames`，不切走，不睡眠**。
@@ -498,8 +519,9 @@ int sys_thread_create_from_user(struct minios_thread_req *ureq) {
 
 - 对每个 `t != except_slot && tasks[t].vm == vm`：
   - `state==FREE` → 跳过；
-  - `state==DONE`（僵尸）：若 `joinable && !join_taken` 就置 `joinable=0`（被放弃，reaper 可退休它）；
-    若 `frames_freed` 且可 retire……由 reaper 下次回收（不改 state）；
+  - `state==DONE`（僵尸）：置 `joinable=0`（被放弃）**并置 `reap_pending=1`**（否则若它先前已被
+    reap 过（`reap_pending=0`），reaper 再也不会看它 → 槽/引用泄漏）；由 reaper 下次回收（不改 state）。
+    若此时已经 `frames_freed && task_can_retire(t)`，也可以当场 `task_retire_slot`（IF=0）。
   - 否则 `task_mark_dead(t, 0xFFFF)` 并（若 joinable）置 `joinable=0`——被放弃的 worker 状态不再可 join。
 - 让它们都不会再被调度（DONE），**但不释放任何帧**；`vm->refs` 仍然是所有任务槽的数量，
   各线程的帧/槽稍后由 reaper/retire 释放，所以 vm 不会被提前释放。
@@ -548,7 +570,7 @@ vm 活到最后一个槽退休，所以不会 UAF。
 |---|---|---|
 | 代码/data/heap/页表 | vm | 共享；任一线程 brk 增长立刻互见 |
 | leader 主栈 `stack_va/stack_pages` | vm | 仅 leader；worker 栈用户提供、不被内核追踪 |
-| fd 表 `fds` 页 | task | 每线程独立（open 互不可见）；v2 可迁共享 |
+| fd 表 `fds` 页 | task | 每线程独立（open 互不可见）；后续可迁共享 |
 | pipe/stdio 重定向 | task | 每线程独立；不继承 leader 的 pipe 尾；console_id 继承创建者 |
 | GUI canvas/窗口、modal | task | 按 task.pid 认 owner；worker 自己的窗口自己退出时释放 |
 | FPU（x87 only）、errno（内核 last_errno）、sig_* | task | 每线程；C errno / malloc / stdio / atexit **全局、非线程安全** |
@@ -581,12 +603,17 @@ vm 活到最后一个槽退休，所以不会 UAF。
 ## 9. 安全与并发
 
 - **中断/抢占**：syscall 走中断门（IF=0），但**已有路径会显式 `sti` + 睡眠等核内锁**
-  （如 `kernel_ata_lock`）；因此**不能**依赖"整个 syscall 原子"来同步跨线程清理。v2 的规则：
+  （如 `kernel_ata_lock`）；因此**不能**依赖"整个 syscall 原子"来同步跨线程清理。v3 的规则：
   - 对其它 task 的强制死亡只做 `task_mark_dead`（修改状态、不睡眠、不 free frames）；
   - 所有可睡眠的清理/回收都在主循环 reaper（task 0、IF=1）里做；
   - vm 引用/退休的指针变更、`vm_put/vm_free` 都在 IF=0 临界区内（只做位图/页释放，不等锁）。
 - **用户指针**：`req`、`entry`、`trampoline`、`stack_top`（边界、对齐、可写）、`*status_out`
-  全部校检；`stack_top-16` 前先检查不借位/不越 USER_BASE；NULL 指针 EFAULT。
+  全部校检；`stack_top-32` 前先检查不借位/不越 USER_BASE；NULL 指针 EFAULT。
+  **阻塞系统调用的 TOCTOU**：从校验用户缓冲到真正写/读之间若 `sched_yield()` 过，兄弟线程可以
+  `brk` 缩堆把页撤掉。v1 规则：阻塞类 syscall 在"最后一次校验 + 使用"放在同一个 IF=0 临界区里
+  （join 的 `*status_out` 就是这样先在临界区里写、再去睡眠清理）；其它已有 syscall（如
+  `pipe_block_op` 的读写缓冲）也有同样的固有窗口，v1 不逐一修，文档注明用户不得在阻塞期间
+  让兄弟线程 unmap 正在被该 syscall 使用的内存。
 - **共享页表并发**：单核。每次 syscall 在 IF=0 的映射操作里改共享 `pd`；`user_map_page` 等对
   "该 vm 正在运行" 的线程 invlpg；线程切换 `set_cr3(同 CR3)` 也会重载。`brk` 的 `heap_pages` 只一份（vm）。
 - **槽/引用**：vm refs 在所有指向它的槽退休前不会到 0（含 DONE 僵尸/阻塞线程）；`task_retire_slot`
@@ -595,8 +622,12 @@ vm 活到最后一个槽退休，所以不会 UAF。
 - **异常**：用户异常沿用现有处理；v1 只定义"leader 异常→组退出；worker 异常→只自己"，
   不做异常隔离/重启。
 - **强杀持有核内锁的线程**：现有风险（`task_free_frames` 的 `kmutex_release_task_all` 可能把线程在
-  `sti` 期间持有的 `k_ata_mtx` 提前释放，使 FAT32 操作半途被另一个线程进入）v2 不解决，
+  `sti` 期间持有的 `k_ata_mtx` 提前释放，使 FAT32 操作半途被另一个线程进入）v3 不解决，
   仅改为异步 reaper 降低在 syscall 中段释放的机会；记为 v1 已知风险，后续需要"安全点"机制。
+- **`vm_free` 的关中断窗口**：`vm_free`（PTE 遍历/释放 + 页位图）在 `task_retire_slot` 的 IF=0
+  临界区里完成。20 MB 映像 / 大 heap 的遍历可能带来毫秒级定时抖动；v1 接受（回收发生在 reaper
+  的 retire 里，不是每次 syscall 的常规路径）。后续可把"实际释放"拆到可抢占上下文，只把
+  指针/refs 翻转留在 IF=0。
 - **栈溢出**：用户栈无 guard page，可能覆盖同 vm 的其它映射；调用者负责大小。
 - **TLS**：x86-32 flat 段无基址；v1 不提供 `__thread`。需要线程本地存储用指针参数/共享表实现。
 
@@ -626,7 +657,7 @@ vm 活到最后一个槽退休，所以不会 UAF。
 | T13 | `minios_kill(leader_pid)`：带 worker 的进程 | 组全灭；wait=0xFFFF；无泄漏 |
 | T14 | `minios_kill(worker_tid)`：只杀 worker | leader 存活；join 得 0xFFFF |
 | T15 | worker 里 `minios_serial_write`（仅它一个在写） | 串口出现标记，随后 `[thread] ALL PASS` |
-| T16 | 线程数达 `VM_MAX_THREADS` 后 create | -1；已有线程仍正常 |
+| T16 | 线程数达 `VM_MAX_THREADS` 后 create（32 含 leader 和仍挂 vm 的僵尸 → 无僵尸时最多 31 个 worker） | -1；已有线程仍正常 |
 | T17 | `minios_task_list` 能看到线程（逐 tid） | 数量/名字对了即可 |
 | T18 | 两个线程同时 join 同一目标 | 仅一个成功（0），另一个 -1 |
 | T19 | `join` 前目标被 kill(worker) | join 得 0xFFFF |
@@ -635,8 +666,10 @@ vm 活到最后一个槽退休，所以不会 UAF。
 | T22 | 僵尸保留：worker 先退出，leader sleep 后才 join | join 成功、状态正确（槽未被复用） |
 | T23 | worker 空指针访问异常（可选/风险项） | 仅 worker 死，leader 活着，join 得 0xDEAD；**需确认现有异常路径** |
 | T24 | leader 退出时另一个线程正阻塞在 join | 全组结束、无泄漏、父 wait 正常 |
-| T25 | 创建 ~31 个线程触发 `task_tables_grow`（task_cap 16→32） | 全部 join 成功、无泄漏 |
+| T25 | 创建 ~31 个 worker 触发 `task_tables_grow`（task_cap 16→32） | 全部 join 成功、无泄漏 |
 | T26 | worker 用 `minios_syscall1(SYS_EXIT_STATUS, 7)` 退出（绕过 libc exit） | 只自己退出；join 得 7 |
+| T27 | worker 先 DONE 未 join，leader 不 join 它但 sleep 后 leader 退出（或外部 kill leader） | 被放弃的僵尸也被回收、无槽/页泄漏（`reap_pending` 必须重新置 1） |
+| T28 | 阶段 A 行为回归：子进程 exit 后父**不 wait**，等 reaper 跑过 | 其 20 MB 地址空间及时释放（leader 僵尸 `task_drop_vm`），free_frames 回原值，槽可复用 |
 
 **门禁**：`python c/build_c.py`（`MiniOS-C.img == 1,474,560 B`、`kernel.bin ≤ 262,144`、
 `__bss_end < 0x400000`）、`tools/check_header_sync.py`、`tools/smoke_test.py`、
@@ -662,7 +695,7 @@ vm 活到最后一个槽退休，所以不会 UAF。
 
 ---
 
-## 12. 评审重点 / 遗留开放问题（v2）
+## 12. 评审重点 / 遗留开放问题（v3）
 
 1. **共享边界**：v1 只共享地址空间，fd/pipe/stdio/console 每线程（不做 CLONE_FILES）——
    接受吗？共享 fd 表会牵涉 offset 并发、pipe 引用计数跨线程等，建议后续。
@@ -706,3 +739,27 @@ vm 活到最后一个槽退休，所以不会 UAF。
 | N21 | FPU 仅 x87 | §4.3 注明 XMM/MXCSR 未保存 |
 | N22 | 线程初始字段清单 | §4.3 逐项（含 console 继承、freeing==0、join 字段、不写 last_created_slot、fpu default） |
 | N23 | 文档基线 | 更新为本文件所据提交与日期 |
+
+---
+
+## 14. v2 → v3 修订表（第二轮复审）
+
+第二轮复审结论：**v1 的 6 个 blocker 已全部解决；没有新 blocker；阶段 A 可以开始**。以下小问题
+已在本 v3 文本中吸收：
+
+| 复审 # | 发现 | v3 处置 |
+|---|---|---|
+| F1 | 已 `reap_pending=0` 但未 join 的 worker 僵尸，被 leader 退出/`vm_kill_all` 放弃时只清 joinable，reaper 永远看不到 → 槽/vm 泄漏 | §7.3 `task_mark_dead`/`vm_abandon_others` 的 DONE 分支**同时置 `reap_pending=1`**；加 T27 |
+| F2 | `task_wait_block` 的 DONE 收割路径没清 `child.parent_pid`（老代码直接 FREE 所以没暴露）；换 `task_can_retire` 后会因 parent_pid!=0 永不退休 | §4.2 增加：wait 收割时**先 `parent_pid=0`** 再 retire；`wake_parent` 原来的清零保留 |
+| F3 | join 收集者与 reaper 竞态：设 join_taken 后 reaper 可能已退休槽，收集者再 `task_retire_slot` 就 double vm_put | §7.2 第 3 步：睡眠醒来**重读 state**；已 FREE 就什么都不做；只对仍 DONE && can_retire 的槽 retire |
+| F4 | `status_out` 在 join 阻塞期间可能被兄弟线程 brk 缩堆撤页（TOCTOU） | §7.2：在"领取 `join_taken` + 快照"的同一个 IF=0 临界区里**重验可写并立即写 `*status_out`**，之后才可能睡眠；§9 增加阻塞 syscall 用户缓冲的总体说明 |
+| F5 | 栈校验只查 `[top-16,top)`，但 trampoline 用 20 字节 | §5.1/§5.3：校验 **`[stack_top-32, stack_top)`**、`stack_top>=USER_BASE+32` |
+| F6 | 用户态 `hlt` 会 #GP；EXIT 时 EDX 仍是 entry（a3≠0） | trampoline 的 `.hang:` 只 `jmp .hang`；明确 `SYS_THREAD EXIT` 只读 a2、**忽略 a3** |
+| F7 | `task_can_retire` 要 `parent_pid==0` → 没被 wait 的 leader 僵尸会把 20 MB 地址空间一直 pin 到 wait（阶段 A 行为变化、占 VM_MAX 槽） | §4.2 新增 `task_drop_vm(t)`：reaper 对已 free frames 且 `joinable==0` 的非可退休 task 提前 `vm_put` 并清 `task.vm`（只留 DONE 槽给 wait）；worker 僵尸不 drop（join 要验同组）；加 T28 |
+| F8 | spawn/kernel_spawn 失败路径把"新生任务"（非 DONE/frames_freed==0）直接置 FREE，套不上 retire 前置条件 | §4.2：定义 `task_abort_newborn(t)`（`task_free_frames`→清 vm/vm_put→FREE）；与正常 DONE 的 retire 分开 |
+| F9 | `vm_free` 在 IF=0 里遍历整张页表可能造成毫秒级关中断抖动 | §9 记为 v1 已知风险（持续短、发生在 reaper 回收）；后续把实际释放拆到可抢占上下文，只把指针/refs 翻转留在 IF=0 |
+
+其余复审确认无问题：trampoline 对齐/ABI 正确（`popa` 后 EDX=entry、ECX=arg；`and esp,-16;
+sub esp,12; push ecx; call edx` 后入口 `ESP≡12 mod 16`；出口 EBX=1、ECX=status、EAX=47）；
+除 current 自身外没有其它路径把 DONE task 重新置 READY；`minios_wait` 仍只找 leader；worker 杀
+leader 被拒的安全路径成立。
