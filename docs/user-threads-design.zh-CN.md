@@ -1,6 +1,6 @@
 # MiniOS 共享地址空间用户线程设计（v3，两轮独立评审后定稿）
 
-状态：**设计 v3；阶段 A、B、C 已实现；阶段 D 进行中**。日期：2026-12-16。基于 `v2-protected-c`
+状态：**设计 v3；阶段 A–D 已完成（CI 绿）；额外 ThreadLab demo 已加入**。日期：2026-12-30。基于 `v2-protected-c`
 （代码基线 `2c70f6f`）。
 
 > v1 经独立评审，发现 6 个 blocker（vm 引用计数与 join 冲突、强杀路径提前 FREE、同步清组会阻塞、
@@ -917,3 +917,5 @@ leader 被拒的安全路径成立。
 - QEMU 实机验证：窗口显示 320×200 的彩色 Mandelbrot 分形、HUD 为
   `ThreadLab x4 zoom=100% render=3590ms`；`threadlab --selftest` 输出 `selftest 3790 ms`。
   它同时演示了共享地址空间、每线程独立栈、原子工作队列和 join 归并。
+
+![ThreadLab 在 QEMU 中的窗口](threadlab-demo.png)
