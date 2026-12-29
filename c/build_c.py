@@ -401,6 +401,7 @@ def main() -> int:
     wdemo_mex = BUILD / "wdemo.mex"
     closetest_mex = BUILD / "closetest.mex"
     modaltest_mex = BUILD / "modaltest.mex"
+    threadlab_mex = BUILD / "threads.mex"
     for src_rel, out_path, app_name, extra in [
         ("sdk/apps/edit/main.c", edit_mex, "MiniOS Edit", []),
         ("sdk/apps/xxd/main.c", xxd_mex, "MiniOS Hex", []),
@@ -423,6 +424,7 @@ def main() -> int:
         ("sdk/apps/wdemo/main.c", wdemo_mex, "MiniOS Widgets", ["--gui"]),
         ("sdk/apps/closetest/main.c", closetest_mex, "MiniOS CloseTest", ["--gui"]),
         ("sdk/apps/modaltest/main.c", modaltest_mex, "MiniOS ModalTest", ["--gui"]),
+        ("sdk/apps/threads/main.c", threadlab_mex, "MiniOS Threads", ["--gui"]),
     ]:
         run([
             sys.executable, str(ROOT / "sdk" / "minios-sdk.py"), "build",
@@ -506,6 +508,7 @@ def main() -> int:
         ("WDEMO.MEX", wdemo_mex),
         ("CLOSETEST.MEX", closetest_mex),
         ("MODALTEST.MEX", modaltest_mex),
+        ("THREADS.MEX", threadlab_mex),
         ("CC.MEX", cc_mex),
         ("HELLO.C", CDIR / "minicc" / "examples" / "HELLO.C"),
         ("DRAW.C", CDIR / "minicc" / "examples" / "DRAW.C"),
@@ -624,7 +627,6 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-
 
 
 

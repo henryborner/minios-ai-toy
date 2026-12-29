@@ -901,3 +901,19 @@ leader 被拒的安全路径成立。
   `hdr_stdbit`（省 4,200 B）做无损去注释；`sdk/include`、`rt/include` 的正式头文件逐字未改，
   `check_header_sync.py` 通过；用 host MiniCC 不带 `-I sdk/include` 直接编译 `<minios.h>`/`<stdbit.h>`
   验证内嵌头可用。本地 `CC.BIN` 降到 **518,388 B**（`c/build/cc.bin` 同步）。
+
+---
+
+## 18. 额外 Demo：ThreadLab（THREADS.MEX）
+
+- 新增 `sdk/apps/threads/main.c`（`--gui --slim -O1`），`c/build_c.py` 的 app 列表与
+  MiniFS 打包表加入 `THREADS.MEX`（约 8.8 KB；MiniFS 剩余 405 sectors / 207,360 B）。
+- 320×200 固定 Canvas 窗口 "ThreadLab"：静态 `uint32_t g_pix[320*200]` 共享像素缓冲，
+  `_Atomic int g_next_row` 作动态行队列；4 个 worker 用 `atomic_fetch_add` 取行号，在共享
+  地址空间里按 float Mandelbrot（最多 48 迭代）写各自的行；主线程每帧 `minios_thread_create`
+  建 4 个 worker（各自 8 KB 静态栈）、`join` 全部、再 `minios_canvas_blit32` 整帧上屏并画
+  HUD。交互：方向键平移、`+/-` 缩放、`r` 重置、`q`/Esc 退出；`threads --selftest` 只算一帧
+  并打印 `[threadlab] selftest <ms> ms`。
+- QEMU 实机验证：窗口显示 320×200 的彩色 Mandelbrot 分形、HUD 为
+  `ThreadLab x4 zoom=100% render=3590ms`；`threadlab --selftest` 输出 `selftest 3790 ms`。
+  它同时演示了共享地址空间、每线程独立栈、原子工作队列和 join 归并。
