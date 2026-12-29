@@ -925,6 +925,12 @@ static void cx_fsub_ebp(CgGen *g, int disp, int size)
     emit8(g, size == 4 ? 0xD8 : 0xDC);
     cx_modrm(g, 4, 5, disp);
 }
+/* ST(0) = ST(0) * [ebp+disp]. */
+static void cx_fmul_ebp(CgGen *g, int disp, int size)
+{
+    emit8(g, size == 4 ? 0xD8 : 0xDC);
+    cx_modrm(g, 1, 5, disp);
+}
 
 /* mov ecx, [eax+disp] / mov [ebp+disp], ecx / mov [eax+disp], edx */
 static void cx_mov_ecx_eax(CgGen *g, int disp)
@@ -1363,10 +1369,39 @@ static void cx_binop_offsets(CgGen *g, Op op, Type *t, int a, int b, int r)
     cx_fstp_ebp(g, r + elem, elem);
 }
 
+/* [r] = [a] * scalar_at[s] component-wise (one real operand of `*`).
+ * GCC handles complex * real as a component scale, not by promoting the
+ * real operand to a complex with zero imaginary part; the latter turns
+ * (-inf + -0i) * (-58.125) into (inf + NaN i) while component scaling gives
+ * (inf + +0 i).  Keep the same behaviour. */
+static void cx_mul_real_offsets(CgGen *g, Type *t, int a, int s, int r)
+{
+    int elem = cx_elem_size(t);
+
+    cx_fld_ebp(g, a, elem);
+    cx_fmul_ebp(g, s, elem);
+    cx_fstp_ebp(g, r, elem);
+    cx_fld_ebp(g, a + elem, elem);
+    cx_fmul_ebp(g, s, elem);
+    cx_fstp_ebp(g, r + elem, elem);
+}
+
 static void cx_gen_bin(CgGen *g, Node *n)
 {
     Type *t = n->type;
 
+    if (n->op == OP_MUL && n->lhs && n->rhs && n->lhs->type && n->rhs->type &&
+        (cg_cx_type(n->lhs->type) != cg_cx_type(n->rhs->type))) {
+        Node *cx = cg_cx_type(n->lhs->type) ? n->lhs : n->rhs;
+        Node *rn = cx == n->lhs ? n->rhs : n->lhs;
+        int elem = cx_elem_size(t);
+        cg_cx_eval_to(g, cx, t, n->cx_tmp1);
+        cx_real_on_st(g, rn, t);
+        cx_fstp_ebp(g, n->cx_tmp2, elem);
+        cx_mul_real_offsets(g, t, n->cx_tmp1, n->cx_tmp2, n->cx_off);
+        cx_lea_eax_ebp(g, n->cx_off);
+        return;
+    }
     cg_cx_eval_to(g, n->lhs, t, n->cx_tmp1);
     cg_cx_eval_to(g, n->rhs, t, n->cx_tmp2);
     cx_binop_offsets(g, n->op, t, n->cx_tmp1, n->cx_tmp2, n->cx_off);
@@ -1689,7 +1724,6 @@ void cg_cx_gen_assign(CgGen *g, Node *n)
     cg_gen_addr(g, n->lhs);
     cx_mov_ebp_eax(g, n->assign_off);
     cx_copy_from_eax(g, n->cx_tmp1, lt->size);
-    cg_cx_eval_to(g, n->rhs, lt, n->cx_tmp2);
     {
         Op bop = OP_NONE;
         switch (n->op) {
@@ -1701,7 +1735,15 @@ void cg_cx_gen_assign(CgGen *g, Node *n)
             cg_err(g, n, "unsupported complex compound assignment");
             break;
         }
-        cx_binop_offsets(g, bop, lt, n->cx_tmp1, n->cx_tmp2, n->cx_off);
+        if (bop == OP_MUL && n->rhs && n->rhs->type &&
+            !cg_cx_type(n->rhs->type)) {
+            cx_real_on_st(g, n->rhs, lt);
+            cx_fstp_ebp(g, n->cx_tmp2, cx_elem_size(lt));
+            cx_mul_real_offsets(g, lt, n->cx_tmp1, n->cx_tmp2, n->cx_off);
+        } else {
+            cg_cx_eval_to(g, n->rhs, lt, n->cx_tmp2);
+            cx_binop_offsets(g, bop, lt, n->cx_tmp1, n->cx_tmp2, n->cx_off);
+        }
     }
     cx_mov_eax_ebp(g, n->assign_off);
     /* Copy the result frame slot through the saved destination pointer. */

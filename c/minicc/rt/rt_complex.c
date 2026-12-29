@@ -23,6 +23,7 @@
  * complex ABI anywhere.
  */
 #include <math.h>
+#include <float.h>
 
 #define CX_FLOAT 0
 #define CX_DOUBLE 1
@@ -31,55 +32,166 @@
 /* Internal double-precision complex helpers                                 */
 /* ------------------------------------------------------------------------- */
 
-static void cx_mul(double ar, double ai, double br, double bi,
+/* ISO C23 Annex G complex multiply: plain formula plus the NaN/infinity
+ * recovery box.  Written in the operand precision (float helper for float
+ * complex, double helper for double complex) so results match GCC's
+ * __mulsc3/__muldc3 runtime helpers exactly. */
+static void cx_mul(double a, double b, double c, double d,
                    double *re, double *im)
 {
-    *re = ar * br - ai * bi;
-    *im = ar * bi + ai * br;
-}
-
-/* Smith's scaled division: never overflows or underflows for large/small
- * magnitudes (the classic `(a+bi)/(c+di)` formula does).  If both components
- * come out NaN, recover the infinity/zero limits required by C23 Annex G.5.1
- * (infinite/zero, infinite/finite and finite/infinite operands). */
-static void cx_div(double ar, double ai, double br, double bi,
-                   double *re, double *im)
-{
-    double x;
-    double y;
-
-    if (fabs(br) >= fabs(bi)) {
-        double r = bi / br;
-        double den = br + bi * r;
-        x = (ar + ai * r) / den;
-        y = (ai - ar * r) / den;
-    } else {
-        double r = br / bi;
-        double den = br * r + bi;
-        x = (ar * r + ai) / den;
-        y = (ai * r - ar) / den;
-    }
+    double ac = a * c;
+    double bd = b * d;
+    double ad = a * d;
+    double bc = b * c;
+    double x = ac - bd;
+    double y = ad + bc;
 
     if (isnan(x) && isnan(y)) {
-        if (br == 0.0 && bi == 0.0 && (!isnan(ar) || !isnan(ai))) {
-            /* nonzero / zero -> infinity, sign of the zero denominator */
-            x = copysign(INFINITY, br) * ar;
-            y = copysign(INFINITY, br) * ai;
-        } else if ((isinf(ar) || isinf(ai)) && isfinite(br) && isfinite(bi)) {
-            /* infinite / finite -> box the infinities and recompute */
-            double sa = copysign(isinf(ar) ? 1.0 : 0.0, ar);
-            double sb = copysign(isinf(ai) ? 1.0 : 0.0, ai);
-            x = INFINITY * (sa * br + sb * bi);
-            y = INFINITY * (sb * br - sa * bi);
-        } else if ((isinf(br) || isinf(bi)) && isfinite(ar) && isfinite(ai)) {
-            /* finite / infinite -> signed zero */
-            double sc = copysign(isinf(br) ? 1.0 : 0.0, br);
-            double sd = copysign(isinf(bi) ? 1.0 : 0.0, bi);
-            x = 0.0 * (ar * sc + ai * sd);
-            y = 0.0 * (ai * sc - ar * sd);
+        int recalc = 0;
+        if (isinf(a) || isinf(b)) {
+            a = copysign(isinf(a) ? 1.0 : 0.0, a);
+            b = copysign(isinf(b) ? 1.0 : 0.0, b);
+            if (isnan(c)) c = copysign(0.0, c);
+            if (isnan(d)) d = copysign(0.0, d);
+            recalc = 1;
+        }
+        if (isinf(c) || isinf(d)) {
+            c = copysign(isinf(c) ? 1.0 : 0.0, c);
+            d = copysign(isinf(d) ? 1.0 : 0.0, d);
+            if (isnan(a)) a = copysign(0.0, a);
+            if (isnan(b)) b = copysign(0.0, b);
+            recalc = 1;
+        }
+        if (!recalc && (isinf(ac) || isinf(bd) || isinf(ad) || isinf(bc))) {
+            if (isnan(a)) a = copysign(0.0, a);
+            if (isnan(b)) b = copysign(0.0, b);
+            if (isnan(c)) c = copysign(0.0, c);
+            if (isnan(d)) d = copysign(0.0, d);
+            recalc = 1;
+        }
+        if (recalc) {
+            x = INFINITY * (a * c - b * d);
+            y = INFINITY * (a * d + b * c);
+        }
+    }
+    *re = x;
+    *im = y;
+}
+
+static void cx_mulf(float a, float b, float c, float d,
+                    float *re, float *im)
+{
+    float ac = a * c;
+    float bd = b * d;
+    float ad = a * d;
+    float bc = b * c;
+    float x = ac - bd;
+    float y = ad + bc;
+
+    if (isnan(x) && isnan(y)) {
+        int recalc = 0;
+        if (isinf(a) || isinf(b)) {
+            a = copysignf(isinf(a) ? 1.0f : 0.0f, a);
+            b = copysignf(isinf(b) ? 1.0f : 0.0f, b);
+            if (isnan(c)) c = copysignf(0.0f, c);
+            if (isnan(d)) d = copysignf(0.0f, d);
+            recalc = 1;
+        }
+        if (isinf(c) || isinf(d)) {
+            c = copysignf(isinf(c) ? 1.0f : 0.0f, c);
+            d = copysignf(isinf(d) ? 1.0f : 0.0f, d);
+            if (isnan(a)) a = copysignf(0.0f, a);
+            if (isnan(b)) b = copysignf(0.0f, b);
+            recalc = 1;
+        }
+        if (!recalc && (isinf(ac) || isinf(bd) || isinf(ad) || isinf(bc))) {
+            if (isnan(a)) a = copysignf(0.0f, a);
+            if (isnan(b)) b = copysignf(0.0f, b);
+            if (isnan(c)) c = copysignf(0.0f, c);
+            if (isnan(d)) d = copysignf(0.0f, d);
+            recalc = 1;
+        }
+        if (recalc) {
+            x = INFINITY * (a * c - b * d);
+            y = INFINITY * (a * d + b * c);
+        }
+    }
+    *re = x;
+    *im = y;
+}
+
+/* Double precision complex division: scaled-ratio algorithm (same structure
+ * as GCC's libgcc __divdc3 on i386) with the Annex G recovery cases. */
+static void cx_div(double a, double b, double c, double d,
+                   double *re, double *im)
+{
+    const double RBIG = DBL_MAX / 2.0;
+    const double RMIN = DBL_MIN;
+    const double RMIN2 = DBL_EPSILON;
+    const double RMINSCAL = 1.0 / DBL_EPSILON;
+    const double RMAX2 = RBIG * RMIN2;
+    double denom, ratio, x, y;
+
+    if (fabs(c) < fabs(d)) {
+        if (fabs(d) >= RBIG) {
+            a = a / 2.0; b = b / 2.0; c = c / 2.0; d = d / 2.0;
+        }
+        if (fabs(d) < RMIN2) {
+            a = a * RMINSCAL; b = b * RMINSCAL;
+            c = c * RMINSCAL; d = d * RMINSCAL;
+        } else if (((fabs(a) < RMIN) && (fabs(b) < RMAX2) && (fabs(d) < RMAX2)) ||
+                   ((fabs(b) < RMIN) && (fabs(a) < RMAX2) && (fabs(d) < RMAX2))) {
+            a = a * RMINSCAL; b = b * RMINSCAL;
+            c = c * RMINSCAL; d = d * RMINSCAL;
+        }
+        ratio = c / d;
+        denom = (c * ratio) + d;
+        if (fabs(ratio) > RMIN) {
+            x = ((a * ratio) + b) / denom;
+            y = ((b * ratio) - a) / denom;
+        } else {
+            x = ((c * (a / d)) + b) / denom;
+            y = ((c * (b / d)) - a) / denom;
+        }
+    } else {
+        if (fabs(c) >= RBIG) {
+            a = a / 2.0; b = b / 2.0; c = c / 2.0; d = d / 2.0;
+        }
+        if (fabs(c) < RMIN2) {
+            a = a * RMINSCAL; b = b * RMINSCAL;
+            c = c * RMINSCAL; d = d * RMINSCAL;
+        } else if (((fabs(a) < RMIN) && (fabs(b) < RMAX2) && (fabs(c) < RMAX2)) ||
+                   ((fabs(b) < RMIN) && (fabs(a) < RMAX2) && (fabs(c) < RMAX2))) {
+            a = a * RMINSCAL; b = b * RMINSCAL;
+            c = c * RMINSCAL; d = d * RMINSCAL;
+        }
+        ratio = d / c;
+        denom = (d * ratio) + c;
+        if (fabs(ratio) > RMIN) {
+            x = ((b * ratio) + a) / denom;
+            y = (b - (a * ratio)) / denom;
+        } else {
+            x = (a + (d * (b / c))) / denom;
+            y = (b - (d * (a / c))) / denom;
         }
     }
 
+    if (isnan(x) && isnan(y)) {
+        if (c == 0.0 && d == 0.0 && (!isnan(a) || !isnan(b))) {
+            x = copysign(INFINITY, c) * a;
+            y = copysign(INFINITY, c) * b;
+        } else if ((isinf(a) || isinf(b)) && isfinite(c) && isfinite(d)) {
+            a = copysign(isinf(a) ? 1.0 : 0.0, a);
+            b = copysign(isinf(b) ? 1.0 : 0.0, b);
+            x = INFINITY * (a * c + b * d);
+            y = INFINITY * (b * c - a * d);
+        } else if ((isinf(c) || isinf(d)) && isfinite(a) && isfinite(b)) {
+            c = copysign(isinf(c) ? 1.0 : 0.0, c);
+            d = copysign(isinf(d) ? 1.0 : 0.0, d);
+            x = 0.0 * (a * c + b * d);
+            y = 0.0 * (b * c - a * d);
+        }
+    }
     *re = x;
     *im = y;
 }
@@ -542,22 +654,37 @@ void __rt_cdiv_d(const double *a, const double *b, double *out)
 
 void __rt_cmul_f(const float *a, const float *b, float *out)
 {
-    double re;
-    double im;
-    cx_mul((double)a[0], (double)a[1], (double)b[0], (double)b[1],
-           &re, &im);
-    out[0] = (float)re;
-    out[1] = (float)im;
+    cx_mulf(a[0], a[1], b[0], b[1], &out[0], &out[1]);
 }
 
+/* For float complex division GCC's i386 libgcc uses the simple formula in
+ * double precision (hardware double) then rounds once to float; the NaN
+ * recovery uses the original float operands.  Match that bit-for-bit. */
 void __rt_cdiv_f(const float *a, const float *b, float *out)
 {
-    double re;
-    double im;
-    cx_div((double)a[0], (double)a[1], (double)b[0], (double)b[1],
-           &re, &im);
-    out[0] = (float)re;
-    out[1] = (float)im;
+    double aa = a[0], bb = a[1], cc = b[0], dd = b[1];
+    float x = (float)((aa * cc + bb * dd) / (cc * cc + dd * dd));
+    float y = (float)((bb * cc - aa * dd) / (cc * cc + dd * dd));
+    float fa = a[0], fb = a[1], fc = b[0], fd = b[1];
+
+    if (isnan(x) && isnan(y)) {
+        if (fc == 0.0f && fd == 0.0f && (!isnan(fa) || !isnan(fb))) {
+            x = copysignf(INFINITY, fc) * fa;
+            y = copysignf(INFINITY, fc) * fb;
+        } else if ((isinf(fa) || isinf(fb)) && isfinite(fc) && isfinite(fd)) {
+            fa = copysignf(isinf(fa) ? 1.0f : 0.0f, fa);
+            fb = copysignf(isinf(fb) ? 1.0f : 0.0f, fb);
+            x = INFINITY * (fa * fc + fb * fd);
+            y = INFINITY * (fb * fc - fa * fd);
+        } else if ((isinf(fc) || isinf(fd)) && isfinite(fa) && isfinite(fb)) {
+            fc = copysignf(isinf(fc) ? 1.0f : 0.0f, fc);
+            fd = copysignf(isinf(fd) ? 1.0f : 0.0f, fd);
+            x = 0.0f * (fa * fc + fb * fd);
+            y = 0.0f * (fb * fc - fa * fd);
+        }
+    }
+    out[0] = x;
+    out[1] = y;
 }
 
 /* ------------------------------------------------------------------------- */
