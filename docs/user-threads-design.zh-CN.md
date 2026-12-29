@@ -1,6 +1,6 @@
 # MiniOS 共享地址空间用户线程设计（v3，两轮独立评审后定稿）
 
-状态：**设计 v3；阶段 A 已实现**。日期：2026-12-16。基于 `v2-protected-c`
+状态：**设计 v3；阶段 A、B 已实现；阶段 C/D 进行中**。日期：2026-12-16。基于 `v2-protected-c`
 （代码基线 `2c70f6f`）。
 
 > v1 经独立评审，发现 6 个 blocker（vm 引用计数与 join 冲突、强杀路径提前 FREE、同步清组会阻塞、
@@ -353,8 +353,8 @@ struct minios_thread_req {
 - `stack_top` 16 字节对齐且 `stack_top >= USER_BASE + 32`、**`[stack_top-32, stack_top)` 可写**
   （trampoline 实际用 `sub esp,12; push ecx; call` = 20 字节，留 32 字节余量；更大栈由调用者保证）；
 - 调用者必须是用户 task 且 `tasks[current].vm != 0`；
-- `vm->refs >= VM_MAX_THREADS` → 失败；（建议 `VM_MAX_THREADS=32`；`task_alloc_slot` 满了会
-  `task_tables_grow`，可以顺便测 task 表扩容。）
+- **不设固定的每进程线程上限**：线程数只受可用内存和 task 表限制（`task_alloc_slot` 满时
+  `task_tables_grow` 扩容）；只对 u16 的 `vm->refs` 加防回绕检查（接近 0xFFFF 时返回 ENOMEM）。
 - 创建成功后新线程 `vm->refs++`；任何失败路径不得留下 refs/槽。
 
 ### 5.2 用户库 API（`minios.h` + `rt_minios.c`）
@@ -435,7 +435,7 @@ int sys_thread_create_from_user(struct minios_thread_req *ureq) {
     if (current_task <= 0 || !tasks[current_task].vm) return -1;
     copy req; validate entry / trampoline / stack_top / flags;   /* §5.1 */
     vm = tasks[current_task].vm;
-    if (vm->refs >= VM_MAX_THREADS) return -1;
+    if (vm->refs >= 0xFFFFu) return -1;   /* u16 guard; no fixed thread cap */
     slot = task_alloc_slot();  if (slot < 0) return -1;
     if (!task_alloc_thread_kstack(slot)) { free; return -1; }   /* 仅 kstack + 本线程 fds 页 */
     init per-thread fields (§4.3), state=READY, joinable=1, pid=next_pid++,
@@ -661,7 +661,7 @@ vm 活到最后一个槽退休，所以不会 UAF。
 | T13 | `minios_kill(leader_pid)`：带 worker 的进程 | 组全灭；wait=0xFFFF；无泄漏 |
 | T14 | `minios_kill(worker_tid)`：只杀 worker | leader 存活；join 得 0xFFFF |
 | T15 | worker 里 `minios_serial_write`（仅它一个在写） | 串口出现标记，随后 `[thread] ALL PASS` |
-| T16 | 线程数达 `VM_MAX_THREADS` 后 create（32 含 leader 和仍挂 vm 的僵尸 → 无僵尸时最多 31 个 worker） | -1；已有线程仍正常 |
+| T16 | 线程数**不设固定上限**：按内存/task 表决定；测试用 20 个线程触发 `task_tables_grow` | 全部成功，无泄漏（T25） |
 | T17 | `minios_task_list` 能看到线程（逐 tid） | 数量/名字对了即可 |
 | T18 | 两个线程同时 join 同一目标 | 仅一个成功（0），另一个 -1 |
 | T19 | `join` 前目标被 kill(worker) | join 得 0xFFFF |
@@ -709,7 +709,7 @@ vm 活到最后一个槽退休，所以不会 UAF。
 4. **`SYS_THREAD=47` + op 在 EBX + req 结构体指针** 的 ABI 形式；op 4 预留。
 5. **join 不能 join leader**（leader 用 wait）；leader 退出会放弃所有未 join 的 worker 状态。
 6. **运行库线程安全不在 v1**——线程函数只用 `minios_*`/原子/自定义同步。
-7. `VM_MAX_THREADS=32` 是否合适；满时返回 -1/ENOMEM。（地址空间已改为按内存动态分配，没有 64 的固定池。）
+7. 线程数不设固定上限，只受可用内存 / task 表限制（按用户反馈，地址空间也没有 64 的固定池）。
 8. 是否要增加 `SYS_THREAD_EXIT_GROUP` 显式 op（当前"leader 退出=组退出"就够了）。
 9. 现有 ui-runtime-v2 文档设想的 `SYS_SYNC` 仍未实现：是否在 E 阶段加入 futex 式等待。
 10. STOP/CONT/信号组语义、强杀持锁线程的安全点：v1 已知限制，后续再设计。
@@ -814,3 +814,42 @@ leader 被拒的安全路径成立。
   `reap_pending` 还留着才被发现，新 reaper 会清它）；reaper 的 retire/drop_vm 段包在
   `irq_save_flags/irq_restore_flags` 里；`vm_put_slot` 加 `refs==0` 双释放防回绕；删除无用且
   现在会空解引用的 `task_clear_all()`（`switch_task` 仍未用、保留）。
+
+---
+
+## 16. 阶段 B 实现记录（已提交）
+
+- 内核：`k_syscalls[47]` → `[48]`，下标 47 = `sys_thread_call`，`syscall_handler` 边界改为
+  `< 48`。`SYS_THREAD` 四个 op：0 CREATE（EBX=0，ECX 是 `kernel_thread_req` 指针）、
+  1 EXIT（ECX=status，不返回）、2 JOIN（ECX=tid，EDX=status_out 指针或 0）、3 SELF。
+- `struct kernel_thread_req { entry, arg, stack_top, trampoline, flags }` 与 SDK 的
+  `struct minios_thread_req` 同布局。CREATE 校验：req 可读、flags==0、entry/trampoline 落在
+  已映射用户页、stack_top 16 字节对齐且 `[stack_top-32, stack_top)` 可写、
+  `stack_top >= USER_BASE+32`；immediate JMP 的初始 frame：`EDX=entry`, `ECX=arg`,
+  `EIP=trampoline`, `ESP=stack_top`, CS/SS/EFLAGS 同普通任务（`task_init_kernel_context`）。
+- `task_alloc_runtime` 拆出 `task_alloc_thread_res(slot, kpages)`：线程只分配自己的 guarded
+  kstack（`kpages=2` → 3 页含 guard）和 4 KB fd 页，**不** `task_fill_pd`、不建新页表，
+  `tasks[slot].vm = 调用者 vm; vm->refs++`；失败走 `task_abort_slot`。
+- 线程私有字段初始化：joinable=1, join_taken=0, join_tid=0, parent_pid=0, joinable worker 的
+  console 继承创建者、pipe/dup/stdio 清零、fpu_task_default、name 继承创建者、last_errno=0；
+  不写 `last_created_slot`，不设固定线程数上限（只检查 u16 refs 回绕）。
+- `task_exit` 在置 DONE 之后若 `joinable` 调 `thread_wake_joiners`（扫描 `BLOCKED &&
+  join_tid==tid` → READY）；worker 的退出状态留在 `exit_code`，reaper 释放 kstack/fds 但
+  `task_can_retire` 因 `joinable && !join_taken` 保留槽和 vm 引用给 join。
+- `thread_join_syscall`：入口验 status_out；DONE 时在 IF=0 段内重验可写、置 join_taken、快照
+  status 并立即写回；随后等 freeing/`task_free_frames`，醒来重读 state（可能已被 task0 reaper
+  退休），仅仍 DONE 且可退休时才 `task_retire_slot`；未完成则 join_tid=tid、BLOCKED、
+  `sched_yield` 循环重查。join 自己/leader/非 joinable/不同 vm/已领取/未知 tid → -1。
+- `minios_getpid()` 改为返回 `vm->pid`（同组一致），`minios_thread_self()` 返回 tid；
+  `minios_thread_self`/`minios_thread_exit`/`minios_thread_join`/`minios_thread_create`
+  实现在 `rt_minios.c`，原型与 `struct minios_thread_req` 进 `sdk/include/minios.h`、
+  `c/minicc/rt/include/minios.h`（逐字节一致）和 `builtin_inc.c` 的 `hdr_minios`。
+- runtime：`rt_syscall.h` 加 `SYS_THREAD 47` + `sys_thread_*` 内联；`rt_start.asm` 新增全局
+  `__rt_thread_start`（`cld; fninit; fldcw [rt_fpu_cw]; and esp,-16; sub esp,12; push ecx;
+  call edx; mov ecx,eax; mov ebx,1; mov eax,47; int 0x80; jmp $`）。`build_minicc.py` 的两个
+  公共符号表（full + slim）加入四个 `minios_thread_*`；重新生成 runtime blob/host/CC。
+- 新 fixture `c/tests/sdk_fixtures/thread_test.c`（THREAD.MEX）+ `c/tests/thread_test.py`，
+  CI 在 pipe 测试后新增步骤。阶段 B 当前本地实跑 17 项全 PASS（T1、T2、T3 atomic 40000、
+  T4 join 阻塞、T5 自旋锁、T6 栈隔离、T7 无效 CREATE、T8 无效 JOIN、T9 100 次循环无泄漏、
+  T10 共享内存、T11 每线程 fd、T15 worker 串口、T17 pid/tid、T18 thread_exit(55)、
+  T21 坏 status_out 不消费目标、T22 僵尸保留、T25 20 线程触发 task 表扩容）。

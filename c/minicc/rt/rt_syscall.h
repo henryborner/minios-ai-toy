@@ -54,6 +54,7 @@
 #define SYS_READDIR_PATH 43
 #define SYS_DISK_INFO    44
 #define SYS_NET          45
+#define SYS_THREAD       47
 
 #define MINIOS_PIPE_RESET       0
 #define MINIOS_PIPE_WRITE       1
@@ -396,6 +397,23 @@ static inline int sys_readdir_path(const char *path, uint32_t index,
 
 static inline int sys_disk_info(struct minios_diskinfo *out) {
     return (int)(int32_t)minios_syscall1(SYS_DISK_INFO, (uint32_t)out);
+}
+
+/* SYS_THREAD: EBX=op (0 create / 1 exit / 2 join / 3 self), ECX/EDX args. */
+static inline int sys_thread_create(uint32_t req_ptr) {
+    return (int)(int32_t)minios_syscall2(SYS_THREAD, 0u, req_ptr);
+}
+
+static inline void sys_thread_exit(uint32_t status) {
+    (void)minios_syscall2(SYS_THREAD, 1u, status);
+}
+
+static inline int sys_thread_join(uint32_t tid, uint32_t status_out) {
+    return (int)(int32_t)minios_syscall3(SYS_THREAD, 2u, tid, status_out);
+}
+
+static inline int sys_thread_self(void) {
+    return (int)(int32_t)minios_syscall2(SYS_THREAD, 3u, 0u);
 }
 
 #endif /* MINICC_RT_SYSCALL_H */

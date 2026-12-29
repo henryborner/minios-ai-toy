@@ -498,3 +498,32 @@ int minios_pipe(int op, int id, void *buf, uint32_t len) {
 int minios_poll_ctrl_c(void) {
     return sys_poll_ctrl_c();
 }
+
+/* ---- User threads (SYS_THREAD) ---- */
+extern void __rt_thread_start(void);
+
+int minios_thread_create(int (*entry)(void *), void *arg, void *stack_top) {
+    if (!entry || !stack_top)
+        return -1;
+    struct minios_thread_req req;
+    req.entry = (uint32_t)(uintptr_t)entry;
+    req.arg = (uint32_t)(uintptr_t)arg;
+    req.stack_top = (uint32_t)(uintptr_t)stack_top;
+    req.trampoline = (uint32_t)(uintptr_t)&__rt_thread_start;
+    req.flags = 0;
+    return sys_thread_create((uint32_t)(uintptr_t)&req);
+}
+
+int minios_thread_join(int tid, int *status) {
+    return sys_thread_join((uint32_t)tid, (uint32_t)(uintptr_t)status);
+}
+
+void minios_thread_exit(int status) {
+    sys_thread_exit((uint32_t)status);
+    for (;;) {
+    }
+}
+
+int minios_thread_self(void) {
+    return sys_thread_self();
+}

@@ -251,6 +251,8 @@ PUBLIC_FUNCTIONS = [
     # rt_minios.c
     "minios_ticks_ms", "minios_sleep_ms", "minios_spawn", "minios_spawn_args",
     "minios_wait",
+    "minios_thread_create", "minios_thread_join", "minios_thread_exit",
+    "minios_thread_self",
     "minios_serial_write", "minios_serial_read", "minios_beep",
     "minios_sync", "minios_getchar_nb",
     "minios_canvas_open", "minios_canvas_close", "minios_canvas_clear",
@@ -379,6 +381,8 @@ SLIM_PUBLIC_FUNCTIONS = [
     # rt_minios.c - MiniOS canvas / task API
     "minios_ticks_ms", "minios_sleep_ms", "minios_spawn",
     "minios_spawn_args", "minios_wait",
+    "minios_thread_create", "minios_thread_join", "minios_thread_exit",
+    "minios_thread_self",
     "minios_serial_write", "minios_serial_read", "minios_beep",
     "minios_sync", "minios_getchar_nb",
     "minios_canvas_open", "minios_canvas_close", "minios_canvas_clear",

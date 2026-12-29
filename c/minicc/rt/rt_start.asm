@@ -14,6 +14,7 @@
         global _ump_header
         global _rt_user_main
         global _rt_magic_slot
+        global __rt_thread_start
 
         extern rt_init
         extern rt_fini
@@ -101,6 +102,29 @@ _start:
 .hang:
         pause
         jmp     .hang
+
+; -----------------------------------------------------------------------------
+;  __rt_thread_start - first user code of a thread created by SYS_THREAD CREATE
+;    kernel iret: EIP=here, ESP=stack_top (16-byte aligned)
+;    EDX = int entry(void *arg), ECX = arg
+;    Build a normal cdecl call frame (callee sees ESP % 16 == 12), call entry,
+;    then exit only this thread with EAX as the status.
+; -----------------------------------------------------------------------------
+__rt_thread_start:
+        cld
+        fninit
+        fldcw   [rt_fpu_cw]
+        and     esp, 0xFFFFFFF0
+        sub     esp, 12
+        push    ecx
+        call    edx
+        mov     ecx, eax            ; status -> SYS_THREAD a2
+        mov     ebx, 1              ; op EXIT
+        mov     eax, 47             ; SYS_THREAD
+        int     0x80
+.thr_hang:
+        pause
+        jmp     .thr_hang
 
         section .rodata
         align 4

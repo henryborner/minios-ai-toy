@@ -204,6 +204,23 @@ struct minios_spawn_req {
 };
 #endif
 
+/* ---- User threads (SYS_THREAD = 47) ---- */
+#define MINIOS_THREAD_CREATE 0u
+#define MINIOS_THREAD_EXIT   1u
+#define MINIOS_THREAD_JOIN   2u
+#define MINIOS_THREAD_SELF   3u
+
+#ifndef MINIOS_THREAD_REQ_DEFINED
+#define MINIOS_THREAD_REQ_DEFINED
+struct minios_thread_req {
+    uint32_t entry;      /* int entry(void *arg) */
+    uint32_t arg;
+    uint32_t stack_top;  /* 16-byte aligned, at least 32 writable bytes below */
+    uint32_t trampoline; /* runtime __rt_thread_start */
+    uint32_t flags;      /* must be 0 */
+};
+#endif
+
 /* ---- 256-colour palette helpers matching gui.c set_palette() ---- */
 static inline uint8_t minios_rgb(uint8_t r, uint8_t g, uint8_t b) {
     return (uint8_t)(16u + ((r * 5u + 127u) / 255u) * 36u +
@@ -247,6 +264,12 @@ int minios_spawn(const char *name);
 int minios_spawn_args(const char *name, const char **argv, int argc);
 int minios_spawn_ex(const struct minios_spawn_req *req);
 int minios_wait(int pid, int nohang);
+
+/* ---- User threads ---- */
+int minios_thread_create(int (*entry)(void *), void *arg, void *stack_top);
+int minios_thread_join(int tid, int *status);
+void minios_thread_exit(int status);
+int minios_thread_self(void);
 
 /* ---- Serial / misc hardware ---- */
 int minios_serial_write(const void *buf, uint32_t len);

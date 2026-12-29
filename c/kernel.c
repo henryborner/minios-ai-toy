@@ -3873,18 +3873,26 @@ static int task_guard_pte(u8 *base, int present) {
     return 1;
 }
 
-static int task_alloc_runtime(int slot, int kpages) {
+/* Per-task kernel resources: guarded kernel stack + private fd table page.
+ * Shared by ordinary processes and user threads; the caller decides whether
+ * a fresh page directory is needed (task_alloc_runtime adds task_fill_pd). */
+static int task_alloc_thread_res(int slot, int kpages) {
     tasks[slot].kstack = (u8 *)kernel_alloc_low_pages_zero((u32)(kpages + 1));
     tasks[slot].kstack_pages = (u16)(kpages + 1);
     tasks[slot].fds = (struct fd_entry *)kernel_alloc_low_pages_zero(1);
-    if (!tasks[slot].kstack || !tasks[slot].fds ||
-        !task_fill_pd(slot))
+    if (!tasks[slot].kstack || !tasks[slot].fds)
         return 0;
     /* Lowest page is a guard: present=0 in the shared direct map. */
     task_guard_pte(tasks[slot].kstack, 0);
     for (int f = 0; f < MAX_FDS; f++)
         tasks[slot].fds[f].used = 0;
     return 1;
+}
+
+static int task_alloc_runtime(int slot, int kpages) {
+    if (!task_alloc_thread_res(slot, kpages))
+        return 0;
+    return task_fill_pd(slot);
 }
 
 static int task_create(const char *name, const u8 *src, const u8 *end) {
@@ -4750,6 +4758,17 @@ static void flush_console_prompts(void) {
     }
 }
 
+/* Wake every task blocked in SYS_THREAD JOIN on this thread's tid.  The
+ * caller (an exiting worker) holds interrupts off; waking a joiner only flips
+ * it to TASK_READY, the joiner itself re-checks and claims the exit status. */
+static void thread_wake_joiners(int slot) {
+    u32 tid = tasks[slot].pid;
+    for (int t = 1; t < task_cap; t++) {
+        if (tasks[t].state == TASK_BLOCKED && tasks[t].join_tid == tid)
+            tasks[t].state = TASK_READY;
+    }
+}
+
 static void task_exit(u32 status) {
     int me = current_task;
     int cid = tasks[me].console_id;
@@ -4760,6 +4779,8 @@ static void task_exit(u32 status) {
     tasks[me].state = TASK_DONE;
     tasks[me].reap_pending = 1;
     tasks[me].frames_freed = 0;
+    if (tasks[me].joinable)
+        thread_wake_joiners(me);
     wake_parent(me);
     /* The current kernel stack must stay mapped until we switch away. */
     set_cr3((u32)sched_safe_pdpt);
@@ -9936,6 +9957,211 @@ static void sys_fdc_lock_wait_call(u32 arg, u32 frame) {
     SYS_RET(frame) = (u32)(locked ? waited : 0);
 }
 
+/* --------------------------------------------------------------------- */
+/* SYS_THREAD (47): shared-address-space user threads, stage B           */
+/* --------------------------------------------------------------------- */
+
+/* Wire layout of struct minios_thread_req (sdk/include/minios.h). */
+struct kernel_thread_req {
+    u32 entry;
+    u32 arg;
+    u32 stack_top;
+    u32 trampoline;
+    u32 flags;
+};
+
+/* SYS_THREAD op 0.  Creates a new task slot that shares the caller's vmspace
+ * (the same page directory/code/heap).  The new task gets its own guarded
+ * kernel stack, its own (empty) fd page, its own FPU state and its own exit
+ * status.  The caller provides its user stack.  On entry the runtime assembly
+ * trampoline has EDX=entry, ECX=arg and ESP=stack_top (16-byte aligned). */
+static int thread_create_syscall(u32 ureq) {
+    struct kernel_thread_req req;
+    int me = current_task;
+    if (me <= 0 || me >= task_cap || !tasks[me].vm) {
+        task_set_errno(K_EINVAL);
+        return -1;
+    }
+    if (!copy_from_user(&req, ureq, sizeof(req))) {
+        task_set_errno(K_EFAULT);
+        return -1;
+    }
+    if (req.flags != 0u || req.entry == 0u || req.trampoline == 0u ||
+        !user_ptr_ok(req.entry, 1u) || !user_ptr_ok(req.trampoline, 1u) ||
+        (req.stack_top & 15u) != 0u ||
+        req.stack_top < USER_BASE + 32u ||
+        !user_ptr_writable(req.stack_top - 32u, 32u)) {
+        task_set_errno(K_EINVAL);
+        return -1;
+    }
+    struct vmspace *vm = tasks[me].vm;
+    if (vm->refs >= 0xFFFFu) {
+        task_set_errno(K_ENOMEM);
+        return -1;
+    }
+    int slot = task_alloc_slot();
+    if (slot < 0) {
+        task_set_errno(K_ENOMEM);
+        return -1;
+    }
+    /* From here on failure must abort the slot (task_abort_slot drops the
+     * vm reference and the partially allocated kstack/fd page). */
+    struct task *nt = &tasks[slot];
+    nt->vm = vm;
+    vm->refs++;
+    nt->state = TASK_DONE;      /* not runnable until fully constructed */
+    nt->reap_pending = 0;
+    nt->frames_freed = 0;
+    nt->freeing = 0;
+    nt->joinable = 1;
+    nt->join_taken = 0;
+    nt->join_tid = 0;
+    nt->stop_prev_state = 0;
+    nt->pid = next_pid++;
+    nt->parent_pid = 0;
+    nt->waiting_pid = WAIT_NONE;
+    nt->wait_status = 0;
+    nt->sleep_until = 0;
+    nt->exit_code = 0;
+    nt->cpu_ticks = 0;
+    nt->wait_pipe = 0;
+    nt->wait_pipe_write = 0;
+    nt->pipe_w_id = 0;
+    nt->pipe_r_id = 0;
+    nt->stdio_in_pipe = 0;
+    nt->stdio_out_pipe = 0;
+    for (int di = 0; di < NPIPES; di++) {
+        nt->pipe_dup_r[di] = 0;
+        nt->pipe_dup_w[di] = 0;
+    }
+    nt->bg = 0;
+    nt->is_shell = 0;
+    nt->esc_pos = 0;
+    nt->esc_len = 0;
+    nt->console_id = tasks[me].console_id;
+    nt->kill_pending = 0;
+    nt->sig_pending = 0;
+    nt->sig_ignored = 0;
+    nt->wait_kbd = 0;
+    nt->wait_fdc = 0;
+    nt->wait_canvas = 0;
+    nt->wait_mutex = 0;
+    nt->last_errno = 0;
+    nt->canvas_handle = 0;
+    nt->modal_depth = 0;
+    fpu_task_default(nt->fpu);
+    task_set_name(slot, tasks[me].name);
+    if (!task_alloc_thread_res(slot, 2)) {
+        task_abort_slot(slot);
+        task_set_errno(K_ENOMEM);
+        return -1;
+    }
+    /* The new thread starts in the runtime trampoline; task_first_entry does
+     * popa then iretd: frame[0..7] are EDI,ESI,EBP,ESP,EBX,EDX,ECX,EAX. */
+    u32 top = (u32)(nt->kstack + nt->kstack_pages * 4096u);
+    u32 *frame = (u32 *)(top - 52u);
+    for (int i = 0; i < 13; i++)
+        frame[i] = 0;
+    frame[5] = req.entry;       /* EDX after popa */
+    frame[6] = req.arg;         /* ECX after popa */
+    frame[8] = req.trampoline;  /* EIP */
+    frame[9] = 0x1B;            /* CS: Ring 3 */
+    frame[10] = 0x202;          /* EFLAGS: IF set, bit 1 fixed */
+    frame[11] = req.stack_top;  /* user ESP, 16-byte aligned */
+    frame[12] = 0x23;           /* SS: user data */
+    task_init_kernel_context(slot, frame);
+    nt->kstack_top = top;
+    nt->state = TASK_READY;
+    return (int)nt->pid;
+}
+
+/* SYS_THREAD op 2.  Returns 0 and stores the target's exit status, or -1 on
+ * error.  join_taken is claimed before any sleeping cleanup; afterwards the
+ * reaper may retire the target slot concurrently, so state is re-read. */
+static int thread_join_syscall(u32 tid, u32 ustatus) {
+    int me = current_task;
+    if (me <= 0 || me >= task_cap || !tasks[me].vm || tid == 0u) {
+        task_set_errno(K_EINVAL);
+        return -1;
+    }
+    if (ustatus != 0u && !user_ptr_writable(ustatus, 4u)) {
+        task_set_errno(K_EFAULT);
+        return -1;
+    }
+    for (;;) {
+        int t = find_pid(tid);
+        if (t <= 0 || t == me || !tasks[t].joinable || tasks[t].join_taken ||
+            tasks[t].vm != tasks[me].vm) {
+            task_set_errno(K_EINVAL);
+            return -1;
+        }
+        if (tasks[t].state == TASK_DONE) {
+            /* Re-check the output pointer in the same non-preemptible section
+             * as the claim: a sibling thread may have shrunk the heap while we
+             * were blocked in sched_yield(). */
+            if (ustatus != 0u && !user_ptr_writable(ustatus, 4u)) {
+                task_set_errno(K_EFAULT);
+                return -1;
+            }
+            tasks[t].join_taken = 1;
+            u32 status = tasks[t].exit_code;
+            if (ustatus != 0u)
+                *(volatile u32 *)ustatus = status;
+            for (;;) {
+                u32 flags = irq_save_flags();
+                if (tasks[t].state != TASK_DONE) {
+                    /* already FREE: the task0 reaper retired it after our
+                     * join_taken claim (or something else went wrong). */
+                    irq_restore_flags(flags);
+                    break;
+                }
+                if (tasks[t].freeing) {
+                    irq_restore_flags(flags);
+                    sched_yield();
+                    continue;
+                }
+                if (!tasks[t].frames_freed) {
+                    irq_restore_flags(flags);
+                    task_free_frames(t);
+                    continue;
+                }
+                if (task_can_retire(t))
+                    task_retire_slot(t);
+                irq_restore_flags(flags);
+                break;
+            }
+            return 0;
+        }
+        tasks[me].join_tid = tid;
+        tasks[me].state = TASK_BLOCKED;
+        sched_yield();
+        tasks[me].join_tid = 0;
+    }
+}
+
+static void sys_thread_call(u32 arg, u32 frame) {
+    (void)arg;
+    u32 op = SYS_ARG1(frame);
+    u32 a2 = SYS_ARG2(frame);
+    u32 a3 = SYS_ARG3(frame);
+    int r = -1;
+    if (op == 0u) {
+        r = thread_create_syscall(a2);
+    } else if (op == 1u) {
+        /* EXIT(status): only this worker ends; leader/process exit semantics
+         * (and destroying the whole group) arrive with stage C. */
+        task_exit(a2);
+    } else if (op == 2u) {
+        r = thread_join_syscall(a2, a3);
+    } else if (op == 3u) {
+        r = (current_task > 0 && current_task < task_cap)
+                ? (int)tasks[current_task].pid : -1;
+    } else {
+        task_set_errno(K_EINVAL);
+    }
+    SYS_RET(frame) = (u32)r;
+}
+
 static void sys_proc_ctl(u32 arg, u32 frame) {
     (void)arg;
     u32 op = SYS_ARG1(frame);
@@ -9948,8 +10174,10 @@ static void sys_proc_ctl(u32 arg, u32 frame) {
     } else if (op == 2) {
         r = task_bg_pid(a1);
     } else if (op == 3) {
-        r = (current_task > 0 && current_task < task_cap)
-                ? (int)tasks[current_task].pid : 0;
+        if (current_task > 0 && current_task < task_cap)
+            r = tasks[current_task].vm
+                    ? (int)tasks[current_task].vm->pid
+                    : (int)tasks[current_task].pid;
     } else if (op == 4) {
         r = (current_task > 0 && current_task < task_cap)
                 ? (int)tasks[current_task].console_id : 0;
@@ -10482,7 +10710,7 @@ static void sys_net(u32 arg, u32 frame) {
     }
 }
 
-static const syscall_fn_t k_syscalls[47] = {
+static const syscall_fn_t k_syscalls[48] = {
     0,                      /*  0: unused */
     sys_print,              /*  1: print C string */
     sys_exit_now,           /*  2: exit(0) */
@@ -10529,7 +10757,8 @@ static const syscall_fn_t k_syscalls[47] = {
     sys_readdir_path,       /* 43: readdir path */
     sys_disk_info,          /* 44: disk info */
     sys_net,                /* 45: net ctl */
-    sys_win_ctl             /* 46: v2.1 multi-window ctl */
+    sys_win_ctl,            /* 46: v2.1 multi-window ctl */
+    sys_thread_call         /* 47: shared-address-space user threads */
 };
 
 void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
@@ -10543,7 +10772,7 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
     }
     if (!(number == 38u && arg == 15u))
         task_set_errno(0);
-    if (number < 47u && k_syscalls[number]) {
+    if (number < 48u && k_syscalls[number]) {
         k_syscalls[number](arg, frame);
     } else {
         task_set_errno(K_ENOSYS);
@@ -10796,11 +11025,6 @@ void kmain(void) {
             __asm__ __volatile__("hlt");
     }
 }
-
-
-
-
-
 
 
 
