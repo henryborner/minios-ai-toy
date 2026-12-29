@@ -893,5 +893,11 @@ leader 被拒的安全路径成立。
   worker 杀自己的 leader 被拒(0) 且都活着、leader 退出时阻塞在 join 的 worker 一起清掉
   无泄漏、worker 调旧 `SYS_EXIT_STATUS(7)` 只结束自己 + join=7、leader 退出时已 reap 但未
   join 的 DONE worker 僵尸被放弃并回收无泄漏。当前 fixture 共 **24 项全 PASS**；
-  smoke、SDK 6/6、Shell 8/8、k9、pipe T1–T19 本地回归全过。build：kernel 185,384 B ≤
+  smoke、SDK 6/6、Shell 8/8、k9、pipe T1–T19 本地回归全过。build：kernel 185,432 B ≤
   262,144、BSS end 0x35e034 < 0x400000、image 1,474,560 B。
+- **CI 的 CC.BIN 512 KiB 限额**：加入线程 runtime 后 CI 构建报告
+  `CC.BIN = 525,172 B > 524,288 B`（基线本来只有 108 B 余量；本地 clang 较小所以本地没暴露）。
+  修复：只对 `builtin_inc.c` 里**嵌入的内置头副本** `hdr_minios`（去注释/空行，省 1,365 B）与
+  `hdr_stdbit`（省 4,200 B）做无损去注释；`sdk/include`、`rt/include` 的正式头文件逐字未改，
+  `check_header_sync.py` 通过；用 host MiniCC 不带 `-I sdk/include` 直接编译 `<minios.h>`/`<stdbit.h>`
+  验证内嵌头可用。本地 `CC.BIN` 降到 **518,388 B**（`c/build/cc.bin` 同步）。
