@@ -496,10 +496,190 @@ static void t11_per_thread_fds(void)
     mark("t11_per_thread_fds", ok);
 }
 
+/* ---- stage C helpers: spawn this fixture in a child mode ---- */
+static int long_sleeper(void *arg)
+{
+    (void)arg;
+    for (int i = 0; i < 600; i++)
+        minios_sleep_ms(100);
+    return 0;
+}
+
+static int t14_victim(void *arg)
+{
+    (void)arg;
+    minios_sleep_ms(5000);
+    return 0;
+}
+
+static int child_join_target;
+static int child_joiner(void *arg)
+{
+    (void)arg;
+    int st = 0;
+    minios_thread_join(child_join_target, &st);
+    return 0;
+}
+
+static int spawn_self(const char *mode)
+{
+    const char *av[2];
+    av[0] = "THREAD.MEX";
+    av[1] = mode;
+    return minios_spawn_args("THREAD.MEX", av, 2);
+}
+
+/* Child processes used by the leader-exit / group-kill scenarios. */
+static int child_mode(const char *mode)
+{
+    if (strcmp(mode, "leader_exit") == 0) {
+        if (minios_thread_create(long_sleeper, 0, stack_at(0)) <= 0)
+            return 90;
+        minios_sleep_ms(60);
+        return 0;                    /* leader returns: group must die */
+    }
+    if (strcmp(mode, "hold_workers") == 0) {
+        if (minios_thread_create(long_sleeper, 0, stack_at(0)) <= 0)
+            return 91;
+        for (;;)
+            minios_sleep_ms(500);
+    }
+    if (strcmp(mode, "leader_join") == 0) {
+        int a = minios_thread_create(long_sleeper, 0, stack_at(0));
+        if (a <= 0)
+            return 92;
+        child_join_target = a;
+        if (minios_thread_create(child_joiner, 0, stack_at(1)) <= 0)
+            return 93;
+        minios_sleep_ms(60);
+        return 0;
+    }
+    if (strcmp(mode, "zombie_exit") == 0) {
+        if (minios_thread_create(t22_entry, 0, stack_at(0)) <= 0)
+            return 94;
+        minios_sleep_ms(150);
+        return 0;                    /* leaves that worker unjoined */
+    }
+    return 95;
+}
+
+/* ---- T12: leader exit kills its workers and wait() returns promptly ---- */
+static void t12_leader_exit(void)
+{
+    struct minios_sysinfo a, b;
+    minios_sysinfo(&a);
+    int pid = spawn_self("leader_exit");
+    uint32_t t0 = minios_ticks_ms();
+    int st = pid > 0 ? minios_wait(pid, 0) : -1;
+    uint32_t dt = minios_ticks_ms() - t0;
+    minios_sleep_ms(200);
+    minios_sysinfo(&b);
+    mark("t12_leader_exit_kills", pid > 0 && st == 0 && dt < 2000 &&
+         b.free_frames + 64u >= a.free_frames);
+}
+
+/* ---- T13: external kill(leader) kills the whole group ---- */
+static void t13_kill_leader_group(void)
+{
+    struct minios_sysinfo a, b;
+    minios_sysinfo(&a);
+    int pid = spawn_self("hold_workers");
+    int ok = pid > 0;
+    if (ok) {
+        minios_sleep_ms(150);
+        int k = minios_kill(pid);
+        uint32_t t0 = minios_ticks_ms();
+        int st = minios_wait(pid, 0);
+        uint32_t dt = minios_ticks_ms() - t0;
+        ok = (k == 1 && st == 0xFFFF && dt < 2000);
+    }
+    minios_sleep_ms(200);
+    minios_sysinfo(&b);
+    mark("t13_kill_leader_group", ok && b.free_frames + 64u >= a.free_frames);
+}
+
+/* ---- T14: kill(worker_tid) kills only that worker, join sees 0xFFFF ---- */
+static void t14_kill_worker_only(void)
+{
+    int st = -1;
+    int tid = minios_thread_create(t14_victim, 0, stack_at(0));
+    int ok = tid > 0;
+    int k = -1;
+    if (ok) {
+        minios_sleep_ms(20);
+        k = minios_kill(tid);
+        if (k != 1) {
+            ok = 0;
+        } else if (minios_thread_join(tid, &st) != 0 || st != 0xFFFF) {
+            ok = 0;
+        }
+    }
+    mark("t14_kill_worker_only", ok && k == 1);
+}
+
+/* ---- T20: a worker may not kill its own leader (returns 0, both live) ---- */
+static volatile int t20_rc = -99;
+static int t20_entry(void *arg)
+{
+    (void)arg;
+    t20_rc = minios_kill(minios_getpid());
+    return 0;
+}
+
+static void t20_worker_kill_leader_refused(void)
+{
+    int st = -1;
+    t20_rc = -99;
+    int tid = minios_thread_create(t20_entry, 0, stack_at(0));
+    int rc = tid > 0 ? minios_thread_join(tid, &st) : -1;
+    mark("t20_worker_kill_leader", rc == 0 && st == 0 && t20_rc == 0 &&
+         minios_getpid() > 0);
+}
+
+/* ---- T24: leader exits while another worker is blocked in join ---- */
+static void t24_leader_exit_joiner(void)
+{
+    int pid = spawn_self("leader_join");
+    uint32_t t0 = minios_ticks_ms();
+    int st = pid > 0 ? minios_wait(pid, 0) : -1;
+    uint32_t dt = minios_ticks_ms() - t0;
+    minios_sleep_ms(200);
+    mark("t24_leader_exit_joiner", pid > 0 && st == 0 && dt < 2000);
+}
+
+/* ---- T26: worker calling legacy SYS_EXIT_STATUS only ends itself ---- */
+static int t26_entry(void *arg)
+{
+    (void)arg;
+    raw_sys3(11u, 7u, 0u, 0u);
+    return 0;
+}
+
+static void t26_worker_sys_exit(void)
+{
+    int st = -1;
+    int tid = minios_thread_create(t26_entry, 0, stack_at(0));
+    int rc = tid > 0 ? minios_thread_join(tid, &st) : -1;
+    mark("t26_worker_sys_exit", rc == 0 && st == 7);
+}
+
+/* ---- T27: leader exit abandons a DONE worker zombie (reaped but unjoined) ---- */
+static void t27_leader_exit_zombie(void)
+{
+    struct minios_sysinfo a, b;
+    minios_sysinfo(&a);
+    int pid = spawn_self("zombie_exit");
+    int st = pid > 0 ? minios_wait(pid, 0) : -1;
+    minios_sleep_ms(200);
+    minios_sysinfo(&b);
+    mark("t27_leader_exit_zombie", pid > 0 && st == 0 &&
+         b.free_frames + 64u >= a.free_frames);
+}
+
 int main(int argc, char **argv)
 {
-    (void)argc;
-    (void)argv;
+    if (argc > 1)
+        return child_mode(argv[1]);
     say("[thread] fixture start\n");
     t1_basic();
     t2_arg();
@@ -512,12 +692,19 @@ int main(int argc, char **argv)
     t9_cycles();
     t10_shared_memory();
     t11_per_thread_fds();
+    t12_leader_exit();
+    t13_kill_leader_group();
+    t14_kill_worker_only();
     t15_worker_output();
     t17_ids();
     t18_thread_exit();
+    t20_worker_kill_leader_refused();
     t21_bad_status_out();
     t22_zombie_retention();
+    t24_leader_exit_joiner();
     t25_task_grow();
+    t26_worker_sys_exit();
+    t27_leader_exit_zombie();
     if (failures == 0) {
         say("[thread] ALL PASS\n");
         return 0;

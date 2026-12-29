@@ -1,6 +1,6 @@
 # MiniOS 共享地址空间用户线程设计（v3，两轮独立评审后定稿）
 
-状态：**设计 v3；阶段 A、B 已实现；阶段 C/D 进行中**。日期：2026-12-16。基于 `v2-protected-c`
+状态：**设计 v3；阶段 A、B、C 已实现；阶段 D 进行中**。日期：2026-12-16。基于 `v2-protected-c`
 （代码基线 `2c70f6f`）。
 
 > v1 经独立评审，发现 6 个 blocker（vm 引用计数与 join 冲突、强杀路径提前 FREE、同步清组会阻塞、
@@ -837,8 +837,8 @@ leader 被拒的安全路径成立。
   join_tid==tid` → READY）；worker 的退出状态留在 `exit_code`，reaper 释放 kstack/fds 但
   `task_can_retire` 因 `joinable && !join_taken` 保留槽和 vm 引用给 join。
 - `thread_join_syscall`：入口验 status_out；DONE 时在 IF=0 段内重验可写、置 join_taken、快照
-  status 并立即写回；随后等 freeing/`task_free_frames`，醒来重读 state（可能已被 task0 reaper
-  退休），仅仍 DONE 且可退休时才 `task_retire_slot`；未完成则 join_tid=tid、BLOCKED、
+  status 并立即写回；随后 yield 等 task0 reaper 释放帧/退休（见 §17），醒来重读 state，
+  仅仍 DONE 且可退休时才 `task_retire_slot`；未完成则 join_tid=tid、BLOCKED、
   `sched_yield` 循环重查。join 自己/leader/非 joinable/不同 vm/已领取/未知 tid → -1。
 - `minios_getpid()` 改为返回 `vm->pid`（同组一致），`minios_thread_self()` 返回 tid；
   `minios_thread_self`/`minios_thread_exit`/`minios_thread_join`/`minios_thread_create`
@@ -853,3 +853,45 @@ leader 被拒的安全路径成立。
   T4 join 阻塞、T5 自旋锁、T6 栈隔离、T7 无效 CREATE、T8 无效 JOIN、T9 100 次循环无泄漏、
   T10 共享内存、T11 每线程 fd、T15 worker 串口、T17 pid/tid、T18 thread_exit(55)、
   T21 坏 status_out 不消费目标、T22 僵尸保留、T25 20 线程触发 task 表扩容）。
+
+---
+
+## 17. 阶段 C 实现记录（已提交）
+
+- 新增 `task_mark_dead(t, status)`（调用者 IF=0，t≠current）：把 task 置 `TASK_DONE`、写
+  `exit_code`、`reap_pending=1`、`frames_freed=0`、清 kill_pending；调用
+  `thread_wake_joiners(t)` 和 `wake_parent(t)`。**不调用 `task_free_frames`、不睡眠**。
+  DONE 分支把未领取 join 的僵尸 `joinable=0, reap_pending=1`（允许退休）；已领取的只是
+  `reap_pending=1` 让 reaper 收尾。
+- `vm_abandon_others(vm, except_slot)`：leader 的 `task_exit` 一开始（仅 `joinable==0`）调用；
+  遍历同 vm 的所有其它 task：DONE → `joinable=0, reap_pending=1`；其他 → `task_mark_dead(
+  0xFFFF)` 后 `joinable=0, reap_pending=1`。只改状态/唤醒，帧由 reaper 异步释放。
+- `vm_kill_all(vm)`：外部 `minios_kill(leader_pid)` 走这里，同上把 leader 和所有成员标死
+  （`task_mark_dead` 里 `wake_parent(leader)` 送 0xFFFF 给等待的父进程）。
+- `task_kill_pid` 重写：查找仅限非 FREE/DONE（保留旧返回语义）；`target==current` →
+  `kill_pending=1; return 2`；**同组 worker 杀自己的 leader → 返回 0（拒绝）**；
+  target 是 leader（`joinable==0`）→ `vm_kill_all(target->vm)` 整个组；target 是 worker →
+  仅 `task_mark_dead(target, 0xFFFF)`（join 者得 0xFFFF）。不再同步调用 `task_free_frames`。
+- `task_finish_dead(slot)`：幂等的延后收尾（`adopt_children`、`task_release_io_owners`、
+  `gui_canvas_release_owner`、清 canvas/modal、无人用 console 时 `request_console_prompt`）。
+  只在 `task_reap_done`（task0 主循环）里、`task_free_frames` 之前调用。
+- **复审修复（重要）**：原先把 `task_free_frames` 也从 `thread_join`/`task_wait_block` 调用；
+  `task_free_frames` 会睡眠等 `kernel_ata_lock`，若等待者（joiner/父进程）此时被 leader 退出或
+  外部 kill 标死，目标 slot 就永远卡在 `freeing=1`、`frames_freed=0`，reaper 不再接手 →
+  帧/vm 泄漏。现在 **只有 task0 reaper 调用 `task_free_frames`（以及 `task_abort_slot` 对
+  从未运行的新生槽的失败清理）**；`thread_join_syscall` / `task_wait_block` 领取状态后清
+  `parent_pid`（wait）并 `sched_yield()` 循环，等 reaper 释放完；若 slot 已退休/被复用
+  （state≠DONE 或 pid≠期望 tid）就立即停止触碰；若帧已释放且满足 `task_can_retire` 则当场
+  `task_retire_slot`。等待期间 task0 会被 `task0_wanted()`（有 DONE+reap_pending）选中运行。
+- 防活锁：上述等待循环用 `thread_wait_yield()`：先 `sched_yield()`；若 `sched_switch_seq`
+  没变（没有任何任务可切）则执行一次 `sti; hlt; cli`，让 timer IRQ 有机会唤醒 task0，
+  避免"task0 自身 BLOCKED、当前是唯一 READY 任务"时 IF=0 忙等。
+- `console_fg_slot` 与 `task_signal_console` 跳过 `joinable` 的工作线程（只以 leader 为单位）；
+  `task_signal_pid(leader)` 仍经 timer 的 `kill_pending`/信号路径触发 `task_exit` → 组退出。
+- 扩充 fixture（T12/T13/T14/T20/T24/T26/T27）：leader 退出杀 worker 并由父 wait 及时返回、
+  外部 `minios_kill(leader)` 组全灭 + wait=0xFFFF + 无帧泄漏、只杀 worker + join=0xFFFF、
+  worker 杀自己的 leader 被拒(0) 且都活着、leader 退出时阻塞在 join 的 worker 一起清掉
+  无泄漏、worker 调旧 `SYS_EXIT_STATUS(7)` 只结束自己 + join=7、leader 退出时已 reap 但未
+  join 的 DONE worker 僵尸被放弃并回收无泄漏。当前 fixture 共 **24 项全 PASS**；
+  smoke、SDK 6/6、Shell 8/8、k9、pipe T1–T19 本地回归全过。build：kernel 185,384 B ≤
+  262,144、BSS end 0x35e034 < 0x400000、image 1,474,560 B。

@@ -36,12 +36,19 @@ EXPECTED = (
     "t9_cycles_no_leak",
     "t10_shared_memory",
     "t11_per_thread_fds",
+    "t12_leader_exit_kills",
+    "t13_kill_leader_group",
+    "t14_kill_worker_only",
     "t15_worker_output",
     "t17_pid_vs_tid",
     "t18_thread_exit",
+    "t20_worker_kill_leader",
     "t21_bad_status_out",
     "t22_zombie_retention",
+    "t24_leader_exit_joiner",
     "t25_task_table_grow",
+    "t26_worker_sys_exit",
+    "t27_leader_exit_zombie",
 )
 
 
@@ -93,7 +100,7 @@ def main() -> int:
                 raise AssertionError("fixture did not reach ALL PASS")
         if base.sha256(image) != before_hash:
             raise AssertionError("the production MiniOS-C.img was modified!")
-        print("\n[thread-test] ALL PASS: user threads (stage B) checks")
+        print("\n[thread-test] ALL PASS: user threads (stage B/C) checks")
         return 0
     except Exception:
         for log in td.glob("serial*.log"):

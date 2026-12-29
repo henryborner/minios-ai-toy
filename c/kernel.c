@@ -4376,6 +4376,8 @@ static int next_ready(void) {
     return -1;
 }
 
+static u32 sched_switch_seq;
+
 static void sched_switch(int next) {
     int prev = current_task;
     if (next == prev) {
@@ -4395,6 +4397,7 @@ static void sched_switch(int next) {
     current_task = next;
     tasks[next].state = TASK_RUNNING;
     quantum_ticks = 0;
+    sched_switch_seq++;
     swtch(&tasks[prev].kesp, tasks[next].kesp);
 }
 
@@ -4456,6 +4459,18 @@ static void sched_yield(void) {
          * halt with interrupts enabled until an IRQ wakes us or a peer. */
         __asm__ __volatile__("sti; hlt; cli");
     }
+}
+
+/* Called from a user syscall while waiting for task0 to reap a DONE task.
+ * Plain sched_yield() returns immediately if no other task is READY; with
+ * interrupts still off inside the syscall that could spin forever when task0
+ * itself is blocked.  If no context switch happened, open a short interrupt
+ * window and halt once so timer IRQs can make progress. */
+static void thread_wait_yield(void) {
+    u32 seq = sched_switch_seq;
+    sched_yield();
+    if (sched_switch_seq == seq && current_task != 0)
+        __asm__ __volatile__("sti; hlt; cli");
 }
 
 static void __attribute__((unused)) switch_task(int next) {
@@ -4585,10 +4600,13 @@ static void task_retire_slot(int t) {
         vm_put_slot(t);
 }
 
+static void task_finish_dead(int slot);
+
 static void task_reap_done(void) {
     for (int t = 1; t < task_cap; t++) {
         if (tasks[t].state != TASK_DONE || !tasks[t].reap_pending || tasks[t].freeing)
             continue;
+        task_finish_dead(t);
         if (!tasks[t].frames_freed)
             task_free_frames(t);
         if (tasks[t].state != TASK_DONE || !tasks[t].frames_freed || tasks[t].freeing)
@@ -4769,9 +4787,75 @@ static void thread_wake_joiners(int slot) {
     }
 }
 
+/* Mark a live task dead without freeing its frames synchronously.  The task0
+ * reaper (task_reap_done) runs task_finish_dead + task_free_frames later; a
+ * task whose state is DONE is never selected by the scheduler again.  Used
+ * for external kills and for every other thread when the leader exits. */
+static void task_mark_dead(int t, u32 status) {
+    if (t <= 0 || t >= task_cap || t == current_task)
+        return;
+    if (tasks[t].state == TASK_FREE)
+        return;
+    if (tasks[t].state == TASK_DONE) {
+        /* Already a zombie: abandon an unclaimed join so it can retire. */
+        if (tasks[t].joinable && !tasks[t].join_taken)
+            tasks[t].joinable = 0;
+        tasks[t].reap_pending = 1;
+        return;
+    }
+    tasks[t].state = TASK_DONE;
+    tasks[t].exit_code = status;
+    tasks[t].reap_pending = 1;
+    tasks[t].frames_freed = 0;
+    tasks[t].kill_pending = 0;
+    thread_wake_joiners(t);
+    wake_parent(t);
+}
+
+/* Leader exit: every other task sharing the vm is killed and abandoned.
+ * Only state/wakeup changes here; frames are freed by the reaper later. */
+static void vm_abandon_others(struct vmspace *vm, int except_slot) {
+    if (!vm)
+        return;
+    for (int t = 1; t < task_cap; t++) {
+        if (t == except_slot || tasks[t].vm != vm || tasks[t].state == TASK_FREE)
+            continue;
+        if (tasks[t].state == TASK_DONE) {
+            tasks[t].joinable = 0;
+            tasks[t].reap_pending = 1;
+            continue;
+        }
+        task_mark_dead(t, 0xFFFFu);
+        tasks[t].joinable = 0;
+        tasks[t].reap_pending = 1;
+    }
+}
+
+/* External kill of a group leader: mark every member of the group dead
+ * (including the leader, whose wake_parent notifies its waiting parent). */
+static void vm_kill_all(struct vmspace *vm) {
+    if (!vm)
+        return;
+    for (int t = 1; t < task_cap; t++) {
+        if (tasks[t].vm != vm || tasks[t].state == TASK_FREE)
+            continue;
+        if (tasks[t].state == TASK_DONE) {
+            tasks[t].joinable = 0;
+            tasks[t].reap_pending = 1;
+            continue;
+        }
+        task_mark_dead(t, 0xFFFFu);
+        tasks[t].joinable = 0;
+        tasks[t].reap_pending = 1;
+    }
+}
+
 static void task_exit(u32 status) {
     int me = current_task;
     int cid = tasks[me].console_id;
+    /* Only a leader represents the process.  Workers (joinable) just exit. */
+    if (!tasks[me].joinable && tasks[me].vm)
+        vm_abandon_others(tasks[me].vm, me);
     adopt_children(me);
     pipe_release_task(me);
     task_release_io_owners(tasks[me].pid);
@@ -5206,7 +5290,7 @@ static int console_fg_slot(int cid) {
     for (int t = 1; t < task_cap; t++) {
         if (tasks[t].state == TASK_FREE || tasks[t].state == TASK_DONE)
             continue;
-        if (tasks[t].bg || (int)tasks[t].console_id != cid)
+        if (tasks[t].bg || (int)tasks[t].console_id != cid || tasks[t].joinable)
             continue;
         if (tasks[t].pid >= best_any_pid) {
             best_any = t;
@@ -5262,7 +5346,7 @@ static void task_signal_console(int cid, u8 sig) {
     for (int t = 1; t < task_cap; t++) {
         if (tasks[t].state == TASK_FREE || tasks[t].state == TASK_DONE)
             continue;
-        if (tasks[t].bg || (int)tasks[t].console_id != cid)
+        if (tasks[t].bg || (int)tasks[t].console_id != cid || tasks[t].joinable)
             continue;
         if (tasks[t].waiting_pid == WAIT_NONE) {
             task_signal_pid(tasks[t].pid, sig);
@@ -5294,33 +5378,21 @@ int task_kill_pid(u32 pid) {
         tasks[target].kill_pending = 1;
         return 2;
     }
-
-    tasks[target].kill_pending = 0;
-    tasks[target].exit_code = 0xFFFFu;
-    int cid = tasks[target].console_id;
-    u32 tpid = tasks[target].pid;
-    adopt_children(target);
-    tasks[target].state = TASK_DONE;
-    tasks[target].canvas_handle = 0;
-    tasks[target].modal_depth = 0;
-    /* Keep reap_pending=1 until task_free_frames() finishes so no other task
-     * can reuse or double-free this slot while kernel_ata_lock() blocks. */
-    tasks[target].reap_pending = 1;
-    tasks[target].frames_freed = 0;
-    /* The kill path used to skip this: a killed network task leaked its TCP
-     * slots and a killed audio task left SB16 DMA running. */
-    task_release_io_owners(tpid);
-    task_free_frames(target);
-    if (task_can_retire(target)) {
-        task_retire_slot(target);
-    } else {
-        tasks[target].reap_pending = 1;
-        wake_parent(target);
+    /* v1: a working thread may not kill its own leader (it could not safely
+     * mark itself DONE and return to user mode).  External kill(leader) is
+     * the supported way to tear down a thread group. */
+    if (tasks[target].vm && tasks[target].vm == tasks[current_task].vm &&
+        !tasks[target].joinable && tasks[current_task].joinable)
+        return 0;
+    if (tasks[target].vm && !tasks[target].joinable) {
+        /* A leader's death ends the whole process: mark all members dead;
+         * task_mark_dead wakes the waiting parent and the task0 reaper does
+         * the sleeping cleanup/frame release later. */
+        vm_kill_all(tasks[target].vm);
+        return 1;
     }
-    extern void gui_canvas_release_owner(u32 pid);
-    gui_canvas_release_owner(tpid);
-    if (!console_has_live_task(cid))
-        request_console_prompt(cid);
+    /* Kill exactly this worker thread; joiners get 0xFFFF. */
+    task_mark_dead(target, 0xFFFFu);
     return 1;
 }
 
@@ -5704,14 +5776,26 @@ static int task_wait_block(u32 want_pid, int nohang, u32 frame) {
     if (child < 0)
         return -1;
     if (tasks[child].state == TASK_DONE) {
-        while (tasks[child].freeing)
-            sched_yield();
         u32 status = tasks[child].exit_code;
-        if (!tasks[child].frames_freed)
-            task_free_frames(child);
+        u32 child_pid = tasks[child].pid;
         tasks[child].parent_pid = 0;
-        if (task_can_retire(child))
-            task_retire_slot(child);
+        /* Frames are freed by the task0 reaper only; this waiter must not
+         * sleep inside task_free_frames (it could be killed mid-way). */
+        for (;;) {
+            u32 flags = irq_save_flags();
+            if (tasks[child].state != TASK_DONE || tasks[child].pid != child_pid) {
+                irq_restore_flags(flags);
+                break;
+            }
+            if (!tasks[child].freeing && tasks[child].frames_freed &&
+                task_can_retire(child)) {
+                task_retire_slot(child);
+                irq_restore_flags(flags);
+                break;
+            }
+            irq_restore_flags(flags);
+            thread_wait_yield();
+        }
         SYS_RET(frame) = status;
         return 0;
     }
@@ -5739,6 +5823,24 @@ static void adopt_children(int slot) {
                 task_retire_slot(t);
         }
     }
+}
+
+/* Deferred exit bookkeeping for a DONE task (idempotent; task_exit already
+ * did the same work for a self-exit, while externally marked-dead tasks only
+ * get it here from the reaper / waiter / joiner). */
+static void task_finish_dead(int slot) {
+    if (slot <= 0 || slot >= task_cap || tasks[slot].state == TASK_FREE)
+        return;
+    u32 pid = tasks[slot].pid;
+    int cid = tasks[slot].console_id;
+    adopt_children(slot);
+    task_release_io_owners(pid);
+    extern void gui_canvas_release_owner(u32 pid);
+    tasks[slot].canvas_handle = 0;
+    tasks[slot].modal_depth = 0;
+    gui_canvas_release_owner(pid);
+    if (cid >= 0 && !console_has_live_task(cid))
+        request_console_prompt(cid);
 }
 
 static void task_sleep_block(u32 ms, u32 frame) {
@@ -10107,28 +10209,26 @@ static int thread_join_syscall(u32 tid, u32 ustatus) {
             u32 status = tasks[t].exit_code;
             if (ustatus != 0u)
                 *(volatile u32 *)ustatus = status;
+            /* Frames are now freed only by the task0 reaper (which is not
+             * killable).  A joiner sleeping inside task_free_frames could be
+             * killed by a leader exit and leave freeing=1 forever, so simply
+             * yield until the reaper has freed/retired the target. */
             for (;;) {
                 u32 flags = irq_save_flags();
-                if (tasks[t].state != TASK_DONE) {
-                    /* already FREE: the task0 reaper retired it after our
-                     * join_taken claim (or something else went wrong). */
+                if (tasks[t].state != TASK_DONE || tasks[t].pid != tid) {
+                    /* The reaper already retired the slot (a new task could
+                     * own it now): never touch it again. */
                     irq_restore_flags(flags);
                     break;
                 }
-                if (tasks[t].freeing) {
-                    irq_restore_flags(flags);
-                    sched_yield();
-                    continue;
-                }
-                if (!tasks[t].frames_freed) {
-                    irq_restore_flags(flags);
-                    task_free_frames(t);
-                    continue;
-                }
-                if (task_can_retire(t))
+                if (!tasks[t].freeing && tasks[t].frames_freed &&
+                    task_can_retire(t)) {
                     task_retire_slot(t);
+                    irq_restore_flags(flags);
+                    break;
+                }
                 irq_restore_flags(flags);
-                break;
+                thread_wait_yield();
             }
             return 0;
         }
@@ -10148,8 +10248,8 @@ static void sys_thread_call(u32 arg, u32 frame) {
     if (op == 0u) {
         r = thread_create_syscall(a2);
     } else if (op == 1u) {
-        /* EXIT(status): only this worker ends; leader/process exit semantics
-         * (and destroying the whole group) arrive with stage C. */
+        /* EXIT(status): a worker ends only itself; a leader's task_exit
+         * abandons the whole group (stage C). */
         task_exit(a2);
     } else if (op == 2u) {
         r = thread_join_syscall(a2, a3);
@@ -11025,14 +11125,6 @@ void kmain(void) {
             __asm__ __volatile__("hlt");
     }
 }
-
-
-
-
-
-
-
-
 
 
 
