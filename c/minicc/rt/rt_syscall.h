@@ -55,6 +55,8 @@
 #define SYS_DISK_INFO    44
 #define SYS_NET          45
 #define SYS_THREAD       47
+#define SYS_FUTEX_WAIT   48
+#define SYS_FUTEX_WAKE   49
 
 #define MINIOS_PIPE_RESET       0
 #define MINIOS_PIPE_WRITE       1
@@ -414,6 +416,16 @@ static inline int sys_thread_join(uint32_t tid, uint32_t status_out) {
 
 static inline int sys_thread_self(void) {
     return (int)(int32_t)minios_syscall2(SYS_THREAD, 3u, 0u);
+}
+
+static inline int sys_futex_wait(uint32_t addr, uint32_t expected,
+                                 uint32_t timeout_ms) {
+    return (int)(int32_t)minios_syscall3(SYS_FUTEX_WAIT, addr, expected,
+                                         timeout_ms);
+}
+
+static inline int sys_futex_wake(uint32_t addr, uint32_t count) {
+    return (int)(int32_t)minios_syscall2(SYS_FUTEX_WAKE, addr, count);
 }
 
 #endif /* MINICC_RT_SYSCALL_H */

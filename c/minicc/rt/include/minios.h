@@ -271,6 +271,61 @@ int minios_thread_join(int tid, int *status);
 void minios_thread_exit(int status);
 int minios_thread_self(void);
 
+/* ---- Futex + futex-backed mutex / condvar (same address space only) ----
+ * minios_futex_wait(addr, expected, timeout_ms) atomically compares *addr
+ * with expected and blocks while they are equal.  timeout_ms == 0 waits
+ * forever.  Return codes: 0 MINIOS_FUTEX_WOKEN (woken, or a rare spurious
+ * non-SIGINT wakeup), 1 MINIOS_FUTEX_AGAIN (value differed, did not sleep),
+ * 2 MINIOS_FUTEX_TIMEDOUT, 3 MINIOS_FUTEX_INTR (interrupted by SIGINT);
+ * -1 means invalid argument/pointer (minios_last_errno() is EINVAL/EFAULT).
+ * WAIT requires a 4-byte-aligned, mapped address in the user window; WAKE
+ * checks alignment/range only and never dereferences the address.
+ * minios_futex_wake returns the number of threads woken (count 0xFFFFFFFF
+ * wakes all; count 0 wakes none) or -1 for an invalid address.
+ *
+ * minios_mutex_*: non-recursive, no owner recording, NO fairness guarantee;
+ * unlocking without ownership or destroying a lock in use is undefined.
+ * If a thread dies while holding a mutex, waiters are NOT rescued (no robust
+ * mutex in v1).  minios_mutex_lock returns 0 when the mutex is held, or -1
+ * if interrupted by SIGINT (then the mutex was NOT acquired).  trylock
+ * returns 1 when it acquired the mutex and 0 when it was busy.
+ * minios_cond_*: always call wait in a while(predicate) loop (spurious
+ * wakeups are allowed); signal/broadcast may be called with or without the
+ * mutex.  minios_cond_wait returns 0 on wakeup or -1 if interrupted by
+ * SIGINT; for valid non-NULL c/m it always reacquires the mutex before
+ * returning, including on -1 (a NULL argument returns -1 immediately).
+ * The 32-bit condition sequence can wrap after 2^32 signals (ABA).
+ * The mutex/cond structures may be statically initialized with the macros
+ * below; plain zero-initialization is equivalent.
+ * Interrupting a wait only reports the result; it does not clear other
+ * pending signals.  Call minios_poll_ctrl_c() yourself to consume SIGINT.
+ */
+#define MINIOS_FUTEX_WOKEN    0u
+#define MINIOS_FUTEX_AGAIN    1u
+#define MINIOS_FUTEX_TIMEDOUT 2u
+#define MINIOS_FUTEX_INTR     3u
+
+#ifndef MINIOS_SYNC_TYPES_DEFINED
+#define MINIOS_SYNC_TYPES_DEFINED
+typedef struct minios_mutex { uint32_t state; } minios_mutex_t;
+typedef struct minios_cond  { uint32_t seq;   } minios_cond_t;
+#define MINIOS_MUTEX_INITIALIZER { 0u }
+#define MINIOS_COND_INITIALIZER  { 0u }
+#endif
+
+int minios_futex_wait(uint32_t *addr, uint32_t expected, uint32_t timeout_ms);
+int minios_futex_wake(uint32_t *addr, uint32_t count);
+void minios_mutex_init(minios_mutex_t *m);
+void minios_mutex_destroy(minios_mutex_t *m);
+int minios_mutex_lock(minios_mutex_t *m);
+int minios_mutex_trylock(minios_mutex_t *m);
+void minios_mutex_unlock(minios_mutex_t *m);
+void minios_cond_init(minios_cond_t *c);
+void minios_cond_destroy(minios_cond_t *c);
+int minios_cond_wait(minios_cond_t *c, minios_mutex_t *m);
+void minios_cond_signal(minios_cond_t *c);
+void minios_cond_broadcast(minios_cond_t *c);
+
 /* ---- Serial / misc hardware ---- */
 int minios_serial_write(const void *buf, uint32_t len);
 int minios_serial_read(void *buf, uint32_t max);

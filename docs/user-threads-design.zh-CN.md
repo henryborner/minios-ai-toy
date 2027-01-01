@@ -919,3 +919,18 @@ leader 被拒的安全路径成立。
   它同时演示了共享地址空间、每线程独立栈、原子工作队列和 join 归并。
 
 ![ThreadLab 在 QEMU 中的窗口](threadlab-demo.png)
+
+---
+
+## 19. 后续：futex 等待队列与用户态 mutex / cond
+
+线程的阻塞式同步原语已按 `docs/futex-sync-design.zh-CN.md` 实现：
+
+- 内核新增 `SYS_FUTEX_WAIT=48` / `SYS_FUTEX_WAKE=49`，等待记录放在 task 自身
+  （`wait_futex_addr` / `futex_wake_reason`），支持无限等待、毫秒超时、SIGINT 打断、
+  STOP/CONT 绝对截止时间、kill/leader 退出清理和按 vm 隔离。
+- runtime 新增 `rt_sync.c`：`minios_futex_wait/wake`、`minios_mutex_*`、`minios_cond_*`；
+  `minios_mutex_lock` 可被 Ctrl-C 打断并返回 -1（未持锁），`minios_cond_wait` 返回前总是重新
+  持有 mutex。full 与 `--slim` runtime 都导出这 12 个符号。
+- `FUTEX.MEX` 夹具覆盖 30 项检查（F1–F25、F17b/F17c 及实现评审补充的 F26–F28），
+  运行记录、ABI 与限制见 futex 设计文档 §11。

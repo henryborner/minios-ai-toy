@@ -1,6 +1,6 @@
 # MiniOS 用户线程同步：futex 等待队列 + mutex/cond 设计（v2，已吸收独立评审）
 
-状态：**设计 v2（已吸收独立评审，可实施）**。日期：2027-01-01。代码基线 `bf00a16`（`v2-protected-c`，
+状态：**设计 v2（已实现并通过本地全部门禁，CI 验证中）**。日期：2027-01-01。代码基线 `bf00a16`（`v2-protected-c`，
 阶段 A–D 用户线程 + ThreadLab 已完成）；本文件 v1 为 `0c638f6`，v2 在 v1 评审之后修订。
 
 > v1 的核心（IF=0 下值检查→登记→BLOCKED、futex_wait 超时/cause、state 判定 wake/timeout
@@ -460,3 +460,92 @@ SIGCONT 后 WAIT 返回 3（`task_signal_pid` 在 STOPPED 时已清 sleep_until/
 | 17 | 回归列表缺 checks 与镜像 | §7 门禁补 `check_header_sync`、rt-only/host/cc、镜像同步、全 CI 全套 |
 
 **评审结论**：核心设计可靠，修订后可以实施。
+
+---
+
+## 11. 实现记录（2027-01-01）
+
+### 11.1 代码
+
+- `c/kernel.c`：
+  - `struct task` 增加 `wait_futex_addr`（u32）与 `futex_wake_reason`（u8：0=唤醒，
+    1=超时，2=SIGINT）；三个任务构造点、`task_mark_dead`、`task_retire_slot`、
+    `task_abort_slot` 全部清零这两个字段。
+  - `sched_timer_tick` 的到期分支对 futex 等待者清地址并置 reason=1；`task_signal_pid`
+    的 SIGINT 分支清地址并置 reason=2（STOPPED 时保持 STOPPED）；`task_bg_pid` 的
+    prev==TASK_BLOCKED 分支最前面处理 futex：绝对截止已过 -> reason=1 + READY，
+    否则回到 BLOCKED。WAKE 只扫描 `TASK_BLOCKED && vm 相同 && wait_futex_addr 匹配`。
+  - `futex_wait_impl` / `futex_wake_impl` 与系统调用入口；WAIT 在 IF=0 下完成值比较、登记、
+    设置 32-bit 截止时间（`ceil(ms/10)`，deadline==0 时置 1）和 `state=TASK_BLOCKED`；
+    `sched_yield` 返回后用 `current_task` 重新索引 task 表并清理字段。WAKE 不读写用户地址。
+  - `k_syscalls` 扩到 50 项并绑定 48/49；`syscall_handler` 边界改为 `number < 50u`。
+- `c/minicc/rt/rt_syscall.h`：`SYS_FUTEX_WAIT=48`、`SYS_FUTEX_WAKE=49` 与
+  `sys_futex_wait/sys_futex_wake` 内联封装。
+- 新增 `c/minicc/rt/rt_sync.c`：`minios_futex_wait/wake` 直接进入系统调用；mutex 使用
+  0/1 状态 + `__atomic_exchange_n`/`__atomic_store_n`；cond 使用 `seq` + futex。
+  `minios_mutex_lock` 在 SIGINT 或非法返回时返回 -1 且没有取得锁；
+  `minios_cond_wait` 返回前（包括 -1）总是重新取得有效 mutex。
+- `sdk/include/minios.h` 与 `c/minicc/rt/include/minios.h`：加入返回码宏、两个类型、
+  静态初始化宏、12 个函数原型及公开语义/限制注释。
+- `c/minicc/src/builtin_inc.c`：在嵌入式 `hdr_minios` 加入紧凑声明；对非 verbatim 的
+  `hdr_fenv/stdlib/complex/uchar/float/inttypes` 做只去注释/空行的无损压缩，为 CC.BIN
+  留出预算（正式 SDK 头文件内容未因此改变）。
+- `c/minicc/build_minicc.py`：`rt_sync.c` 加入 `RT_SRCS` 和 `RT_SLIM_SRCS`，12 个符号加入
+  `PUBLIC_FUNCTIONS` 和 `SLIM_PUBLIC_FUNCTIONS`。
+
+### 11.2 构建预算（最终本地构建）
+
+- 内核代码 **186,208 B / 262,144 B**，`__bss_end = 0x35e034`（< 0x400000）。
+- `MiniOS-C.img` **1,474,560 B**；MiniFS 使用 1,574 sectors，余 402 sectors
+  （205,824 B，高于 65,536 B 保留）。
+- `CC.BIN` **519,316 B / 524,288 B**；`rt_blob.bin` **59,740 B / 65,536 B**；
+  `rt_slim_blob.bin` **12,224 B**（目标 12,288 B、硬上限 16,384 B）。
+- `FUTEX.MEX`（fixture）：打包 **13,801 B**，BSS 524,448 B；SaveFS/RAMFS fit 均通过。
+
+### 11.3 测试与门禁
+
+- 新增 `c/tests/sdk_fixtures/futex_test.c` 与 `c/tests/futex_test.py`；CI 在
+  `thread_test.py` 后增加运行步骤。夹具实际覆盖 **30 项**：
+  F1–F25、F17b、F17c，以及实现评审补充的 F26（CONT 时截止未到仍继续等待）、
+  F27（无限等待者 CONT 后再 WAKE）、F28（STOPPED 期间 WAKE 不计数也不记忆）。
+- F17/F17b/F17c 通过 HMP 键盘注入 Ctrl-C，分别验证 mutex 等待中断、cond_wait 中断后已
+  重新持锁、STOPPED 状态下 SIGINT 优先于已过期超时；F17c 驱动在看到 READY 3 后注入，
+  helper 预留 1,500 ms 再 CONT 以消除 CI 调度抖动。
+- 本地完整门禁（最终构建）全部通过：
+  - `python c/build_c.py`：成功（上述预算）；
+  - `python tools/check_header_sync.py`：40/36 header pairs identical、builtin_inc verified；
+  - `python tools/smoke_test.py`：PASS；
+  - `python c/tests/sdk_mex_test.py`：6/6；
+  - `python c/tests/thread_test.py`：24/24；
+  - `python c/tests/futex_test.py`：**30/30 ALL PASS**；
+  - `python c/tests/shell_mex_test.py`：8/8；
+  - `python c/tests/kernel_k9_test.py`：rc=0；
+  - `python c/tests/pipe_refcount_test.py`：T1–T19 ALL PASS；
+  - `python c/minicc/build_minicc.py --rt-only --test-frontend --host`：1623 checks，0 failures；
+  - `--cc`：成功生成 519,316 B 的 CC.BIN；
+  - 镜像仓同步后同一套 `--rt-only --test-frontend --host`（1623/0）与 `--cc` 通过。
+
+### 11.4 独立实现评审
+
+第二次只读评审（`futex-design-reviewer`，针对实现 diff 对照 v2 设计）结论：**未发现内核或
+runtime 的功能正确性漏洞**；WAKE 计数/ALL、非解引用 WAKE、vm 隔离、所有离开
+BLOCKED/STOPPED 的路径、`sched_yield` 后重新索引、构造器/retire/abort 清零、runtime
+中断语义与头文件/导出/预算均一致。评审提出的低风险收尾均已落实：F17c 注入窗口加宽、
+新增 F26–F28 覆盖 CONT 两条分支与 STOPPED 期间 WAKE、公开头文件注明 NULL 参数行为、
+IRQ 恢复与 `sched_yield` 的 IF=0 注释；无未解决的 blocker/should-fix。
+
+### 11.5 已知限制（与公开头文件一致）
+
+非递归 mutex、不记录 owner、无公平性；非持有者 unlock 与销毁正在使用的锁为未定义行为；
+持锁任务被 kill/异常退出不会自动释放锁（无 robust mutex，其他等待者会一直等待）；
+cond 可能有伪唤醒，必须使用 while(predicate) 循环；32-bit `cond.seq` 在 2^32 次 signal
+后可能 ABA；只支持同一进程地址空间；SIGINT 中断只通过返回值报告，其他 pending 信号由
+调用者用 `minios_poll_ctrl_c()` 清理。此处与 §9 的未决问题一致，不需要新的 ABI 变更。
+
+### 11.6 CI 与镜像
+
+- GitHub Actions 在 `c/tests/thread_test.py` 后新增 `Run futex wait/wake + mutex/condvar suite`
+  步骤（`python3 c/tests/futex_test.py`）。
+- 镜像仓 `minicc-ai-toy` 已同步 `rt_sync.c`、`rt_syscall.h`、`rt/include/minios.h`、
+  `src/builtin_inc.c` 与 `build_minicc.py` 的列表/导出；未覆盖镜像仓独立根路径。
+- CI 推送后的运行记录与镜像提交在收尾记录中更新（本文件随实现提交）。

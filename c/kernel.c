@@ -2395,6 +2395,8 @@ struct task {
     u32 wait_pipe;
     u32 wait_status;
     u32 sleep_until;
+    u32 wait_futex_addr;   /* nonzero while a futex wait is pending */
+    u8  futex_wake_reason; /* 0 woken, 1 timeout, 2 SIGINT interrupt */
     u32 exit_code;
     u32 cpu_ticks;
     u32 canvas_handle;     /* v2.1 bound canvas; 0 = legacy default */
@@ -3966,6 +3968,8 @@ static int task_create(const char *name, const u8 *src, const u8 *end) {
     tasks[slot].waiting_pid = WAIT_NONE;
     tasks[slot].wait_status = 0;
     tasks[slot].sleep_until = 0;
+    tasks[slot].wait_futex_addr = 0;
+    tasks[slot].futex_wake_reason = 0;
     tasks[slot].exit_code = 0;
     tasks[slot].cpu_ticks = 0;
     tasks[slot].wait_pipe = 0;
@@ -4254,6 +4258,8 @@ static int task_create_big_ex(const char *name, const u8 *src, u32 image,
     tasks[slot].waiting_pid = WAIT_NONE;
     tasks[slot].wait_status = 0;
     tasks[slot].sleep_until = 0;
+    tasks[slot].wait_futex_addr = 0;
+    tasks[slot].futex_wake_reason = 0;
     tasks[slot].exit_code = 0;
     tasks[slot].cpu_ticks = 0;
     tasks[slot].wait_pipe = 0;
@@ -4559,6 +4565,8 @@ static void task_abort_slot(int slot) {
     tasks[slot].join_tid = 0;
     tasks[slot].waiting_pid = WAIT_NONE;
     tasks[slot].wait_status = 0;
+    tasks[slot].wait_futex_addr = 0;
+    tasks[slot].futex_wake_reason = 0;
     if (tasks[slot].vm)
         vm_put_slot(slot);
     /* FREE only after vm_put_slot cleared the vm pointer: task_alloc_slot
@@ -4596,6 +4604,8 @@ static void task_retire_slot(int t) {
     tasks[t].joinable = 0;
     tasks[t].join_taken = 0;
     tasks[t].join_tid = 0;
+    tasks[t].wait_futex_addr = 0;
+    tasks[t].futex_wake_reason = 0;
     if (tasks[t].vm)
         vm_put_slot(t);
 }
@@ -4695,6 +4705,10 @@ static void sched_timer_tick(u32 *frame) {
             tasks[t].sleep_until = 0;
             tasks[t].wait_fdc = 0;
             tasks[t].wait_canvas = 0;
+            if (tasks[t].wait_futex_addr != 0) {
+                tasks[t].wait_futex_addr = 0;
+                tasks[t].futex_wake_reason = 1; /* timed out */
+            }
             tasks[t].state = TASK_READY;
         }
     }
@@ -4796,6 +4810,10 @@ static void task_mark_dead(int t, u32 status) {
         return;
     if (tasks[t].state == TASK_FREE)
         return;
+    /* A killed sleeper must not be counted by a later FUTEX_WAKE (the state
+     * check already excludes it; clearing the fields keeps the invariant). */
+    tasks[t].wait_futex_addr = 0;
+    tasks[t].futex_wake_reason = 0;
     if (tasks[t].state == TASK_DONE) {
         /* Already a zombie: abandon an unclaimed join so it can retire. */
         if (tasks[t].joinable && !tasks[t].join_taken)
@@ -5272,6 +5290,10 @@ int task_signal_pid(u32 pid, u8 sig) {
         tasks[t].waiting_pid = WAIT_NONE;
         tasks[t].wait_pipe = 0;
         tasks[t].wait_pipe_write = 0;
+        if (tasks[t].wait_futex_addr != 0) {
+            tasks[t].wait_futex_addr = 0;
+            tasks[t].futex_wake_reason = 2; /* SIGINT interrupt */
+        }
         /* A stopped process stays stopped: Ctrl+C must not quietly resume
          * something the user suspended.  The signal stays pending and is
          * delivered when SIGCONT brings it back. */
@@ -5447,7 +5469,17 @@ int task_bg_pid(u32 pid) {
     tasks[t].stop_prev_state = 0;
     tasks[t].sig_pending = (u8)((tasks[t].sig_pending & ~SIGSTOP) | SIGCONT);
     if (prev == TASK_BLOCKED) {
-        if (tasks[t].waiting_pid != WAIT_NONE) {
+        if (tasks[t].wait_futex_addr != 0) {
+            if (tasks[t].sleep_until != 0 &&
+                (int)(ticks - tasks[t].sleep_until) >= 0) {
+                tasks[t].sleep_until = 0;
+                tasks[t].wait_futex_addr = 0;
+                tasks[t].futex_wake_reason = 1; /* deadline passed while stopped */
+                tasks[t].state = TASK_READY;
+            } else {
+                tasks[t].state = TASK_BLOCKED; /* absolute deadline still pending */
+            }
+        } else if (tasks[t].waiting_pid != WAIT_NONE) {
             if (tasks[t].waiting_pid == 0) {
                 int live = 0;
                 int exited = -1;
@@ -10124,6 +10156,8 @@ static int thread_create_syscall(u32 ureq) {
     nt->waiting_pid = WAIT_NONE;
     nt->wait_status = 0;
     nt->sleep_until = 0;
+    nt->wait_futex_addr = 0;
+    nt->futex_wake_reason = 0;
     nt->exit_code = 0;
     nt->cpu_ticks = 0;
     nt->wait_pipe = 0;
@@ -10260,6 +10294,109 @@ static void sys_thread_call(u32 arg, u32 frame) {
         task_set_errno(K_EINVAL);
     }
     SYS_RET(frame) = (u32)r;
+}
+
+/* --------------------------------------------------------------------- */
+/* SYS_FUTEX_WAIT (48) / SYS_FUTEX_WAKE (49)                             */
+/* --------------------------------------------------------------------- */
+
+static int futex_addr_ok(u32 uaddr) {
+    return (uaddr & 3u) == 0u && uaddr >= USER_BASE && uaddr <= USER_END - 4u;
+}
+
+static int futex_wait_impl(u32 uaddr, u32 expected, u32 timeout_ms) {
+    int me = current_task;
+    if (me <= 0 || me >= task_cap || !tasks[me].vm) {
+        task_set_errno(K_EINVAL);
+        return -1;
+    }
+    if (!futex_addr_ok(uaddr)) {
+        task_set_errno(K_EINVAL);
+        return -1;
+    }
+    if (!user_ptr_ok(uaddr, 4u)) {
+        task_set_errno(K_EFAULT);
+        return -1;
+    }
+    u32 flags = irq_save_flags();
+    if (*(volatile u32 *)uaddr != expected) {
+        irq_restore_flags(flags);
+        return 1;           /* MINIOS_FUTEX_AGAIN: did not sleep */
+    }
+    tasks[me].wait_futex_addr = uaddr;
+    tasks[me].futex_wake_reason = 0;
+    if (timeout_ms != 0u) {
+        /* 32-bit arithmetic only: the kernel is freestanding and has no
+         * libgcc/compiler-rt 64-bit division helpers. */
+        u32 q = timeout_ms / 10u + (timeout_ms % 10u != 0u ? 1u : 0u);
+        u32 deadline = ticks + q;
+        if (deadline == 0u)
+            deadline = 1u;   /* avoid the sleep_until==0 "no deadline" sentinel */
+        tasks[me].sleep_until = deadline;
+    } else {
+        tasks[me].sleep_until = 0;
+    }
+    tasks[me].state = TASK_BLOCKED;
+    /* int 0x80 is an interrupt gate, so the saved IF is 0 and this restore
+     * cannot open a preemption window before sched_yield(). */
+    irq_restore_flags(flags);
+    sched_yield();
+    /* task_tables_grow may have moved/released the old tasks array while we
+     * slept: re-index, never keep a struct task pointer across the yield. */
+    flags = irq_save_flags();
+    me = current_task;
+    int reason = (int)tasks[me].futex_wake_reason;
+    tasks[me].futex_wake_reason = 0;
+    tasks[me].wait_futex_addr = 0;
+    tasks[me].sleep_until = 0;
+    irq_restore_flags(flags);
+    if (reason == 1)
+        return 2;           /* timeout */
+    if (reason == 2)
+        return 3;           /* SIGINT interrupt */
+    return 0;               /* woken (or a spurious non-SIGINT wakeup) */
+}
+
+static int futex_wake_impl(u32 uaddr, u32 count) {
+    int me = current_task;
+    if (me <= 0 || me >= task_cap || !tasks[me].vm) {
+        task_set_errno(K_EINVAL);
+        return -1;
+    }
+    if (!futex_addr_ok(uaddr)) {
+        task_set_errno(K_EINVAL);
+        return -1;
+    }
+    if (count == 0u)
+        return 0;
+    int n = 0;
+    u32 flags = irq_save_flags();
+    for (int t = 1; t < task_cap; t++) {
+        if (tasks[t].state == TASK_BLOCKED &&
+            tasks[t].vm == tasks[me].vm &&
+            tasks[t].wait_futex_addr == uaddr) {
+            tasks[t].wait_futex_addr = 0;
+            tasks[t].futex_wake_reason = 0;
+            tasks[t].sleep_until = 0;
+            tasks[t].state = TASK_READY;
+            n++;
+            if (count != 0xFFFFFFFFu && (u32)n >= count)
+                break;
+        }
+    }
+    irq_restore_flags(flags);
+    return n;
+}
+
+static void sys_futex_wait_call(u32 arg, u32 frame) {
+    (void)arg;
+    SYS_RET(frame) = (u32)futex_wait_impl(SYS_ARG1(frame), SYS_ARG2(frame),
+                                          SYS_ARG3(frame));
+}
+
+static void sys_futex_wake_call(u32 arg, u32 frame) {
+    (void)arg;
+    SYS_RET(frame) = (u32)futex_wake_impl(SYS_ARG1(frame), SYS_ARG2(frame));
 }
 
 static void sys_proc_ctl(u32 arg, u32 frame) {
@@ -10810,7 +10947,7 @@ static void sys_net(u32 arg, u32 frame) {
     }
 }
 
-static const syscall_fn_t k_syscalls[48] = {
+static const syscall_fn_t k_syscalls[50] = {
     0,                      /*  0: unused */
     sys_print,              /*  1: print C string */
     sys_exit_now,           /*  2: exit(0) */
@@ -10858,7 +10995,9 @@ static const syscall_fn_t k_syscalls[48] = {
     sys_disk_info,          /* 44: disk info */
     sys_net,                /* 45: net ctl */
     sys_win_ctl,            /* 46: v2.1 multi-window ctl */
-    sys_thread_call         /* 47: shared-address-space user threads */
+    sys_thread_call,        /* 47: shared-address-space user threads */
+    sys_futex_wait_call,    /* 48: futex wait */
+    sys_futex_wake_call     /* 49: futex wake */
 };
 
 void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
@@ -10872,7 +11011,7 @@ void syscall_handler(u32 number, u32 arg, u32 cs, u32 frame) {
     }
     if (!(number == 38u && arg == 15u))
         task_set_errno(0);
-    if (number < 48u && k_syscalls[number]) {
+    if (number < 50u && k_syscalls[number]) {
         k_syscalls[number](arg, frame);
     } else {
         task_set_errno(K_ENOSYS);
