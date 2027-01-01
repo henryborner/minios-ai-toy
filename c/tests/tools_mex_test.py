@@ -7,7 +7,8 @@
 1. Host-side `minios-sdk.py inspect` verifies `MEX1` + `UMPZ` integrity of all
    7 migrated binaries (`EDIT.MEX`, `XXD.MEX`, `TOP.MEX`, `PAINT.MEX`,
    `GAMES.MEX`, `BENCH.MEX`, `CC.MEX`)
-2. `XXD.MEX`: file dump (`xxd TEST.TXT 0 32`) + piped stdin (`echo ABC | xxd`)
+2. `XXD.MEX`: file dump (`xxd D:/TEST.TXT 0 32`, TEST.TXT from a separate
+   FAT32 test disk) + piped stdin (`echo ABC | xxd`)
 3. `TOP.MEX`: one-shot snapshot (`top`), live watch (`top -w` + `q`),
    and live Canvas GUI (`top -g` + `q`)
 4. `EDIT.MEX`: interactive typing, Enter, `Ctrl-S` save, `Ctrl-Q` quit,
@@ -23,6 +24,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import socket
@@ -41,6 +43,8 @@ QEMU = os.environ.get(
     r"C:\msys64\ucrt64\bin\qemu-system-i386.exe" if os.name == "nt"
     else "qemu-system-i386",
 )
+sys.path.insert(0, str(ROOT / "c" / "tests"))
+import test_disk  # noqa: E402
 
 KEYMAP = {
     " ": "spc", "\n": "ret", "\t": "tab", "-": "minus", ".": "dot",
@@ -162,16 +166,22 @@ def check_host_inspect() -> None:
 def main() -> int:
     assert IMAGE.exists(), f"missing {IMAGE}"
     assert IMAGE.stat().st_size == 1_474_560, "MiniOS-C.img wrong size"
+    image_hash = hashlib.sha256(IMAGE.read_bytes()).hexdigest()
 
     # 1. Host MEX1 + UMPZ verification
     check_host_inspect()
 
     with tempfile.TemporaryDirectory(prefix="minios-tools-mex-") as td:
         log = Path(td) / "serial.log"
+        disk = test_disk.build(Path(td) / "TESTDISK.IMG",
+                               {"TEST.TXT": ROOT / "c" / "test.txt"})
         port = free_port()
         proc = subprocess.Popen(
             [
-                QEMU, "-fda", str(IMAGE), "-m", "128",
+                QEMU, "-drive",
+                f"file={IMAGE},if=floppy,format=raw,readonly=on",
+                "-m", "128", "-boot", "a",
+                "-drive", f"file={disk},if=ide,format=raw",
                 "-display", "none",
                 "-serial", f"file:{log}",
                 "-monitor", f"tcp:127.0.0.1:{port},server,nowait",
@@ -182,12 +192,14 @@ def main() -> int:
         try:
             h = Hmp(port)
             wait_for(log, b"[mouse]", 0, 15.0)
+            if not test_disk.wait_mount(log, "D", 20.0):
+                raise AssertionError("TEST.TXT data disk was not mounted as D:")
             time.sleep(2.5)
             f0, t0 = get_metrics(h, log)
             print(f"[tools-mex] booted (free={f0}/{t0})")
 
             # 2. XXD.MEX: file + piped stdin
-            h.type("xxd TEST.TXT 0 32 > X1.OUT\n")
+            h.type("xxd D:/TEST.TXT 0 32 > X1.OUT\n")
             time.sleep(0.8)
             x1 = download_file(h, log, "X1.OUT")
             assert "0000:" in x1 and "0010:" in x1 and "|MiniFS" in x1, f"xxd file bad: {x1!r}"
@@ -298,7 +310,7 @@ def main() -> int:
             f_base, _ = get_metrics(h, log)
 
             # Second full cycle: xxd + top + paint + games + bench + cc + calc
-            h.type("xxd TEST.TXT 0 16 > Z.OUT\n")
+            h.type("xxd D:/TEST.TXT 0 16 > Z.OUT\n")
             time.sleep(0.6)
             h.type("top > Z.OUT\n")
             time.sleep(0.6)
@@ -321,6 +333,8 @@ def main() -> int:
 
             f_after, _ = get_metrics(h, log)
             assert f_base == f_after, f"frame leak across Phase 4 tools: {f_base} -> {f_after}"
+            if hashlib.sha256(IMAGE.read_bytes()).hexdigest() != image_hash:
+                raise AssertionError("the production MiniOS-C.img was modified!")
             print(f"[tools-mex] 8/8 CC.MEX + slim MPY.BIN + 0-frame-leak ({f_base} == {f_after}) PASS")
             print("[tools-mex] ALL 8 CHECKS PASSED!")
             return 0

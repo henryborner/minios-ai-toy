@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """MiniOS shared-address-space user-thread end-to-end test.
 
-Runs THREAD.MEX (sdk_fixtures/thread_test.c) in a private copy of the floppy
-image and checks the `[thread] <name> PASS` lines.  The production image is
-never modified.
+Runs THREAD.MEX (sdk_fixtures/thread_test.c) from a separate FAT32 test disk
+(D:) while booting the production image read-only, and checks the
+`[thread] <name> PASS` lines.
 
 Run: python c/tests/thread_test.py
 """
@@ -20,6 +20,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import sdk_mex_test as base  # noqa: E402
+import test_disk  # noqa: E402
 
 FIXTURE = HERE / "sdk_fixtures" / "thread_test.c"
 GUEST_TIMEOUT = 360
@@ -61,25 +62,29 @@ def main() -> int:
                          f"expected {base.FLOPPY_SIZE} B")
     before_hash = base.sha256(image)
     td = Path(tempfile.mkdtemp(prefix="minios-thread-"))
-    private = td / "MiniOS-Thread.img"
     print(f"[thread-test] private work dir: {td}", flush=True)
     try:
         out = td / "THREAD.MEX"
         base.must_run([sys.executable, base.SDK, "build", FIXTURE,
                        "-o", out, "--slim", "-O1", "--name", "THREAD"])
         print(f"[thread-test] THREAD.MEX: {out.stat().st_size:,} B", flush=True)
-        base.inject(image, {"THREAD.MEX": out}, private)
-        if private.stat().st_size != base.FLOPPY_SIZE:
-            raise AssertionError("private floppy is not 1,474,560 bytes")
+        testdisk = test_disk.build(td / "TESTDISK.IMG",
+                                   {"THREAD.MEX": out})
+        print(f"[thread-test] FAT32 test disk: {testdisk.stat().st_size:,} B",
+              flush=True)
         if base.sha256(image) != before_hash:
             raise AssertionError("the production MiniOS-C.img was modified!")
 
         log = td / "serial.log"
-        with base.GuestSession(private, log) as session:
+        with base.GuestSession(image, log,
+                               extra_drives=[testdisk]) as session:
             base.wait_serial(log, b"[mouse]", 0, 45, "kernel boot marker")
+            if not test_disk.wait_mount(log, "D", 20.0):
+                raise AssertionError("the FAT32 test disk was not mounted as D:")
             time.sleep(1.5)
             _offset, data = base.guest_cmd(
-                session, "thread", b"[thread] ALL", GUEST_TIMEOUT, "thread")
+                session, "D:/THREAD.MEX", b"[thread] ALL", GUEST_TIMEOUT,
+                "D:/THREAD.MEX")
             text = data.decode("ascii", "replace")
             print(text, flush=True)
             if not session.alive():

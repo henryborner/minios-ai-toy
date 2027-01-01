@@ -42,12 +42,24 @@ UMPZ_LOAD_MAX = 0x000EC000
 UMPZ_SCRATCH_MAX = 0x00100000
 
 
-# MiniFS headroom policy: generic test harnesses inject their own binaries into
-# the shipped image (c/tests/minicc_test.py inject()), so the product must never
-# fill the region down to the last sector.  This is a hygiene floor only: it
-# cannot cover large injectors (the QEMU matrix prunes the base file set
-# instead), it just stops the shipped image from silently consuming all slack.
+# MiniFS headroom policy: test assets live on a separate FAT32 test disk
+# (c/tests/test_disk.py, mounted as D:), never in the shipped MiniFS.  The
+# product image still keeps a hygiene floor so future apps/examples cannot
+# silently consume every sector; tests and test fixtures are rejected below.
 FS_RESERVE_SECTORS = 128
+
+# Test-only files that must never be packed into the shipped system floppy.
+# Tests build these on demand on a test disk; legacy debug payloads stay in
+# c/build for manual use but are not part of the product image.
+TEST_ONLY_MINIFS = frozenset({
+    "DISK.BIN", "MODTEST.BIN", "UMTEST.BIN", "PARENT.BIN", "PARENT2.BIN",
+    "FD.BIN", "CHILD5.BIN", "STATUS.BIN", "RAMFS.BIN", "ARG.BIN", "ARGS.BIN",
+    "HEAP.BIN", "TERM.BIN", "BIGARG.BIN", "BIGWRITE.BIN", "DIR.BIN",
+    "SPIN.BIN", "BIG512.BIN", "BRK.BIN", "CRASH.BIN", "DIV0.BIN",
+    "TEST.TXT", "CLOSETEST.MEX", "MODALTEST.MEX", "CLOSET.MEX", "MODALT.MEX",
+    "CLIINFO.MEX", "ABI.MEX", "PPROD.MEX", "SPINNY.MEX", "BADABI.MEX",
+    "UTEST.MEX", "THREAD.MEX", "FUTEX.MEX", "PIREF.MEX",
+})
 
 
 def build_minifs(files: list[tuple[str, Path]]) -> bytes:
@@ -438,17 +450,9 @@ def main() -> int:
     # uncompressed.
     mpy_umpz = BUILD / "mpy.umpz"
     cc_mex = BUILD / "cc.mex"
-    big512_umpz = BUILD / "big512.umpz"
-    umtest_umpz = BUILD / "umtest.umpz"
     print_umpz("MPY.BIN", *compress_umpz(CDIR / "build" / "mpy.bin", mpy_umpz))
     print_umpz("CC.MEX", *wrap_mex1_umpz(CDIR / "build" / "cc.bin", cc_mex,
                                          "MiniCC", flags=1))
-    # M20 slimming: the two large plain MiniFS test payloads compress so well
-    # that storing them as UMPZ frees ~300 KB of the 1.44 MB floppy.  The
-    # kernel inflates them transparently in fs_load_file_to(), exactly like
-    # MPY.BIN / CC.BIN above, so the guest command names stay unchanged.
-    print_umpz("BIG512.BIN", *compress_umpz(big512_bin, big512_umpz))
-    print_umpz("UMTEST.BIN", *compress_umpz(umtest_bin, umtest_umpz))
 
     pack = build_pack([
         ("A.BIN", task_a_bin),
@@ -460,31 +464,9 @@ def main() -> int:
     image = bytearray(FLOPPY_SIZE)
     image[0:BOOT_SIZE] = boot_data
     image[BOOT_SIZE:BOOT_SIZE + len(kernel_data)] = kernel_data
-    fs = build_minifs([
-        ("DISK.BIN", disk_task_bin),
+    shipped_files = [
         ("HELLO.BIN", user_bin),
-        ("MODTEST.BIN", modtest_bin),
-        ("UMTEST.BIN", umtest_umpz),
         ("MPY.BIN", mpy_umpz),
-        ("PARENT.BIN", parent_bin),
-        ("PARENT2.BIN", parent_block_bin),
-        ("FD.BIN", fd_test_bin),
-        ("CHILD5.BIN", child5_bin),
-        ("STATUS.BIN", parent_status_bin),
-        ("RAMFS.BIN", ramfs_test_bin),
-        ("ARG.BIN", arg_child_bin),
-        ("ARGS.BIN", parent_args_bin),
-        ("HEAP.BIN", heap_test_bin),
-        ("TERM.BIN", term_test_bin),
-        ("BIGARG.BIN", bigarg_bin),
-        ("BIGWRITE.BIN", bigwrite_bin),
-        ("DIR.BIN", dir_test_bin),
-        ("SPIN.BIN", spin_test_bin),
-        ("BIG512.BIN", big512_umpz),
-        ("BRK.BIN", brk_bin),
-        ("CRASH.BIN", crash_test_bin),
-        ("DIV0.BIN", div0_test_bin),
-        ("TEST.TXT", CDIR / "test.txt"),
         ("DEMO.MEX", demo_mex),
         ("SHELL.MEX", shell_mex),
         ("EDIT.MEX", edit_mex),
@@ -506,13 +488,17 @@ def main() -> int:
         ("UIDEMO.MEX", uidemo_mex),
         ("FDEMO.MEX", fdemo_mex),
         ("WDEMO.MEX", wdemo_mex),
-        ("CLOSETEST.MEX", closetest_mex),
-        ("MODALTEST.MEX", modaltest_mex),
         ("THREADS.MEX", threadlab_mex),
         ("CC.MEX", cc_mex),
         ("HELLO.C", CDIR / "minicc" / "examples" / "HELLO.C"),
         ("DRAW.C", CDIR / "minicc" / "examples" / "DRAW.C"),
-    ])
+    ]
+    forbidden = sorted(n for n, _ in shipped_files if n in TEST_ONLY_MINIFS)
+    if forbidden:
+        raise SystemExit(
+            "[minifs] test-only files must not be packed into the product "
+            "image: " + ", ".join(forbidden))
+    fs = build_minifs(shipped_files)
     # Enforce the MiniFS headroom before anything is written to disk: a failed
     # build must not leave a budget-breaking MiniOS-C.img behind.
     fs_sectors_total = SAVEFS_LBA - FS_LBA

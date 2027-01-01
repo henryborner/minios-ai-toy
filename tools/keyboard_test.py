@@ -135,7 +135,8 @@ def main() -> int:
     serial = td / "serial.log"
     port = free_port()
     proc = subprocess.Popen(
-        [str(QEMU), "-name", "MiniOS-KeyHeadless", "-fda", str(IMAGE),
+        [str(QEMU), "-name", "MiniOS-KeyHeadless",
+         "-drive", f"file={IMAGE},if=floppy,format=raw,readonly=on",
          "-boot", "a", "-m", "128", "-vga", "std", "-display", "none",
          "-monitor", f"tcp:127.0.0.1:{port},server,nowait",
          "-serial", f"file:{serial}", "-rtc", "base=localtime"],

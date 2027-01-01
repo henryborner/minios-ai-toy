@@ -43,7 +43,7 @@ static int spawn_mode(const char *mode, const char *a1, const char *a2,
     struct minios_spawn_req req;
     int argc = 0;
 
-    argv[argc++] = "PIREF.MEX";
+    argv[argc++] = "D:/PIREF.MEX";
     argv[argc++] = mode;
     if (a1)
         argv[argc++] = a1;
@@ -52,7 +52,7 @@ static int spawn_mode(const char *mode, const char *a1, const char *a2,
     if (a3)
         argv[argc++] = a3;
     memset(&req, 0, sizeof(req));
-    req.name = "PIREF.MEX";
+    req.name = "D:/PIREF.MEX";
     req.argv = argv;
     req.argc = (unsigned int)argc;
     req.console_id = -1;

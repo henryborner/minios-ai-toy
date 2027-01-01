@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Phase 2B end-to-end test: MiniOS SDK v1 and the `.MEX` executable format.
 
-Six live checks, all on private temporary floppies and dynamically allocated
-TCP ports:
+Six live checks on the unmodified, read-only retail floppy plus a separate
+temporary FAT32 test disk mounted as D:, with dynamically allocated TCP ports:
 
 1. `sdk/minios-sdk.py build` + `inspect` for the two official SDK templates
    (CLI `cli_sysinfo` and GUI `gui_bounce`): `MEX1` inside `UMPZ`, ABI 1,
    correct CLI/GUI/SLIM flags, valid Adler-32 payload checksum and a
    compressed size below 10,000 bytes.
-2. Bare-command execution with arguments: `cliinfo --selftest` ->
-   `[cli_sysinfo] PASS` and `demo --selftest` -> `[demo-mex] PASS`.
+2. Path and bare-command execution with arguments: `D:/CLIINFO.MEX --selftest`
+   and after `cd D:` the bare `cliinfo --selftest` / `demo --selftest` ->
+   `[cli_sysinfo] PASS` / `[demo-mex] PASS`.
 3. The full ABI v1 runtime suite: identity, sysinfo, task list, stat, readdir,
    native `.MEX` producer/consumer IPC through `minios_pipe()` +
    `minios_spawn_ex()`, `minios_kill()` of a spinning child, and the complete
@@ -57,7 +58,8 @@ QEMU = Path(os.environ.get(
     if os.name == "nt" else "qemu-system-i386"))
 
 sys.path.insert(0, str(ROOT / "c"))
-from minios_layout import FLOPPY_SIZE, FS_LBA, FS_MAX_BYTES, FS_OFFSET, SAVEFS_LBA
+from minios_layout import FLOPPY_SIZE, FS_LBA, FS_MAX_BYTES, FS_OFFSET
+import test_disk
 MAX_MEX_FILE = 10_000
 
 KEYMAP = {
@@ -146,8 +148,12 @@ def sha256(path: Path) -> str:
 
 
 # ---------------------------------------------------------------------------
-# MiniFS helpers
+# Legacy MiniFS-copy helper (kept for historical low-level kernel/audio tests)
 # ---------------------------------------------------------------------------
+# New fixture tests must use test_disk.py and run from the separate D: disk.
+# Some older probe tests (kernel_k4/k5/k6/k9/k10, audio_sb16) still inject a
+# probe into a disposable *copy* of the system floppy.  They never modify the
+# production image.  Do not add new callers; migrate them to test_disk.py.
 
 def read_minifs(image: bytes) -> dict[str, bytes]:
     if image[FS_OFFSET:FS_OFFSET + 4] != b"MFS1":
@@ -287,7 +293,8 @@ class GuestSession:
     single TCP client, and host-to-guest upload bytes are not logged.
     """
 
-    def __init__(self, image: Path, log: Path):
+    def __init__(self, image: Path, log: Path,
+                 extra_drives: list[Path] | None = None):
         self.log = log
         if log.exists():
             log.unlink()
@@ -304,6 +311,11 @@ class GuestSession:
             "-serial", "chardev:com1",
             "-rtc", "base=localtime",
         ]
+        # Extra data disks ride on IDE; the kernel auto-mounts FAT32 volumes
+        # as D:, E:, ... in block-device order.  The retail floppy stays
+        # read-only and untouched.
+        for extra in extra_drives or []:
+            cmd += ["-drive", f"file={extra},if=ide,format=raw"]
         self.err_file = open(log.with_suffix(".qemu.err"), "wb")
         print(f"[sdk-test] QEMU monitor={self.mon_port} serial={self.ser_port}")
         self.proc = subprocess.Popen(cmd, stdout=self.err_file,
@@ -451,16 +463,21 @@ def check_build_and_inspect(td: Path) -> dict[str, Path]:
 
 
 def check_bare_commands(session: GuestSession) -> None:
-    step("check 2: bare command + --selftest arguments")
-    guest_cmd(session, "cliinfo --selftest", b"[cli_sysinfo] PASS", 60,
-              "cliinfo --selftest")
+    step("check 2: path/bare command + --selftest arguments")
+    guest_cmd(session, "D:/CLIINFO.MEX --selftest", b"[cli_sysinfo] PASS", 60,
+              "D:/CLIINFO.MEX --selftest")
+    guest_cmd(session, "cd D: ; cliinfo --selftest", b"[cli_sysinfo] PASS", 60,
+              "cd D: ; cliinfo --selftest")
     guest_cmd(session, "demo --selftest", b"[demo-mex] PASS", 90,
-              "demo --selftest")
+              "demo --selftest (cwd D:)")
+    guest_cmd(session, "cd C: ; selftest", b"[selftest] PASS", 60,
+              "cd C: ; selftest")
 
 
 def check_abi_suite(session: GuestSession) -> None:
     step("check 3: full ABI v1 API suite (ipc, kill, canvas)")
-    offset, data = guest_cmd(session, "abi", b"[abi-suite] PASS", 120, "abi")
+    offset, data = guest_cmd(session, "D:/ABI.MEX", b"[abi-suite] PASS", 120,
+                             "D:/ABI.MEX")
     for line in data.splitlines():
         if b"[abi-suite]" in line:
             print("  " + line.decode("ascii", "replace"))
@@ -513,10 +530,10 @@ def check_uploadb(session: GuestSession, utest: Path) -> None:
         raise AssertionError("push did not confirm the Adler-32 match")
     wait_serial(session.log, b"[serial] uploadb OK", 0, 5.0,
                 "serial log uploadb OK")
-    # The stock shell owns the exact word `utest` (it runs the legacy
-    # UMTEST.BIN diagnostic), which MiniOS must keep.  The `.MEX` extension
-    # form goes through the same Phase 2A bare-command dispatch and proves an
-    # uploaded MEX runs without `exec`.
+    # The stock shell owns the exact word `utest` (a legacy diagnostic path),
+    # so run the uploaded `.MEX` with its explicit extension.  It resolves
+    # from C: RAMFS, not from the test disk, and proves an uploaded MEX runs
+    # without `exec`.
     guest_cmd(session, "utest.mex", b"[uploadb-mex] PASS", 60, "utest.mex")
 
 
@@ -533,8 +550,8 @@ def check_future_abi(session: GuestSession) -> None:
     print(f"[sdk-test] metrics before: free={before[0]} total={before[1]}")
 
     offset = log_size(session.log)
-    print("[sdk-test] guest> exec BADABI.MEX (abi_ver = 99)")
-    session.hmp.type("exec BADABI.MEX\n")
+    print("[sdk-test] guest> exec D:/BADABI.MEX (abi_ver = 99)")
+    session.hmp.type("exec D:/BADABI.MEX\n")
     time.sleep(2.0)
     session.check_alive(AssertionError("QEMU died on the bad ABI image"))
     data = log_bytes(session.log)[offset:]
@@ -610,13 +627,12 @@ def main() -> int:
 
     before_hash = sha256(IMAGE)
     td = Path(tempfile.mkdtemp(prefix="minios-sdk-test-"))
-    private = td / "MiniOS-SDK.img"
     print(f"[sdk-test] private work dir: {td}")
     try:
         apps = check_build_and_inspect(td)
         fixtures = build_fixtures(td)
 
-        additions = {
+        test_files = {
             "CLIINFO.MEX": apps["cli"],
             "DEMO.MEX": apps["demo"],
             "ABI.MEX": fixtures["ABI.MEX"],
@@ -624,18 +640,21 @@ def main() -> int:
             "SPINNY.MEX": fixtures["SPINNY.MEX"],
             "BADABI.MEX": fixtures["BADABI.MEX"],
         }
-        inject(IMAGE, additions, private)
-        print(f"[sdk-test] private floppy: {private.name} "
-              f"({private.stat().st_size:,} B, {len(additions)} apps injected)")
+        testdisk = test_disk.build(td / "TESTDISK.IMG", test_files)
+        print(f"[sdk-test] test disk: {testdisk.name} "
+              f"({testdisk.stat().st_size:,} B, {len(test_files)} files); "
+              f"system floppy remains read-only")
         if sha256(IMAGE) != before_hash:
             raise AssertionError("the production MiniOS-C.img was modified!")
-        if private.stat().st_size != FLOPPY_SIZE:
-            raise AssertionError("private floppy is not 1,474,560 bytes")
 
         step("live QEMU session")
         log = td / "serial.log"
-        with GuestSession(private, log) as session:
+        with GuestSession(IMAGE, log, extra_drives=[testdisk]) as session:
             wait_serial(log, b"[mouse]", 0, 45, "kernel boot marker")
+            if not test_disk.wait_mount(log, "D", 20.0):
+                raise AssertionError(
+                    "the FAT32 test disk was never mounted as D:\n"
+                    + log_bytes(log)[-1500:].decode("ascii", "replace"))
             time.sleep(1.5)
             check_bare_commands(session)
             check_abi_suite(session)

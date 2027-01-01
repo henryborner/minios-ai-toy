@@ -121,9 +121,9 @@ int main(int argc, char **argv)
     /* ---- native MEX producer -> pipe -> parent consumer ---- */
     pipe_id = 2;
     r = minios_pipe(MINIOS_PIPE_RESET, pipe_id, NULL, 0);
-    cargv[0] = "PPROD.MEX";
+    cargv[0] = "D:/PPROD.MEX";
     cargv[1] = "2";
-    child = (r == 0) ? spawn_mex("PPROD.MEX", cargv, 2, pipe_id) : -1;
+    child = (r == 0) ? spawn_mex("D:/PPROD.MEX", cargv, 2, pipe_id) : -1;
     mark("spawn_ex", child > 0);
 
     memset(buf, 0, sizeof(buf));
@@ -142,8 +142,8 @@ int main(int argc, char **argv)
     mark("pipe_status", status == 7);
 
     /* ---- kill a spinning child ---- */
-    sargv[0] = "SPINNY.MEX";
-    spin = spawn_mex("SPINNY.MEX", sargv, 1, -1);
+    sargv[0] = "D:/SPINNY.MEX";
+    spin = spawn_mex("D:/SPINNY.MEX", sargv, 1, -1);
     mark("kill_spawn", spin > 0);
     minios_sleep_ms(300);
     killed = (spin > 0) ? minios_kill(spin) : 0;

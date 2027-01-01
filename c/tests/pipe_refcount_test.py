@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Kernel pipe endpoint reference counting, dup and multi reader/writer test.
 
-Runs PIREF.MEX (sdk_fixtures/pipe_ref_test.c) in a private QEMU boot and
-checks the `[piperef] <name> PASS` lines printed by the fixture (T1-T19 of
-docs/pipe-refcount-design.zh-CN.md).  The production MiniOS-C.img is only
-opened read-only; the fixture is injected into a temporary copy.
+Runs PIREF.MEX (sdk_fixtures/pipe_ref_test.c) from a separate FAT32 test disk
+(D:) while booting the production image read-only, and checks the
+`[piperef] <name> PASS` lines printed by the fixture (T1-T19 of
+docs/pipe-refcount-design.zh-CN.md).
 
 Run: python c/tests/pipe_refcount_test.py
 """
@@ -21,6 +21,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import sdk_mex_test as base  # noqa: E402
+import test_disk  # noqa: E402
 
 FIXTURE = HERE / "sdk_fixtures" / "pipe_ref_test.c"
 
@@ -57,7 +58,6 @@ def main() -> int:
                          f"expected {base.FLOPPY_SIZE} B")
     before_hash = base.sha256(image)
     td = Path(tempfile.mkdtemp(prefix="minios-piperef-"))
-    private = td / "MiniOS-PipeRef.img"
     print(f"[piperef-test] private work dir: {td}", flush=True)
     try:
         out = td / "PIREF.MEX"
@@ -65,18 +65,23 @@ def main() -> int:
                        "-o", out, "--slim", "-O1", "--name", "PIREF"])
         size = out.stat().st_size
         print(f"[piperef-test] PIREF.MEX: {size:,} B", flush=True)
-        base.inject(image, {"PIREF.MEX": out}, private)
-        if private.stat().st_size != base.FLOPPY_SIZE:
-            raise AssertionError("private floppy is not 1,474,560 bytes")
+        testdisk = test_disk.build(td / "TESTDISK.IMG",
+                                   {"PIREF.MEX": out})
+        print(f"[piperef-test] FAT32 test disk: "
+              f"{testdisk.stat().st_size:,} B", flush=True)
         if base.sha256(image) != before_hash:
             raise AssertionError("the production MiniOS-C.img was modified!")
 
         log = td / "serial.log"
-        with base.GuestSession(private, log) as session:
+        with base.GuestSession(image, log,
+                               extra_drives=[testdisk]) as session:
             base.wait_serial(log, b"[mouse]", 0, 45, "kernel boot marker")
+            if not test_disk.wait_mount(log, "D", 20.0):
+                raise AssertionError("the FAT32 test disk was not mounted as D:")
             time.sleep(1.5)
             _offset, data = base.guest_cmd(
-                session, "piref", b"[piperef] ALL", 360, "piref")
+                session, "D:/PIREF.MEX", b"[piperef] ALL", 360,
+                "D:/PIREF.MEX")
             text = data.decode("ascii", "replace")
             print(text, flush=True)
             if not session.alive():

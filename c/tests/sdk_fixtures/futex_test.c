@@ -1,7 +1,7 @@
 /* MiniOS futex + mutex/cond end-to-end fixture
  * (docs/futex-sync-design.zh-CN.md, F1-F25).
  *
- * Runs as `futex` ("FUTEX.MEX") under the shell and prints one
+ * Runs as `D:/FUTEX.MEX` from the separate FAT32 test disk and prints one
  * `[futex] <name> PASS|FAIL` line per check, then `[futex] ALL PASS`.
  * F17/F17b intentionally block until the Python driver injects Ctrl-C via
  * the QEMU monitor; the fixture prints `[futex] SIGINT READY 1` and
@@ -132,9 +132,9 @@ static int waiter_entry(void *arg)
 static int spawn_self(const char *mode)
 {
     const char *av[2];
-    av[0] = "FUTEX.MEX";
+    av[0] = "D:/FUTEX.MEX";
     av[1] = mode;
-    return minios_spawn_args("FUTEX.MEX", av, 2);
+    return minios_spawn_args("D:/FUTEX.MEX", av, 2);
 }
 
 /* ---- F01: expected mismatch returns AGAIN without sleeping ---- */

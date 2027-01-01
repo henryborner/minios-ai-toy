@@ -1,6 +1,6 @@
 /* MiniOS user-thread test fixture (docs/user-threads-design.zh-CN.md).
  *
- * Runs as `thread` ("THREAD.MEX") under the shell and prints one
+ * Runs as `D:/THREAD.MEX` from the separate FAT32 test disk and prints one
  * `[thread] <name> PASS|FAIL` line per check, then `[thread] ALL PASS`.
  * Stage-B checks only: create/join/self, shared address space, join states,
  * per-thread stacks/kernel stacks and argument validation.  Leader-exit /
@@ -524,9 +524,9 @@ static int child_joiner(void *arg)
 static int spawn_self(const char *mode)
 {
     const char *av[2];
-    av[0] = "THREAD.MEX";
+    av[0] = "D:/THREAD.MEX";
     av[1] = mode;
-    return minios_spawn_args("THREAD.MEX", av, 2);
+    return minios_spawn_args("D:/THREAD.MEX", av, 2);
 }
 
 /* Child processes used by the leader-exit / group-kill scenarios. */

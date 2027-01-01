@@ -102,16 +102,20 @@ def parse_metrics(log, offset=0):
         return None
 
 
-def boot(img, serial_log, display_name):
+def boot(img, serial_log, display_name, extra_drives=None):
     port = free_port()
     mon = f"tcp:127.0.0.1:{port},server,nowait"
-    p = subprocess.Popen([
+    cmd = [
         QEMU, "-name", display_name,
         "-drive", f"file={img},if=floppy,format=raw,readonly=on",
         "-boot", "a", "-m", "128", "-vga", "std",
         "-display", "none", "-monitor", mon,
         "-serial", f"file:{serial_log}", "-rtc", "base=localtime",
-    ], stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
+    ]
+    for extra in extra_drives or []:
+        cmd += ["-drive", f"file={extra},if=ide,format=raw"]
+    p = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.STDOUT)
     time.sleep(4.0)
     return p, Hmp(port)
 

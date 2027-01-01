@@ -207,7 +207,9 @@ def main() -> int:
         port = free_port()
         proc = subprocess.Popen(
             [
-                QEMU, "-fda", str(IMAGE), "-m", "128", "-vga", "std",
+                QEMU, "-drive",
+                f"file={IMAGE},if=floppy,format=raw,readonly=on",
+                "-boot", "a", "-m", "128", "-vga", "std",
                 "-display", "none", "-rtc", "base=localtime",
                 "-serial", f"file:{log}",
                 "-monitor", f"tcp:127.0.0.1:{port},server,nowait",

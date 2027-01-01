@@ -24,6 +24,7 @@ This repository builds **MiniOS 2.0** (`MiniOS-C.img`), a 32-bit x86 protected-m
 - FPU state is saved/restored per task via `fsave`/`frstor`; user entry `_start` must run `fninit` + `fldcw 0x027F`.
 - MiniFS is read-only (LBA `584..2559`), RAMFS is writable in-memory, SaveFS MSV3 (LBA `2560..2819`) atomically snapshots up to 16 RAMFS files / 129 sectors (64.5 KB).
 - Filenames are flat, uppercase ASCII, max 15 characters (`char name[16]`), no directories.
+- Test fixtures and test data must NOT be packed into the shipped MiniFS. Put them on a separate FAT32 test disk (`D:`) built with `c/tests/test_disk.py`; boot the production `MiniOS-C.img` read-only with `extra_drives`. `c/build_c.py`'s `TEST_ONLY_MINIFS` guard rejects known test assets. Legacy low-level kernel/audio probe tests still use `sdk_mex_test.inject()` on disposable floppy copies only; never modify production image.
 
 ## MiniCC Blueprint & Standalone Mirror
 - For all MiniCC work, read `docs/minicc-execution-plan.zh-CN.md` first and strictly follow the milestone boundaries, file layout, and acceptance checks defined there.

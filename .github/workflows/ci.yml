@@ -95,6 +95,12 @@ jobs:
       - name: Run QEMU smoke tests (VBE + VGA fallback + 0-frame-leak)
         run: python3 tools/smoke_test.py
 
+      - name: Run Canvas close-button regression (CLOSET from test disk)
+        run: python3 tools/ui_close_test.py
+
+      - name: Run app-modal input regression (MODALT from test disk)
+        run: python3 tools/ui_modal_test.py
+
       - name: Run GUI damage & compositor regression suite
         run: python3 c/tests/gui_damage_test.py
 

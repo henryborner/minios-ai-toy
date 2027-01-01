@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """MiniOS futex + user mutex/condvar end-to-end test.
 
-Runs FUTEX.MEX (sdk_fixtures/futex_test.c) in a private copy of the floppy
-image.  The fixture covers the F1-F25 matrix from
+Runs FUTEX.MEX (sdk_fixtures/futex_test.c) from a separate FAT32 test disk
+(D:) while booting the production image read-only.  The fixture covers the
+F1-F25 matrix from
 docs/futex-sync-design.zh-CN.md; its F17/F17b checks block on a mutex/condvar
 and are interrupted with Ctrl-C injected through the QEMU monitor.
 
@@ -21,6 +22,7 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
 sys.path.insert(0, str(HERE))
 import sdk_mex_test as base  # noqa: E402
+import test_disk  # noqa: E402
 
 FIXTURE = HERE / "sdk_fixtures" / "futex_test.c"
 GUEST_TIMEOUT = 480
@@ -60,10 +62,10 @@ EXPECTED = (
 
 
 def _run_fixture(session, log: Path) -> tuple[bytes, bool, bool, bool]:
-    """Type `futex`, inject Ctrl-C for F17/F17b/F17c, collect serial output."""
+    """Run D:/FUTEX.MEX, inject Ctrl-C for F17/F17b/F17c, collect output."""
     offset = base.log_size(log)
-    print("[futex-test] guest> futex", flush=True)
-    session.hmp.type("futex\n")
+    print("[futex-test] guest> D:/FUTEX.MEX", flush=True)
+    session.hmp.type("D:/FUTEX.MEX\n")
     sent1 = False
     sent2 = False
     sent3 = False
@@ -115,22 +117,25 @@ def main() -> int:
                          f"expected {base.FLOPPY_SIZE} B")
     before_hash = base.sha256(image)
     td = Path(tempfile.mkdtemp(prefix="minios-futex-"))
-    private = td / "MiniOS-Futex.img"
     print(f"[futex-test] private work dir: {td}", flush=True)
     try:
         out = td / "FUTEX.MEX"
         base.must_run([sys.executable, base.SDK, "build", FIXTURE,
                        "-o", out, "--slim", "-O1", "--name", "FUTEX"])
         print(f"[futex-test] FUTEX.MEX: {out.stat().st_size:,} B", flush=True)
-        base.inject(image, {"FUTEX.MEX": out}, private)
-        if private.stat().st_size != base.FLOPPY_SIZE:
-            raise AssertionError("private floppy is not 1,474,560 bytes")
+        testdisk = test_disk.build(td / "TESTDISK.IMG",
+                                   {"FUTEX.MEX": out})
+        print(f"[futex-test] FAT32 test disk: {testdisk.stat().st_size:,} B",
+              flush=True)
         if base.sha256(image) != before_hash:
             raise AssertionError("the production MiniOS-C.img was modified!")
 
         log = td / "serial.log"
-        with base.GuestSession(private, log) as session:
+        with base.GuestSession(image, log,
+                               extra_drives=[testdisk]) as session:
             base.wait_serial(log, b"[mouse]", 0, 45, "kernel boot marker")
+            if not test_disk.wait_mount(log, "D", 20.0):
+                raise AssertionError("the FAT32 test disk was not mounted as D:")
             time.sleep(1.5)
             data, sent1, sent2, sent3 = _run_fixture(session, log)
             text = data.decode("ascii", "replace")

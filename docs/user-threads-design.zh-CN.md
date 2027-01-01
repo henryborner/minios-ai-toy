@@ -640,8 +640,9 @@ vm 活到最后一个槽退休，所以不会 UAF。
 ## 10. 测试计划（QEMU 实机 fixture + 驱动）
 
 新增 `c/tests/sdk_fixtures/thread_test.c`（`THREAD.MEX`）与 `c/tests/thread_test.py`
-（照 `pipe_refcount_test.py`：`sdk_mex_test.py` 的 GuestSession/inject/guest_cmd，注入私有软盘镜像，
-不动生产镜像）。线程测试**只用** `minios_*`、C11 原子、`minios_serial_write`
+（照 `pipe_refcount_test.py`：`sdk_mex_test.py` 的 GuestSession/guest_cmd，经
+`c/tests/test_disk.py` 生成独立 FAT32 测试盘 `D:`，系统镜像只读挂载、不注入）。
+线程测试**只用** `minios_*`、C11 原子、`minios_serial_write`
 （避免运行库全局非线程安全；需要 malloc 只在无并发时）。
 
 | # | 场景 | 期望 |

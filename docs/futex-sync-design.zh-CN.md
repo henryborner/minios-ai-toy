@@ -350,8 +350,9 @@ hdr_uchar/hdr_float/hdr_inttypes/...`，只用注释/空行缩小，不动声明
 
 ## 7. 测试计划（新 `c/tests/sdk_fixtures/futex_test.c` + `c/tests/futex_test.py`）
 
-驱动：SDK 编译 `FUTEX.MEX`（`--slim -O1`），注私有软盘，GuestSession，`futex` 命令，
-逐行 `[futex] <name> PASS|FAIL`，最后 `[futex] ALL PASS`；CI 在 thread_test 后加步骤。
+驱动：SDK 编译 `FUTEX.MEX`（`--slim -O1`），放入独立 FAT32 测试盘（`c/tests/test_disk.py`，
+内核挂载为 `D:`），GuestSession 以只读方式启动生产镜像并运行 `D:/FUTEX.MEX`；逐行
+`[futex] <name> PASS|FAIL`，最后 `[futex] ALL PASS`；CI 在 thread_test 后加步骤。
 测试夹具使用 `minios_task_list`（state==4 = TASK_BLOCKED）轮询等待者确已阻塞；因为该 API 只
 返回前 16 个任务，若等待者没出现在列表里，则以“共享 flag + ≥20ms sleep”兜底。凡是判断
 "等待者已经睡下"再唤醒的地方都先做这种确认；不要只 sleep 1 tick。
@@ -496,11 +497,12 @@ SIGCONT 后 WAIT 返回 3（`task_signal_pid` 在 STOPPED 时已清 sleep_until/
 ### 11.2 构建预算（最终本地构建）
 
 - 内核代码 **186,208 B / 262,144 B**，`__bss_end = 0x35e034`（< 0x400000）。
-- `MiniOS-C.img` **1,474,560 B**；MiniFS 使用 1,574 sectors，余 402 sectors
-  （205,824 B，高于 65,536 B 保留）。
+- `MiniOS-C.img` **1,474,560 B**；测试资产迁出后 MiniFS 使用 1,513 sectors，余 463 sectors
+  （237,056 B，高于 65,536 B 保留；见 `docs/test-disk-harness.zh-CN.md`）。
 - `CC.BIN` **519,316 B / 524,288 B**；`rt_blob.bin` **59,740 B / 65,536 B**；
   `rt_slim_blob.bin` **12,224 B**（目标 12,288 B、硬上限 16,384 B）。
-- `FUTEX.MEX`（fixture）：打包 **13,801 B**，BSS 524,448 B；SaveFS/RAMFS fit 均通过。
+- `FUTEX.MEX`（fixture）：打包 **13,801 B**，BSS 524,448 B；测试时经独立 FAT32 测试盘
+  以 `D:/FUTEX.MEX` 运行。
 
 ### 11.3 测试与门禁
 

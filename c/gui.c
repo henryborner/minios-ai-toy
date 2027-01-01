@@ -2859,22 +2859,22 @@ int gui_kdiag(int cid, const char *line) {
             term_puts(c, "Run failed.\n");
     } else if (streq(line, "modtest")) {
         extern int run_module(const char *name);
-        run_module("MODTEST.BIN");
+        run_module("D:/MODTEST.BIN");
     } else if (starts_with(line, "mod ")) {
         extern int run_module(const char *name);
         run_module(line + 4);
     } else if (streq(line, "big512")) {
         extern int run_user_module(const char *name);
-        if (!run_user_module("BIG512.BIN"))
+        if (!run_user_module("D:/BIG512.BIN"))
             term_puts(c, "big512 failed.\n");
     } else if (streq(line, "utest")) {
         extern int run_user_module(const char *name);
-        run_user_module("UMTEST.BIN");
+        run_user_module("D:/UMTEST.BIN");
     } else if (streq(line, "uargs")) {
         extern int run_user_module_args(const char *name, int argc,
                                         const char *const *argv);
         static const char *args[2] = { "alpha", "beta" };
-        if (!run_user_module_args("BIGARG.BIN", 2, args))
+        if (!run_user_module_args("D:/BIGARG.BIN", 2, args))
             term_puts(c, "uargs failed.\n");
 #endif
     } else if (streq(line, "serial")) {

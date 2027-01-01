@@ -16,14 +16,26 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
+sys.path.insert(0, str(ROOT / "c" / "tests"))
 import smoke_test as s  # noqa: E402
+import test_disk  # noqa: E402
 
 
 def main():
-    log = Path(tempfile.mkdtemp()) / "closetest.log"
-    p, h = s.boot(str(ROOT / "MiniOS-C.img"), log, "MiniOS-closetest")
+    td = Path(tempfile.mkdtemp())
+    log = td / "closetest.log"
+    app = ROOT / "c" / "build" / "closetest.mex"
+    if not app.is_file():
+        raise SystemExit(f"missing {app}; run python c/build_c.py first")
+    # FAT32 test disks use flat 8.3 names; the MEX app_name inside stays
+    # CLOSETEST.
+    disk = test_disk.build(td / "TESTDISK.IMG", {"CLOSET.MEX": app})
+    p, h = s.boot(str(ROOT / "MiniOS-C.img"), log, "MiniOS-closetest",
+                  extra_drives=[disk])
     try:
-        h.type("closetest\n")
+        if not test_disk.wait_mount(log, "D", 20.0):
+            raise AssertionError("CLOSETEST test disk was not mounted as D:")
+        h.type("D:/CLOSET.MEX\n")
         time.sleep(0.6)
         # Pointer starts at screen center (512,384); move to (493,112).
         h.cmd("mouse_move -19 -272")
