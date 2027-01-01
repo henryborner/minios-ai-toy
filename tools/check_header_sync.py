@@ -9,12 +9,16 @@ import re
 import sys
 from pathlib import Path
 
+from minify_builtin_headers import minify_embedded
+
 ROOT = Path(__file__).resolve().parents[1]
 SDK_INC = ROOT / "sdk" / "include"
 RT_INC = ROOT / "c" / "minicc" / "rt" / "include"
 BUILTIN = ROOT / "c" / "minicc" / "src" / "builtin_inc.c"
 
-# Headers embedded verbatim into c/minicc/src/builtin_inc.c
+# Headers embedded into c/minicc/src/builtin_inc.c up to C comments and
+# leading/trailing horizontal whitespace (newlines are preserved so diagnostic
+# line numbers match).
 VERBATIM_BUILTIN = {
     "ui_card.h": "hdr_ui_card",
     "ui_kit.h": "hdr_ui_kit",
@@ -102,7 +106,7 @@ def check_builtin(all_headers: list[str]) -> list[str]:
                 + (" ..." if len(missing) > 12 else "")
             )
 
-    # 3. Verbatim-embedded UI headers must match sdk/include byte-for-byte
+    # 3. Embedded UI headers must match sdk/include up to comments/indent.
     chunks = re.split(r"(?=^static const char hdr_)", bi, flags=re.M)
     by_sym: dict[str, str] = {}
     for ch in chunks:
@@ -116,11 +120,13 @@ def check_builtin(all_headers: list[str]) -> list[str]:
             by_sym[m.group(1)] = "".join(parts)
 
     for hname, sym in VERBATIM_BUILTIN.items():
-        expected = norm(SDK_INC / hname)
+        expected = minify_embedded(norm(SDK_INC / hname))
         actual = by_sym.get(sym)
-        if actual != expected:
+        actual_norm = minify_embedded(actual) if actual is not None else None
+        if actual_norm != expected:
             problems.append(
-                f"{hname} in builtin_inc.c ({sym}) drifted from sdk/include/{hname}"
+                f"{hname} in builtin_inc.c ({sym}) drifted from "
+                f"sdk/include/{hname} after comment/indent normalization"
             )
     return problems
 

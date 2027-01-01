@@ -16,6 +16,7 @@ __pycache__/
 !/tools/mkiso.py
 !/tools/mkesp.py
 !/tools/check_header_sync.py
+!/tools/minify_builtin_headers.py
 !/tools/codemap.py
 !/tools/host_tests.py
 
