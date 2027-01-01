@@ -1,6 +1,6 @@
 # MiniOS 用户线程同步：futex 等待队列 + mutex/cond 设计（v2，已吸收独立评审）
 
-状态：**设计 v2（已实现并通过本地全部门禁，CI 验证中）**。日期：2027-01-01。代码基线 `bf00a16`（`v2-protected-c`，
+状态：**设计 v2（已实现；本地全部门禁与 GitHub Actions CI 全绿）**。日期：2027-01-01。代码基线 `bf00a16`（`v2-protected-c`，
 阶段 A–D 用户线程 + ThreadLab 已完成）；本文件 v1 为 `0c638f6`，v2 在 v1 评审之后修订。
 
 > v1 的核心（IF=0 下值检查→登记→BLOCKED、futex_wait 超时/cause、state 判定 wake/timeout
@@ -548,4 +548,12 @@ cond 可能有伪唤醒，必须使用 while(predicate) 循环；32-bit `cond.se
   步骤（`python3 c/tests/futex_test.py`）。
 - 镜像仓 `minicc-ai-toy` 已同步 `rt_sync.c`、`rt_syscall.h`、`rt/include/minios.h`、
   `src/builtin_inc.c` 与 `build_minicc.py` 的列表/导出；未覆盖镜像仓独立根路径。
-- CI 推送后的运行记录与镜像提交在收尾记录中更新（本文件随实现提交）。
+- 实现提交 `e3c655e` 的 GitHub Actions run
+  [53147129026](https://github.com/henryborner/minios-ai-toy/actions/runs/53147129026)
+  **completed / success**；镜像提交 `70f075c` 已推送 `main`。
+- 服务器 fuzzer 部署：daemon 于 2027-01-01 21:49:55 拉取镜像 `70f075c`、重建
+  `minicc_host` / `minicc_host_san` / `minicc_fuzz` 成功并启动新 60 分钟周期；服务器 clang
+  构建的 `rt_blob.bin` 为 60,972 B、`rt_slim_blob.bin` 为 12,240 B。存档 backlog 的逐条
+  归因见 `docs/minicc-fuzzer-complex-20261229.zh-CN.md` 的追加复查节；该 70f075c 新周期于
+  22:50:05 完成并报告 **0 reproducer / 0 签名**（csmith、csmith-c23、c23、asm、fuzz、
+  rt 全部无失败），没有 futex 相关回归。

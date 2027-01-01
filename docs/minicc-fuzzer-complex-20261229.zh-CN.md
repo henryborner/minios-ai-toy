@@ -82,3 +82,47 @@ MiniCC 的 `cx_gen_bin` 一律把实数 RHS cast 成虚部为 +0 的 complex 再
 
 镜像仓需同步上述 `rt_complex.c`、`codegen_fp.c`、`builtin_inc.c`；
 `build_minicc.py --rt-only --test-frontend --host --cc` 前端 1623 checks 0 failures。
+
+---
+
+## 2027-01-01 追加复查（75a5b00 存档 / 70f075c 新周期）
+
+`archive/75a5b00_20270101T134806Z` 目录包含同一 commit 多个周期的累积日志，而不是最后一次
+60 分钟周期的新失败；其 `summary.md` 最后一次周期报告 **No differential failure**。
+对存档逐条复查（本地用 e3c655e 的 MiniCC host 与当前 i386 runtime 复现，并用 GCC 15.2 与
+GCC `-mfpmath=387` 对照）结果如下：
+
+- **真实 MiniCC bug #1（高优先级，未在 futex 轮修复）**：
+  `csmithc23` seed **1266680697**（O0/O1）：GCC checksum `01CD827A`，MiniCC `2584B1CF`。
+  已收敛到合法 C：`bool v1 = (bool)((double)g_13 == (double)g_13);`
+  （`g_13` 是需舍入的 `unsigned long long 0x5BE7A9CEE2E5416CULL`）。MiniCC 对
+  `(double)v == (double)v` 返回 false，而 GCC（含 `-mfpmath=387`）返回 true；转换位型本身
+  正确。同一表达式只有 RHS 为需舍入的 cast 时出错（`d == (double)v` 也错，
+  `(double)v == d` 正确），指向浮点比较路径中 LHS 保存/寄存器分配被 RHS 转换覆盖。
+  建议以最小 probe 做 codegen 回归并检查 compare 的 RHS cast spill 路径。
+- **真实数值缺陷 #2（中优先级，未在 futex 轮修复）**：
+  `c23` seed **1134333526**（O0/O1）：GCC `91F5B386`，MiniCC `A5491BFA`。差异仅在
+  `mf_002`，首处分歧是 `(double _Complex)((unsigned _BitInt(74))0x269AF447FA0CDD0004Fuwb)`
+  的实部：宽 `_BitInt(74)` 转 double 比 SSE/GCC 少 1 ULP（`...066F` vs `...066E`），
+  经 complex 转换只是暴露路径，不是复数乘除问题。疑似 `bi_ecx_to_fp` 在 x87 extended
+  precision 中累加后再存 double 的双重舍入。ISO C 对整数到浮点允许相邻值（实现定义），
+  但若以 SSE bit identity 为门禁应修。
+- **false positive / 环境限制**：
+  - `c23` seed 1491312002、1743981117：差异均为普通 double 运算的 x87 扩展精度舍入，
+    MiniCC 与 GCC `-mfpmath=387` 一致；GCC SSE oracle 比 ISO C 允许的 excess precision 更严。
+    不是 complex 乘加 regression。
+  - `compile-error` seed 192697445：原始源第 150 行把 `float *` 与 `int32_t *` 比较，
+    GCC 在不加 `-w` 时会告警 `-Wcompare-distinct-pointer-types`；MiniCC 报错合法。存档中的
+    两个 minimized 文件在 cvise 后已变成非法 empty struct 多初始化，不再复现原错误。
+  - `rt-mismatch` seed 1673176759/758446739/1993883884/1125864687：MiniCC 的
+    `fsin/fcos` 结果与本地 x87 硬件指令逐位一致；误差来自 x87 的 66-bit π 约简，在接近
+    零点处 ULP 数被放大（绝对误差 ~1e-18，相对误差 2e-10..5e-10），属已知运行时精度限制，
+    不是编译器 codegen；当前 rt fuzzer 的门限对该区间仍会触发。
+  - `libfuzzer-oom` seed 1672528962：0 个执行单元、`-fork=1` 启动时 RSS 600MB 超 512MB
+    限制；为 ASan/fork 启动内存统计假阳性，非编译器问题。
+- 新部署：futex/mutex/cond 的镜像 commit **70f075c** 于 2027-01-01 21:49:55 被 daemon 拉取
+  并重建成功（服务器 clang：`rt_blob.bin` 60,972 B，`rt_slim_blob.bin` 12,240 B），
+  启动新的 60 分钟周期。该周期于 2027-01-01 22:50:05 完成：**0 条 reproducer / 0 个签名**，
+  summary 报 `No differential failure or sanitizer crash was observed in this run.`
+  （csmith 249 例、csmith-c23 515 例、c23 859 例、内联汇编 1,435 例、libFuzzer 168 execs、
+  runtime diff 14,803 批全部通过；`Minimized reproducers 0`）。该周期未引入 futex 相关回归。
