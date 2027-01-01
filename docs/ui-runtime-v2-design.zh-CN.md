@@ -453,6 +453,11 @@ static inline uint32_t minios_syscall4(uint32_t num, uint32_t a1, uint32_t a2,
 
 ### 4.2 新 syscall 编号
 
+> **历史草案（2027-01-01 注）**：本表 46–53 是未落地的 v2 草图，请勿当作实际 ABI。当前实际
+> syscall 见 `c/kernel.c` 的 `k_syscalls[]`：46=`SYS_WIN_CTL`，47=`SYS_THREAD`，
+> 48=`SYS_FUTEX_WAIT`，49=`SYS_FUTEX_WAKE`。本表的 WIN_DRAW/WIN_EVENT/WIN_TEXT/SYS_SYNC/
+> SYS_FLOCK/SYS_WIN_POST 预留已作废，未来新号从 50 起登记。
+
 | EAX | 名称 | 参数 | 说明 |
 | ---: | --- | --- | --- |
 | 46 | `SYS_WIN_CTL` | op, win, ptr, aux | 创建/销毁/配置/焦点/捕获/父子/关闭确认 |

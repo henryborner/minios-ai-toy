@@ -215,7 +215,14 @@ struct canvas_state {
 
 ## 2. ABI v2.1
 
-### 2.1 syscall 编号（MVP）
+### 2.1 syscall 编号（MVP，历史草案；47–49 已重新分配）
+
+> **2027-01-01 编号登记更新**：下表 47–49 的 `SYS_WIN_DRAW / WIN_EVENT / WIN_WAIT` 预留从未实现；
+> 实际窗口 API 全部走 `SYS_WIN_CTL=46` 的内部 op。`SYS_THREAD=47` 已实现；随后
+> **48 = `SYS_FUTEX_WAIT`，49 = `SYS_FUTEX_WAKE`** 已分配（设计 v2 / 待实现，见
+> `docs/futex-sync-design.zh-CN.md`）。因此原 47–51 的旧预留编号（含 `SYS_SYNC/SYS_FLOCK`）
+> **全部作废**；将来新 syscall 从 50 起重新登记。`docs/ui-runtime-v2-design.zh-CN.md` §4.2 的
+> 47–53 表同样只是未落地草图。实际编号以 `c/kernel.c` 的 `k_syscalls[]` 为准。
 
 | EAX | 名称 | 参数 | 说明 |
 | ---: | --- | --- | --- |

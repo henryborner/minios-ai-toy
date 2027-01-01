@@ -1,179 +1,227 @@
-# MiniOS 用户线程同步：futex 等待队列 + mutex/cond 设计（v1 草案）
+# MiniOS 用户线程同步：futex 等待队列 + mutex/cond 设计（v2，已吸收独立评审）
 
-状态：**设计草案 v1，待独立评审**。日期：2027-01-01。基线：`v2-protected-c` HEAD `bf00a16`
-（阶段 A–D 用户线程与 ThreadLab 已完成）。
+状态：**设计 v2（已吸收独立评审，可实施）**。日期：2027-01-01。代码基线 `bf00a16`（`v2-protected-c`，
+阶段 A–D 用户线程 + ThreadLab 已完成）；本文件 v1 为 `0c638f6`，v2 在 v1 评审之后修订。
 
-> 只做设计；评审通过后再实现。目标不是"最小可用自旋锁"，而是一套**可阻塞、可超时、
-> 终止安全**的同步原语。
+> v1 的核心（IF=0 下值检查→登记→BLOCKED、futex_wait 超时/cause、state 判定 wake/timeout
+> 互斥、mutex/cond 算法）经独立评审确认正确；v2 修复 1 个 blocker（64 位除法）和若干
+> should-fix（sleep_until 回绕、STOP/CONT、SIGINT、syscall 编号表冲突、测试判定与覆盖）。
+> 评审处置见 §10。
 
 ---
 
 ## 1. 现状和问题
 
-- 阶段 B 给 MiniOS 加了共享地址空间的用户线程：`SYS_THREAD=47`，`minios_thread_create / join /
-  exit / self`，每线程独立用户栈、内核栈、FPU、errno；共享代码/堆/静态数据/页表。
-- 阶段 C 有 `leader 退出 → vm_abandon_others 把整组标 DONE`；外部 kill(leader) 整组；kill(worker)
-  单线程；worker 杀自己的 leader 被拒。任务状态 `TASK_BLOCKED` 可被多种事件唤醒，
-  `sched_timer_tick` 扫描 `TASK_BLOCKED && sleep_until` 做定时唤醒（10ms tick），
-  `task_mark_dead` 直接把 target 置 `TASK_DONE`（不调用 `task_free_frames`，由 task0 reaper 回收）。
-- 用户态目前**只有自旋**：`while (atomic_exchange(&lock,1)) minios_yield();`。没有 kernel futex，
-  没有用户库 mutex/cond。自旋在线程被抢占或持有者被延迟时会烧掉整个时间片，且无法让出 CPU 等待
-  一个变量被另一个线程改变；cond 无法实现。
-- 需要新增的就是：**内核按 (地址空间, 用户态 32-bit 地址) 的等待/唤醒** + 用户态
-  mutex / cond。必须处理：丢失唤醒、超时、重复唤醒、伪唤醒、线程被 kill / leader 退出时
-  等待记录不悬挂、同名地址在不同进程不串唤醒、用户指针非法。
+- 阶段 B：共享地址空间用户线程（`SYS_THREAD=47`；`minios_thread_create/join/exit/self`），
+  每线程独立用户栈、内核栈、FPU、errno；共享代码/堆/静态数据/页表。
+- 阶段 C：leader 退出回收整组、外部 kill 整组、kill(worker) 单杀、worker 杀自己 leader 被拒；
+  `task_mark_dead` 仅置 DONE，task0 reaper 异步清理。
+- 现有调度器：`TASK_BLOCKED` 可被多种事件唤醒；`sched_timer_tick` 扫描
+  `TASK_BLOCKED && sleep_until != 0 && (int)(ticks - sleep_until) >= 0` 做定时唤醒（10ms tick）。
+- 用户态目前只能用原子自旋 + `minios_yield()`。没有可阻塞的 mutex/cond：自旋持有者被抢占时
+  烧掉整个时间片，cond 无法实现。需要给用户线程一套能睡眠、能超时、能被终止的同步原语。
 
 ## 2. 目标 / 非目标
 
 **目标**
 
-- G1 `SYS_FUTEX_WAIT`：若 `*uaddr != expected` 立即返回"值不符"（不睡眠）；否则把当前线程登记为
-  该 `(vm, uaddr)` 的等待者并阻塞；可无限等待或按 `timeout_ms` 超时；被 `WAKE` 唤醒返回 0。
-- G2 `SYS_FUTEX_WAKE`：唤醒调用者 vm 中、等待同一个 `uaddr` 的最多 `count` 个 BLOCKED 线程
-  （`count==0xFFFFFFFF` 为全部），返回实际唤醒数。
-- G3 等待者被 kill、leader 退出、join 清理、异常终止时，**等待登记自动失效**，不会悬挂、不会
-  被后续 WAKE 误计、不会泄漏槽/内存/vm 引用。
-- G4 用户库 `minios_mutex_*` / `minios_cond_*`（基于 futex，可阻塞、无自旋、支持多等待者与
-  broadcast）；只用 MiniCC 支持的 C11 原子/GCC `__atomic` builtins；在 full 与 `--slim` runtime
-  都导出；头文件同步。
-- G5 全套旧测试 + 新 futex 测试 + CI 全绿；ABI 版本保持（只是新增 syscall 号与函数）。
+- G1 `SYS_FUTEX_WAIT`：`*uaddr != expected` 立即返回"值不符"（不睡）；否则登记并阻塞；支持
+  无限等待/毫秒超时；被 WAKE/信号打断/超时的返回值可明确区分。
+- G2 `SYS_FUTEX_WAKE`：唤醒调用者 vm 内等待同一 `uaddr` 的最多 `count` 个 BLOCKED 线程
+  （`0xFFFFFFFF` 为全部），返回实际唤醒数。
+- G3 等待者被 kill、leader 退出、异常终止、STOP/CONT、SIGINT 等所有路径都不会悬挂/丢失状态；
+  没有 dangling 等待节点、泄漏槽或泄漏 vm 引用。
+- G4 用户库 `minios_mutex_*` / `minios_cond_*`（基于 futex，可阻塞、多等待者、signal/broadcast，
+  且可被 SIGINT 打断并报告）。full 与 slim runtime 都导出；头文件三处同步。
+- G5 所有旧回归 + 新 F1–F25 测试（含 F17b/F17c）+ CI 全绿；CC.BIN 在 512 KiB 限额内。
 
 **非目标（v1 明确不做）**
 
-- ❌ priority inheritance / priority ceiling / 公平性保证（futex 唤醒按 task 槽顺序，文档声明）。
-- ❌ robust mutex（持锁线程被杀后自动把 mutex 归还/标记 robust）；v1 里 pthread 式 "owner died"
-  语义不做；用户不应让持锁线程被强杀（可把锁设计成可检测 owner？不做）。
-- ❌ recursive/error-checking mutex；timeout 版 mutex lock；各类 mutex 属性。
-- ❌ `FUTEX_WAIT_BITSET / REQUEUE / WAKE_OP / PI / PRIVATE` 等 Linux 全族；只做等价于
-  `FUTEX_WAIT` 与 `FUTEX_WAKE` 的最小子集（但 WAIT 带毫秒超时）。
-- ❌ 跨地址空间（进程间共享内存）futex：等待键含 `vmspace *`，只在同一 vm 内生效。
-- ❌ 内核 futex 的公平队列 / 哈希桶；v1 用 per-task 字段 + 扫描（§4 说明其正确性，性能是
-  O(task_cap)，task_cap 受内存/任务表大小约束，未来可换哈希而不改 ABI）。
-- ❌ semaphore / rwlock / barrier / once（用户可用 mutex+cond 自己搭，或后续加）。
+- ❌ 公平性/优先级继承/priority ceiling（futex wake 按 task 槽序；文档声明可能饥饿）。
+- ❌ robust mutex（持锁线程被 kill 后的 owner-death 回收）；`minios_mutex_*` 分属用户态约定。
+- ❌ recursive / error-checking mutex、带超时的 mutex lock、各类 mutex 属性。
+- ❌ Linux `FUTEX_WAKE_OP/REQUEUE/BITSET/PI/PRIVATE` 全族；只做 WAIT/WAKE。
+- ❌ 跨地址空间共享内存 futex：等待键含 vm，只在同一 vm 内生效。
+- ❌ 哈希等待桶（v1 用 per-task 字段 + 扫描 task 表；正确性理由见 §4；未来可改哈希，ABI 不变）。
+- ❌ semaphore/rwlock/barrier/once；可用 mutex+cond 自建或以后再说。
 
 ## 3. 内核 ABI
 
-现有 `k_syscalls[48]`（0..47），`syscall_handler` 检查 `number < 48`。新增两个 syscall：
+当前实际表 `k_syscalls[48]`（0..47），`syscall_handler` 检查 `number < 48u`。新增两个号：
 
 | 号 | 名 | EBX=a1 | ECX=a2 | EDX=a3 | 返回 |
 |---:|---|---|---|---|---|
-| 48 | `SYS_FUTEX_WAIT` | `uaddr` | `expected` | `timeout_ms` | 见下 |
-| 49 | `SYS_FUTEX_WAKE` | `uaddr` | `count` | 忽略（0） | 唤醒数 >=0，或 -1 |
+| 48 | `SYS_FUTEX_WAIT` | `uaddr` | `expected` | `timeout_ms` | 见 §3.1 |
+| 49 | `SYS_FUTEX_WAKE` | `uaddr` | `count` | 忽略（0） | 唤醒数 ≥0，或 -1 |
 
-`k_syscalls` 扩为 `[50]`，`syscall_handler` 改 `< 50`。
+`k_syscalls` 扩为 `[50]`，`syscall_handler` 改 `<50u`。
+
+### 3.0 syscall 编号登记协调（评审 #5）
+
+旧 `docs/ui-runtime-v2.1-mvp.zh-CN.md` §2.1 把 47–51 预留给 `SYS_WIN_DRAW/WIN_EVENT/WIN_WAIT/
+SYS_SYNC/SYS_FLOCK`，但**从未实现**；实际窗口 API 全部走 `SYS_WIN_CTL=46` 的内部 op，且
+47 已经实际分配给了 `SYS_THREAD`。本次一次性更新该文档的编号表注释：旧 47–51 的预留作废，
+当前实际为 **47 SYS_THREAD / 48 SYS_FUTEX_WAIT / 49 SYS_FUTEX_WAKE**，后续新 syscall 从 50
+起另立 registry。旧 `docs/ui-runtime-v2-design.zh-CN.md` 里的 48–52 是更早的未落地草图，同样
+以实际 `k_syscalls` 为准（并在该文档加一行"编号以实际表为准"）。不会用 50/51 给 futex，
+避免和任何尚有生命力的旧规划重叠。
 
 ### 3.1 WAIT 参数和返回
 
-- `uaddr` 必须是 4 字节对齐的用户地址：`(uaddr & 3)==0`，`USER_BASE <= uaddr <= USER_END-4`，
-  且 `user_ptr_ok(uaddr,4)`（所在页 present）。否则返回 `-1`，`task.last_errno` =
-  `K_EINVAL`（未对齐/不在用户区）或 `K_EFAULT`（未映射）。
-- `expected` 任意 32-bit；`timeout_ms == 0` = 无限等待；`>0` = 毫秒超时（向上取整到 10ms tick，
-  最小 1 tick；用 64 位计算避免溢出）。
+- `uaddr` 必须 4 字节对齐，`USER_BASE <= uaddr <= USER_END - 4u`，且 `user_ptr_ok(uaddr,4)`
+  （所在页 present）。否则返回 `-1`，`task.last_errno` = `K_EINVAL`（对齐/范围）或
+  `K_EFAULT`（未映射）。`current_task<=0` 或 `tasks[current].vm==0` 也 `-1 EINVAL`（防御）。
+- `expected` 任意 32-bit。`timeout_ms==0` = 无限等待；`>0` = 毫秒；**换算用 32 位**：
+  `q = timeout_ms / 10u + (timeout_ms % 10u != 0u)`（不能用 64-bit 除法：内核是 freestanding，
+  没有 libgcc/compiler-rt，`u64 / 64` 会生成无法解析的 `__udivdi3`；用 32 位除/模或移位）。
+- 为避开 `sleep_until==0` 的"无截止时间"哨兵：`deadline = ticks + q; if (deadline == 0u)
+  deadline = 1u;`。只有 `ticks+q` 恰好为 0 (mod 2^32) 的一个 tick 会晚 1 tick 触发，不会永远
+  睡眠。`q>=1`（`timeout_ms=1..9` 取 1 tick）。`ticks` 回绕按现有有符号差比较。
 - **返回码（非负）**：
-  - `0` = 被 `FUTEX_WAKE` 唤醒（或极少数伪唤醒，用户层会重查）；
-  - `1` = 值不符：原子读出的 `*(u32*)uaddr != expected`，**没有阻塞**、无登记残留；
-  - `2` = 超时（`timeout_ms > 0` 且到期）；
-  - `-1` = 参数/指针非法，`minios_last_errno()` 给 errno。
-- 为什么不用 `-1 + errno` 表示"值不符/超时"：那两种情况是**正常同步结果**，不是错误；
-  返回值直接区分，用户库可在每种情况下按需重试。`errno` 仍只用于参数错误。
-- WAIT 在进入睡眠前、以 IF=0 的临界区顺序执行：读 `*uaddr` → 若不等直接返回 1 → 写
-  `wait_futex_addr=uaddr`、`futex_timed_out=0`、设置 `sleep_until`（若 timeout）→ `state=BLOCKED`
-  → `sched_yield()`。**检查和登记在同一临界区，不存在丢失唤醒窗口。**
+  - `0` `MINIOS_FUTEX_WOKEN` = 被 `FUTEX_WAKE` 唤醒（以及极少伪唤醒，如非 SIGINT 的其它
+    READY 源；用户库会重查）；
+  - `1` `MINIOS_FUTEX_AGAIN` = 值不符，未阻塞、无登记残留；
+  - `2` `MINIOS_FUTEX_TIMEDOUT` = `timeout_ms>0` 到期；
+  - `3` `MINIOS_FUTEX_INTR` = 等待中被 SIGINT 打断（见 §4.2）；
+  - `-1` = 参数/指针非法，`minios_last_errno()` 给 errno（`syscall_handler` 每次进入先清
+    last_errno，所以成功调用后读 `minios_last_errno()` 为 0；`errno` 是 MiniCC 运行库的全局
+    变量，不参与此 ABI）。
+- WAIT 的进入临界区（syscall 中断门 IF=0）：读 `*(volatile u32*)uaddr` **一次** → 不等立即
+  返 1 → 写 `wait_futex_addr=uaddr`、`futex_wake_reason=0`、设置 `sleep_until`（若 timeout）→
+  `state=TASK_BLOCKED` → `sched_yield()`。读值、登记、BLOCKED 在同一 IF=0 临界区，无丢失唤醒窗口。
+- **恢复后不得缓存 struct task 指针**：`sched_yield` 返回后，别的线程可能已触发
+  `task_tables_grow` 重分配/释放旧 `tasks` 数组。必须用 `tasks[current_task]` 重新索引，再
+  读 `futex_wake_reason` 并清字段。
 
 ### 3.2 WAKE 参数和返回
 
-- `uaddr` 只校验 4 字节对齐与 `[USER_BASE, USER_END-4]`（**不要求当前映射存在**，见 §5.4）；
-  不合法 -> -1，errno `K_EINVAL`。
-- `count==0` -> 立即返回 0（不做任何事）；`count==0xFFFFFFFF` -> 不限数量唤醒所有匹配者；
-  其它 count 为最多唤醒数。
-- 只匹配：`tasks[t].state == TASK_BLOCKED && tasks[t].vm == 调用者的 vm &&
-  tasks[t].wait_futex_addr == uaddr`。按 task 槽号升序（1..task_cap-1）唤醒；每个被唤醒者：
-  `sleep_until=0; wait_futex_addr=0; state=TASK_READY`（保留 `futex_timed_out=0`）。
-- 返回实际唤醒的数量（0..count）。不读取、不修改 `*uaddr` 的值；用户层先用原子操作改变
-  word，再调 WAKE（标准 futex 模式；值检查由 WAIT 侧完成）。
-- 不需要锁；调用者在 syscall 中断门内（IF=0）执行。
+- `uaddr` 只校验 4 字节对齐与 `USER_BASE <= uaddr <= USER_END - 4u`，**不要求 present、不
+  解引用**（这样即使等待者被 futex 页被 brk 缩掉，别人仍可凭地址唤醒它；没有等待者则返回 0）。
+  对齐/范围非法 → -1，errno `K_EINVAL`。
+- `count==0` → 返回 0（不做任何事）；`count==0xFFFFFFFF` → 不限数量唤醒全部匹配者；
+  其它 `count` 为最多唤醒数。`count` 超出实际等待者时返回实际数。
+- 匹配：`tasks[t].state == TASK_BLOCKED && tasks[t].vm == 调用者.vm &&
+  tasks[t].wait_futex_addr == uaddr`；按 task 槽号升序（1..task_cap-1）。每个唤醒者：
+  `wait_futex_addr=0; sleep_until=0; futex_wake_reason=0; state=TASK_READY`。
+- 返回实际唤醒数。不读、不写 `*uaddr`；用户层先改 word 再 WAKE。
 
-## 4. 内核数据结构与状态机（不分配任何队列节点）
+## 4. 内核数据结构与状态机（无队列节点，无分配）
 
-给 `struct task` 增加：
+`struct task` 增加：
 
 ```c
-u32 wait_futex_addr;   /* 0 = 不在 futex 等待；否则 = 用户态等待的地址（>=USER_BASE，非 0） */
-u8  futex_timed_out;   /* 1 = 该次等待由 timer tick 到期结束（仅 WAIT 恢复时读，随后清 0） */
+u32 wait_futex_addr;   /* 0 = 不在 futex 等待；非 0 ⇒ state==TASK_BLOCKED 且正等待此地址 */
+u8  futex_wake_reason; /* 0 none/woken, 1 timeout, 2 SIGINT interrupt */
 ```
 
-**为什么不需要内核队列/等待对象**：等待登记就是 task 自身的两个字段，WAKE 扫描 task 表。
-- 不存在"被 kill 时要从链表摘节点"的悬挂指针问题：`task_mark_dead` 把 state 置 DONE 后，
-  WAKE 的 `state == TASK_BLOCKED` 条件自动让它不再匹配；
-- 槽复用前 `task_create / task_create_big_ex / thread_create_syscall` 必须把这两个字段设 0
-  （与 wait_pipe/wait_kbd/… 一样逐项初始化）；`task_retire_slot` / `task_abort_slot` 也清 0；
-- 等待键含 vm：两个进程可以有同一个虚拟地址（MEX 都加载在 0x400000…），但 `tasks[t].vm !=
-  caller.vm` 的线程绝不匹配。
-- `vmspace` 在还有 task 引用时不会被释放（`refs>0`），所以扫描时比较指针安全；WAIT 线程的
-  `vm` 引用本身保证 vm 在它 DONE 前活着。
-- 复杂度：WAKE O(task_cap)，task_cap 初始 16 按需翻倍；对当前「单核 + 1.44 MB 软盘 OS」
-  的工作负载完全够用。**这不是以正确性换简化**：不给等待分配/回收队列节点就消除了 dangling
-  node/UAF 这一类 bug；未来需要更高吞吐时可把字段改成哈希桶，而 ABI/语义不变。
+### 4.1 为什么 per-task 字段 + 扫描（正确性理由，不是偷懒）
 
-### 4.1 睡眠/超时/唤醒状态转换
+- 等待登记就是 task 自身字段；WAKE 只扫 task 表（`state==BLOCKED && vm==caller.vm &&
+  wait_futex_addr==uaddr`）。不存在链表节点要摘除，**不会 dangling**。
+- `task_mark_dead`（kill worker / leader 退出 / 异常）把 state 置 DONE 后，WAKE/定时器/信号
+  路径的 `state==TASK_BLOCKED` 条件自动将其排除；它不会再被调度，WAIT 也不会返回。
+  我们还在 `task_mark_dead` 清 `wait_futex_addr=0; futex_wake_reason=0`，双保险。
+- vm：`vmspace.refs` 计入仍指向它的任务槽，vm 在 task 活着时不会释放；WAKE 先检查 state
+  再比较 vm 指针，无 UAF。扫描时只读 `vm`。
+- 新 task 的三个构造点（`task_create`、`task_create_big_ex`、`thread_create_syscall`）必须
+  清 `wait_futex_addr=0; futex_wake_reason=0`；`task_retire_slot` / `task_abort_slot` /
+  `task_mark_dead` 也清（槽复用无残留）。`task_tables_grow` 拷贝 struct 自动带走字段；
+  `wait_futex_addr==0` 哨兵安全：合法 uaddr ≥ USER_BASE = 0x400000。
+- 复杂度：WAKE O(task_cap)；task_cap 初值 16 按需翻倍，受可用内存限制。未来换哈希桶不
+  改 ABI。这是用 O(n) 换掉一整类链表 UAF，正确性优先。
+
+### 4.2 状态转换与所有"把等待者变 READY"的路径
 
 ```
-用户态线程 C 调 WAIT(uaddr, exp, timeout):
-  IF=0:
-    validate addr;
-    if (*(u32*)uaddr != exp) -> return 1               [不睡眠；无登记]
-    wait_futex_addr=uaddr; futex_timed_out=0;
-    sleep_until = timeout ? ticks + ceil(timeout/10) : 0;
-    state = TASK_BLOCKED;
-    yield
-  (重新被调度后，当前 state 已是 RUNNING)
-    int r = futex_timed_out ? 2 : 0;
-    futex_timed_out=0; wait_futex_addr=0; sleep_until=0;
-    return r;
+WAIT enter:  读值不符→1；否则 wait_futex_addr=uaddr, reason=0,
+             sleep_until=timeout ? deadline : 0, state=BLOCKED, yield
+WAIT resume: r = tasks[current_task].futex_wake_reason;
+             tasks[current_task].futex_wake_reason=0;
+             tasks[current_task].wait_futex_addr=0;
+             tasks[current_task].sleep_until=0;
+             return r==1 ? 2 : r==2 ? 3 : 0;
 
-WAKE(uaddr,count):
-  IF=0:
-    validate aligned/range; count==0 -> 0
-    for t in 1..task_cap-1:
-      if state==BLOCKED && vm==caller.vm && wait_futex_addr==uaddr:
-         wait_futex_addr=0; sleep_until=0; state=TASK_READY;
-         futex_timed_out=0; n++;
-         if (count!=ALL && n==count) break;
-    return n;
+WAKE(uaddr,count):  state==BLOCKED && vm同 && addr同 的前 count 个:
+             wait_futex_addr=0; sleep_until=0; reason=0; state=READY; n++；返 n
 
-timer tick (10ms):
-  原：if state==BLOCKED && sleep_until!=0 && (int)(ticks-sleep_until)>=0:
-        sleep_until=0; wait_fdc=0; wait_canvas=0; state=READY;
-  新：在上述同一处，若 wait_futex_addr!=0：
-        wait_futex_addr=0; futex_timed_out=1; state=READY
-        （不再让 WAKE 看到它：state 已 READY；WAIT 恢复时根据 flag 返回 2）
+timer tick:  原 sleep 到期分支内（state==BLOCKED && sleep_until!=0 && 到期）:
+             sleep_until=0; wait_fdc=0; wait_canvas=0;
+             if (wait_futex_addr != 0) { wait_futex_addr=0; reason=1; }
+             state=READY;
+
+task_signal_pid(SIGINT) 原有清 wait_kbd/fdc/canvas/mutex/waiting_pid/pipe、sleep_until=0 的
+    分支中追加：
+             if (wait_futex_addr != 0) { wait_futex_addr=0; reason=2; }
+             if (state != STOPPED) state=READY;      // STOPPED 时保持 STOPPED
+             （SIGINT 先清字段、再在 CONT 后恢复；见下）
+
+task_bg_pid / SIGCONT，prev==TASK_BLOCKED 的 if 链最前加 futex 分支：
+     if (wait_futex_addr != 0) {
+         if (sleep_until != 0 && (int)(ticks - sleep_until) >= 0) {
+             sleep_until=0; wait_futex_addr=0; reason=1; state=READY;   // 已到期→超时
+         } else {
+             state=TASK_BLOCKED;                                       // 未到期/无限→继续睡
+         }
+     } else if (waiting_pid != WAIT_NONE) ... 原有链
+     // 若 SIGINT 已在 STOPPED 时清了 wait_futex_addr 且 reason=2：不匹配任何等待分支，
+     // 最终 else state=READY（或停在原函数末尾）→ WAIT 恢复读到 reason=2 返回 3。
 ```
 
-- **丢失唤醒**：从读值、写入 `wait_futex_addr`、置 BLOCKED 到 `sched_yield` 都在 IF=0 的 syscall
-  临界区；其它线程只有本 CPU 在调度后才能运行，所以其间不可能有 WAKE。若 WAKE 先发生，
-  WAIT 读到的值已经被用户层先前的原子写改掉 → 返回 1，不睡眠。
-- **唤醒/超时竞争**：两者都在 IF=0 下改 `state`；谁先把 state 从 BLOCKED 改为 READY，谁生效。
-  timer 把 `wait_futex_addr` 清 0 且 `futex_timed_out=1` 后，WAKE 不再匹配；WAKE 清字段后，
-  timer 只对 state==BLOCKED 的 task 做事，不会再改它。因此不存在"既算 wake 又算 timeout"。
-- **伪唤醒**：任何其它路径把 state 改 READY（例如 SIGCONT 的 task_bg_pid、被 kill 之前）时，
-  `futex_timed_out` 仍 0；WAIT 返回 0。用户库的 mutex/cond 都允许多次重查，不能把 0 当成
-  "值一定已被改"。文档明确。
-- **kill / 组退出**：`task_mark_dead` 把 state=DONE。WAIT 不会再恢复执行（其 task 槽由 reaper
-  清理）；残留的 wait_futex_addr 不再被 WAKE 匹配（state!=BLOCKED），retire/create 清字段。
-  对 `kill(worker)`、leader 退出、异常退出三种路径都成立。
-- **非 futex 的睡眠者**：`sleep_until` 也用于 `minios_sleep_ms`、pipe/canvas 等；这些 task
-  的 `wait_futex_addr==0`，timer tick 新分支不会置 `futex_timed_out`，行为不变。
-- **之前等待字段残留**：`wait_futex_addr` 只在 WAIT 进入时设置、在恢复/唤醒/超时/退休清 0；
-  `futex_timed_out` 只在 WAIT 入口清 0、超时置 1、恢复读后清 0。新 task 三处构造均清零。
+**关键不变量**（实现后逐项审计）：`wait_futex_addr != 0` ⇒ 该任务处于 `TASK_BLOCKED`，或处于
+`TASK_STOPPED` 且 `stop_prev_state == TASK_BLOCKED`（STOP 时 task_stop_pid 只改 state，保留等待
+字段以便 CONT 恢复）。任何转到 READY/DONE 的路径都必须先清 addr。在同一 IF=0 临界区里先写
+addr 再写 state，外部看不到中间态。所有把这类任务从 BLOCKED 变为其它可调度状态的地方，
+必须清 wait_futex_addr 并设置 reason（0=wake，1=timeout，2=signal）：
+- FUTEX_WAKE（reason=0）；
+- timer tick 到期（reason=1）；
+- `task_signal_pid` SIGINT（reason=2；STOPPED 时 state 保持 STOPPED，但 addr 已清）；
+- `task_bg_pid` SIGCONT 的 futex 分支（到期 reason=1 / 继续 BLOCKED）；
+- kill/exit 类 DONE（task_mark_dead 已清）；
+- `task_retire_slot`/`task_abort_slot`/三个构造点清字段。
+其它既有唤醒路径（pipe/kbd/fdc/canvas/kmutex/wait parent/join）都只在各自等待标志非 0 时动作，
+futex 等待者这些标志为 0；SIGINT 是唯一额外会误碰的路径，所以我们在 task_signal_pid 明确
+处理它，并清理。评审确认除 SIGINT/SIGCONT 外没有别的通用 READY 路径能命中 futex 等待者。
+
+### 4.3 竞争与语义
+
+- **丢失唤醒**：WAIT 的比较、登记、state=BLOCKED 到 `sched_yield` 都在 IF=0 的 syscall 入口
+  临界区，单核只能在调度后运行其它线程；WAKE 不可能插在中间。若 WAKE 先发生（用户先改了
+  word 再 wake），WAIT 读到的值已经是新值 → 返回 1，不睡眠。
+- **唤醒/超时/信号互斥**：三者都在 IF=0 下检查并改 state；谁先把 state 从 BLOCKED 改成
+  READY（或 DONE）谁生效，其它两者再检查 state 就不匹配。被唤醒/超时/打断后、尚未被调度
+  运行前，state 已是 READY，所以此时 WAKE 不计它、timer 不再改它。WAIT 用 reason 精确
+  返回 0/2/3，无双重返回。
+- **超时后的唤醒计数**：超时已经把 state 置 READY → 随后的 WAKE 返回计数不含它；不会出现
+  "WAKE 返回 1 而 WAIT 也返回 2"（同一时刻只有一个成功改 state）。
+- **SIGINT 打断**：user-space `minios_mutex_lock` / `minios_cond_wait` 的定义可返回 -1（被打断，
+  **没有拿到互斥**；cond_wait 例外，返回前一定已重新拿到 mutex）。调用者应 poll
+  `minios_poll_ctrl_c()` 决定是否退出。这是与现有可阻塞 syscall 一致的协作式 Ctrl+C：
+  `task_signal_console` 只给 leader 发 SIGINT（阶段 C 决定），所以只有 leader 的锁等待可被
+  控制台 Ctrl+C 打断；worker 需由程序自身通过 kill/退出或 leader 结束来处理。
+- **STOP/CONT**：STOP 冻结调度（`task_stop_pid` 保存 prev_state=BLOCKED，置 STOPPED）。
+  timer tick 只处理 BLOCKED，所以 STOPPED 期间到期不会立刻处理；SIGCONT 时由
+  `task_bg_pid` 的 futex 分支以 `ticks` 当前值比较 `sleep_until`：已过期→reason=1 超时并 READY；
+  未过期→回 BLOCKED（sleep_until 保留原绝对截止时间）。因此超时按**绝对 wall ticks**计时
+  （STOP 期间不暂停时钟；CONT 后才处理），且不会把已过期误报成正常唤醒。STOP 期间 WAKE
+  不匹配 STOPPED（与其它等待类型一致，唤醒信号不会保留；CONT 后仍需新 WAKE/超时）。
+- **SIGINT 与 STOPPED**：`task_signal_pid(SIGINT)` 清 wait_futex_addr、置 reason=2，但保持
+  STOPPED；SIGCONT 后 `task_bg_pid` 因 addr 已 0 不会进入 futex 分支，走普通恢复 state=READY；
+  WAIT 返回 3。这样不违背"停止期间不被 SIGINT 悄悄恢复"的既有规则。
+- **伪唤醒**：如果有别的路径 set READY 而 reason=0，WAIT 返回 0（视作 woken/spurious）；
+  mutex/cond 实现必须容忍，不能把 0 当作值已变。公开头文件写明。
+- **kill / leader 退出**：`task_mark_dead` state=DONE 并清字段；WAIT 永不恢复（系统调用帧随
+  task 销毁）；reaper 回收。WAKE 扫描跳过 DONE；`retire` 已清字段，槽复用安全。
 
 ## 5. 用户态同步库（新 `c/minicc/rt/rt_sync.c`）
 
-公开类型（放在 `sdk/include/minios.h`、`rt/include/minios.h` 与 `builtin_inc.c` 的 `hdr_minios`）：
+公开类型（`sdk/include/minios.h`、`rt/include/minios.h` 与 `builtin_inc.c` 的 `hdr_minios`）：
 
 ```c
-#define MINIOS_FUTEX_WOKEN    0
-#define MINIOS_FUTEX_AGAIN    1
-#define MINIOS_FUTEX_TIMEDOUT 2
+/* futex wait 返回值 */
+#define MINIOS_FUTEX_WOKEN    0u
+#define MINIOS_FUTEX_AGAIN    1u   /* 值不符，没睡 */
+#define MINIOS_FUTEX_TIMEDOUT 2u
+#define MINIOS_FUTEX_INTR     3u   /* SIGINT 打断 */
 
 typedef struct minios_mutex { uint32_t state; } minios_mutex_t; /* 0=free, 1=locked */
 typedef struct minios_cond  { uint32_t seq;   } minios_cond_t;
@@ -181,179 +229,234 @@ typedef struct minios_cond  { uint32_t seq;   } minios_cond_t;
 #define MINIOS_COND_INITIALIZER  { 0u }
 ```
 
-API（全部 `extern "C"` 可链接，C/C++ 头可用；函数实现由 runtime 导出）：
+API（全部 `extern "C"`；结构体只用普通 `uint32_t`，对 C++ 安全；实现使用 GCC/Clang
+`__atomic_*` builtins，不要求用户写 `_Atomic`）：
 
 ```c
 int  minios_futex_wait(uint32_t *addr, uint32_t expected, uint32_t timeout_ms);
 int  minios_futex_wake(uint32_t *addr, uint32_t count);
 void minios_mutex_init(minios_mutex_t *m);
-void minios_mutex_destroy(minios_mutex_t *m);   /* 仅当无人持有/等待时调用；无资源可释放 */
-void minios_mutex_lock(minios_mutex_t *m);
-int  minios_mutex_trylock(minios_mutex_t *m);   /* 1=拿到，0=已被占用 */
+void minios_mutex_destroy(minios_mutex_t *m);   /* 无资源；必须在无人使用/没人持有时调用 */
+int  minios_mutex_lock(minios_mutex_t *m);      /* 0=已持有；-1=SIGINT 打断，没持有 */
+int  minios_mutex_trylock(minios_mutex_t *m);   /* 1=拿到；0=被占用（不睡眠） */
 void minios_mutex_unlock(minios_mutex_t *m);
 void minios_cond_init(minios_cond_t *c);
 void minios_cond_destroy(minios_cond_t *c);
-void minios_cond_wait(minios_cond_t *c, minios_mutex_t *m);
+int  minios_cond_wait(minios_cond_t *c, minios_mutex_t *m);
+                                               /* 0=唤醒/偶发；-1=SIGINT；返回时都重新持有 m */
 void minios_cond_signal(minios_cond_t *c);
 void minios_cond_broadcast(minios_cond_t *c);
 ```
 
-实现（GCC/Clang `__atomic_*` builtins，不依赖 C11 `_Atomic` 类型出现在公共头里，避免 C++ 头问题）：
+公开头文件注释必须写明：非递归、不记录 owner、非持有者 unlock 为未定义行为；持锁线程被
+kill/异常退出不会自动释放锁（其余等待者会永久阻塞）；可能饥饿；cond 可能伪唤醒，调用者必须
+在 while 谓词循环中调用 `minios_cond_wait`；`minios_cond_wait` 返回 -1 时 mutex 已重新持有；
+`seq` 是 32-bit，可能 ABA（约 2^32 次 signal 才会发生，v1 接受并记录）；只支持同进程地址
+空间内使用；中断打断只把等待原因报告给调用者，不清除其它待处理信号（用
+`minios_poll_ctrl_c()` 等自行处理）；`minios_mutex_lock`/cond_wait 被打断后**没有**持锁
+（cond 除外）。
 
-- **mutex**（0/1 两态，exchange 抢锁 + futex 睡眠）：
+实现：
+
+- **mutex（0/1 两态，exchange 抢锁 + futex 睡眠）**
   ```
-  lock:   for (;;) { if (__atomic_exchange_n(&m->state,1,ACQUIRE)==0) return;
-                     (void)minios_futex_wait(&m->state,1u,0u); }
-  unlock: __atomic_store_n(&m->state,0u,RELEASE); (void)minios_futex_wake(&m->state,1u);
-  trylock:return __atomic_exchange_n(&m->state,1u,ACQUIRE)==0;  /* 1=成功，0=忙 */
+  lock(m):
+    for (;;) {
+      if (__atomic_exchange_n(&m->state, 1u, __ATOMIC_ACQUIRE) == 0) return 0;
+      int r = minios_futex_wait(&m->state, 1u, 0u);
+      if (r == MINIOS_FUTEX_INTR) return -1;
+      if (r < 0) return -1;          /* 参数错误等防御 */
+      /* r == WOKEN / AGAIN / (无人用 TIMEOUT) → 重查 */
+    }
+  unlock(m):
+    __atomic_store_n(&m->state, 0u, __ATOMIC_RELEASE);
+    (void)minios_futex_wake(&m->state, 1u);
+  trylock(m):
+    return __atomic_exchange_n(&m->state, 1u, __ATOMIC_ACQUIRE) == 0;  /* 1 or 0 */
+  init: store 0; destroy: (void)m;
   ```
-  - 正确性：锁只能从 0 通过 exchange 变为 1，同一时刻唯一持有者；unlock 先把 state
-    释放为 0 再 WAKE 一个。竞争者若 CAS 失败读到 1，`futex_wait(state,1)` 的 expected
-    检查保证不会在"已变回 0"时睡觉。若 wake 后又被新来者抢到（1），醒来者重查并回到
-    WAIT；新持有者最终 unlock 又 WAKE 1。可能有饥饿（无公平保证），但无丢失唤醒、无死锁
-    的互斥正确性；文档写明。
-  - `destroy` 不检查/不重置（UB 于仍在使用时 destroy，POSIX 类同）；提供空实现使 API 完整。
-  - 非递归、无 owner 校验；`trylock` 返回 1/0 不用 errno。
-- **condvar（sequence/futex 经典方案）**：
+  正确性：只有 exchange 从 0 取得的线程拿到锁，state 0→1 是唯一持锁方式；unlock 先 store 0
+  再 wake one。若竞争者在 store 0 之前读 1 而睡，其 FUTEX_WAIT 的 expected=1 检查会阻塞到
+  下一次 unlock 的 WAKE；若在 store 0 之后进入 WAIT，值已为 0（或又被新持有者改回 1 且其
+  将来会 unlock）→ 不丢失。SIGINT 打断时返回 -1 且没有偷到锁（它只在 exchange 失败后的
+  wait 被打断）；若正好在 untimed wait 返回值 0/1/伪唤醒，则循环重查。可能饥饿（无公平保证）。
+- **condvar（sequence counter + futex）**
   ```
   wait(c,m):
-      seq = __atomic_load_n(&c->seq, ACQUIRE);
+      seq = __atomic_load_n(&c->seq, __ATOMIC_ACQUIRE);
       minios_mutex_unlock(m);
-      (void)minios_futex_wait(&c->seq, seq, 0u);
-      minios_mutex_lock(m);
+      int r = minios_futex_wait(&c->seq, seq, 0u);
+      while (minios_mutex_lock(m) != 0) { }   /* 中断也要先拿回锁 */
+      return (r == MINIOS_FUTEX_INTR || r < 0) ? -1 : 0;
   signal(c):
-      __atomic_add_fetch(&c->seq, 1u, RELEASE);
+      __atomic_add_fetch(&c->seq, 1u, __ATOMIC_RELEASE);
       (void)minios_futex_wake(&c->seq, 1u);
   broadcast(c):
-      __atomic_add_fetch(&c->seq, 1u, RELEASE);
+      __atomic_add_fetch(&c->seq, 1u, __ATOMIC_RELEASE);
       (void)minios_futex_wake(&c->seq, 0xFFFFFFFFu);
   ```
-  - 每个等待者记录进入时的 seq；signal/broadcast 先把 seq 加一再唤醒。若 signal 发生在
-    等待者 `minios_mutex_unlock` 之后、真正 futex_wait 之前，waiter 的 expected 已过期 →
-    内核在 IF=0 下比较 `*seq != expected` 立即返回 1，不睡眠（不会丢唤醒）；若 signal 先改
-    seq 并 wake 时 waiter 已睡眠，WAKE 命中地址。两者之间存在时间顺序必然性。
-  - 允许 spurious wake：cond_wait 返回后调用者必须用 `while (!condition)` 重新检查
-    （POSIX 语义）。broadcast 依赖 `count=ALL` 唤醒该地址的全部等待者，不依赖 seq 值。
-  - 使用约定：调用 cond_wait 时**必须已持有 m**；signal/broadcast 通常持锁（非必须但推荐）；
-    wait 返回时重新持有 m。
+  正确性：signal 先改 seq 再 wake。若发生在 waiter 解锁之后、futex_wait 之前，waiter 的
+  expected(旧 seq) /= 当前 seq → 内核立即返回 AGAIN(1)，不睡眠；若已睡，wake 命中地址。
+  因此不会丢 signal。一次 signal 被内核唤醒任意一个等待该地址的线程（它们都记录了旧 seq）；
+  被唤醒者返回 0，需重查谓词（其它等待者可能抢到锁）。broadcast 用 count=ALL 唤醒该地址
+  全部等待者。signal 不要求持锁（但推荐持锁以保护谓词）；等待者可能伪唤醒，必须循环重查谓词。
 
-## 6. 其他实现细节
+### 5.1 其他 ABI
 
-- 新系统调用包装在 `c/minicc/rt/rt_syscall.h`：
-  `sys_futex_wait` → minios_syscall3(48,...)，`sys_futex_wake` → minios_syscall2(49,...)。
-- `c/minicc/build_minicc.py` 的 `RT_SRCS`、`RT_SLIM_SRCS` 加入 `rt_sync.c`；full 与 slim 的
-  公共符号表加入：`minios_futex_wait, minios_futex_wake, minios_mutex_init,
+- `c/minicc/rt/rt_syscall.h`：`#define SYS_FUTEX_WAIT 48`、`#define SYS_FUTEX_WAKE 49`；
+  内联 `sys_futex_wait(addr, expected, timeout_ms)`→`minios_syscall3(48, ...)`；
+  `sys_futex_wake(addr,count)`→`minios_syscall2(49,...)`。
+- `c/minicc/build_minicc.py` 的 `RT_SRCS` 与 `RT_SLIM_SRCS` 加入 `rt_sync.c`；full/slim 两
+  公共符号表加入 12 个：`minios_futex_wait, minios_futex_wake, minios_mutex_init,
   minios_mutex_destroy, minios_mutex_lock, minios_mutex_trylock, minios_mutex_unlock,
   minios_cond_init, minios_cond_destroy, minios_cond_wait, minios_cond_signal,
-  minios_cond_broadcast`。`--rt-only --host --cc` 重新生成 `rt_embed`、CC.BIN；镜像仓同步。
-- 不新增线程取消/信号 kill 的复杂路径：kill 只是把 state=DONE（已有）；futex API 在 WAIT
-  恢复后检查标志并返回。`minios_kill` 对 futex 等待者的行为由阶段 C 的 `task_mark_dead` 决定。
-- `task_retire_slot/task_abort_slot` 清 `wait_futex_addr/futex_timed_out`；所有 task 构造
-  （task_create、task_create_big_ex、thread_create_syscall）清这两个字段（逐项列出）。
-- `minios.h` 中声明上述 futex/mutex/cond API 与结果码、结构体；`rt_syscall.h` 加 syscall 号。
-- 可选（非 v1 必须）：`modminios.c` 增加 Python 绑定，方便 Python 线程不适用（MPY 无线程）；
-  不做。
+  minios_cond_broadcast`。重建 runtime blob → host → CC → 镜像仓同步（`--rt-only --test-frontend
+  --host --cc`，必须 0 failures），并更新镜像 build_minicc 的两种列表。
+- `sdk/include/minios.h` 与 `rt/include/minios.h` 逐字节一致；`builtin_inc.c` 的 `hdr_minios`
+  只加必要声明（**不加注释**，省 CC.BIN 文本）；`tools/check_header_sync.py` 必须通过。
 
-## 7. 内核修改位置清单（实现时逐项核对）
+## 6. 内核实现清单
 
 `c/kernel.c`：
 
-- `struct task` 增加 `u32 wait_futex_addr; u8 futex_timed_out;`（放 `wait_mutex` 附近；不改变
-  已有字段偏移约定？struct 是内部私有，无 ABI）。
-- `sched_timer_tick` 的 sleep 到期循环加 futex 分支（见 §4.1）。
-- 三个 task 初始化点清字段：`task_create`（`tasks[slot].wait_pipe=0; ...` 附近）、
-  `task_create_big_ex`、`thread_create_syscall`（`nt->wait_pipe=0` 附近）。
-- `task_retire_slot`、`task_abort_slot` 清字段（避免 FREE 槽残留）。
-- 新增 `futex_wait_impl / futex_wake_impl / sys_futex_wait_call / sys_futex_wake_call`
-  （放在 `sys_thread_call` 附近，能用 `user_ptr_ok`、`irq_save_flags`、`sched_yield`）。
-- `k_syscalls[48]` → `[50]`，下标 48/49 加两项；`syscall_handler` 的 `<48u` → `<50u`。
-- 不改扩展页表/调度策略/现有 socket 等待路径。
+1. `struct task` 加 `u32 wait_futex_addr; u8 futex_wake_reason;`（放在 wait 字段附近，纯内部）。
+2. 三个构造器清两个字段：`task_create`、`task_create_big_ex`、`thread_create_syscall`；
+   `task_retire_slot`、`task_abort_slot`、`task_mark_dead` 也清。
+3. `sched_timer_tick` 的现有 sleep 到期循环加 futex 分支（清 wait_futex_addr、reason=1）。
+4. `task_signal_pid(SIGINT)` 的清 wait 字段分支加 futex：清 addr、reason=2（state 规则照旧）。
+5. `task_bg_pid` 的 `prev==TASK_BLOCKED` if 链最前加 futex 分支（处理到期/继续睡/已 SIGINT
+   清 addr 的路径），按 §4.2。
+6. 新函数（放 syscall section 前部或合适位置，能用 `user_ptr_ok`、`task_set_errno`、
+   `irq_save_flags`、`sched_yield`、`USER_BASE/USER_END/ticks`）：
+   - `futex_wait_impl(uaddr,expected,timeout_ms)` → int（0/1/2/3/-1），按 §3.1 和 §4.2：
+     validate；IF=0 下读值→登记→state=BLOCKED；`sched_yield()`；恢复后**重新取
+     `tasks[current_task]`**，读 reason、清 reason/addr/sleep_until，返回。
+   - `futex_wake_impl(uaddr,count)` → int；validate 对齐/范围（不解引用）；count==0→0；
+     IF=0 扫 task 表，按 §3.2。
+   - `sys_futex_wait_call(arg,frame)`、`sys_futex_wake_call(arg,frame)`：调用 impl，
+     `SYS_RET(frame)=...`；arg 忽略。
+7. `k_syscalls[48]` → `[50]`：下标 48=`sys_futex_wait_call`、49=`sys_futex_wake_call`；
+   `syscall_handler` 的 `number < 48u` → `< 50u`。
+8. 不要缓存 `struct task *` 跨 `sched_yield`；恢复后用 `tasks[current_task]`。
+9. 不改调度/页表/pipe 等其它等待路径；`sleep_until` 属于其它等待者的行为不变（其
+   `wait_futex_addr==0`，新增分支不触发）。
 
-`c/kernel.c` 现有 `sched_yield` 流程：系统调用后恢复时 state 为 RUNNING；新 wait 不采用
-额外 blocking helper，因为超时由 timer tick 的 sleep_until 分支管理；`sched_yield` 会按
-现有逻辑选 READY 任务。
+预算门禁（评审 #10）：当前 `c/minicc/build/cc.bin` = 521,076 / 524,288（仅 3,212 B 余额），
+`rt_blob.bin` 59,404 / 65,536，`rt_slim_blob.bin` 11,888 / 16,384（目标 12,288）。`rt_sync.c`
++ 12 导出 + hdr 声明都会进 CC。实施时先做一个最小占位构建测量；若 CC.BIN 超限，先**无损**
+清理 `builtin_inc.c` 中其它非 verbatim 内嵌头的注释（`hdr_fenv/hdr_stdlib/hdr_complex/
+hdr_uchar/hdr_float/hdr_inttypes/...`，只用注释/空行缩小，不动声明/语义；正式 headers 与
+`check_header_sync` 不变），再压缩 rt_sync.c 的代码尺寸；绝不砍 API 或降低同步语义。
 
-## 8. 测试计划（新 `c/tests/sdk_fixtures/futex_test.c` + `c/tests/futex_test.py`）
+## 7. 测试计划（新 `c/tests/sdk_fixtures/futex_test.c` + `c/tests/futex_test.py`）
 
-驱动照 `thread_test.py`：SDK 编 `FUTEX.MEX`，注入私有软盘，QEMU GuestSession，`futex`
-命令跑 fixture，逐行 `[futex] <name> PASS|FAIL`，最后 `[futex] ALL PASS`；CI 加步骤。
+驱动：SDK 编译 `FUTEX.MEX`（`--slim -O1`），注私有软盘，GuestSession，`futex` 命令，
+逐行 `[futex] <name> PASS|FAIL`，最后 `[futex] ALL PASS`；CI 在 thread_test 后加步骤。
+测试夹具使用 `minios_task_list`（state==4 = TASK_BLOCKED）轮询等待者确已阻塞；因为该 API 只
+返回前 16 个任务，若等待者没出现在列表里，则以“共享 flag + ≥20ms sleep”兜底。凡是判断
+"等待者已经睡下"再唤醒的地方都先做这种确认；不要只 sleep 1 tick。
 
-内核/原始 futex：
+**内核 / 原始 futex**
 
-- F1 WAIT 值不符：`*word=5`，wait(addr,4,100) 立刻返回 1、不睡（耗时很短）。
-- F2 WAKE 基本：主线程设 word=1；子线程 wait(addr,1,0) 阻塞；主线程 sleep 20ms 后设 word=2
-  + wake(addr,1) 返回 1；子线程被唤醒返回 0 并看到 word==2。
-- F3 超时：wait(word,word,60) 返回 2（耗时约 >=50ms 且 <1000ms）；无 wake 时到点返回。
-- F4 多等待者：4 个线程均 wait(addr,7,0)；主线程等它们睡下；wake(count=2) 返回 2，
-  只醒来 2 个（用各自 atomic done 计数确认）；再 wake(ALL) 返回 2，全部醒来；再 wake 返回 0。
-- F5 跨地址空间隔离：父进程在子进程（复用同一 MEX 的 child 模式）等待同一静态地址（虚拟地址
-  相同、VM 不同）时调 wake：父自身的 wake 不唤醒子进程（返回 0），子进程最后靠 60ms 超时
-  返回 → 子进程退出码 2；父进程 wait 拿到 2。反向：子进程的 wake 不影响父（可选）。
-- F6 非法参数：未对齐、地址越界 -> -1；WAIT 未映射地址 -> -1 EFAULT；
-  WAKE 未映射/对齐/范围-> -1；WAKE count=0 -> 0（不唤醒）。
-- F7 唤醒/超时竞态压力：循环 200 次创建 waiter（timeout 20ms），主线程随机延迟 0/10/20ms
-  后 wake；断言：waiter 返回值是 0 或 2，若 0 则主线程 wake 计数=1，若 2 则 wake 计数=0（不能
-  两边都算）；无泄漏。
-- F8 kill 等待者：worker futex_wait(0 timeout) 睡眠；主线程 sleep 20ms，minios_kill(worker)
-  返回 1；join 得 0xFFFF；之后 wake(addr,ALL) 返回 0（DONE 的等待者不应被计）；重复 50 次
-  并检查 free_frames 无泄漏。
-- F9 leader 退出带 futex 等待者：child 模式创建 2 个 futex 等待者后返回；父进程 wait 很快
-  返回 0；sleep 后 free_frames 恢复；随后自己 wake 该地址返回 0。
-- F10 行复用：kill 阻塞的 waiter → 再创建新线程（复用槽）并立即 wait 同地址；旧 WAKE
-  不会误唤醒新等待者（需设计可观测的 expected / timeout 判别）。
-- F11 残留：从 futex 等待醒来的线程随后正常 minios_sleep_ms / join / wait，行为不变
-  （确认新字段不干扰 sleep_until 通用循环）。
+| # | 场景 | 期望 |
+|---|---|---|
+| F1 | 值不符：word=5, WAIT(addr,4,100) | 立即返回 1、不睡眠（耗时 tiny） |
+| F2 | 基本阻塞/唤醒：worker WAIT(word,1,0)；确认 state=4；主线程 word=2 + WAKE(1) | WAKE 返 1；worker 返 0 且看到 word=2 |
+| F3 | 超时：WAIT(word,word,60) 无 wake | 返回 2，耗时约 ≥50ms 且 <1000ms |
+| F4 | 多等待者：4 个 waiter 均 WAIT(word,7,0)；确认都 blocked；WAKE(count=2) | 返回 2；只有 2 个醒来（atomic done 计数）；再 WAKE(ALL) 返回 2；全部 join；再 WAKE 返 0 |
+| F5 | 地址隔离：两 waiter 等 A、B 两个不同 word；WAKE(A,ALL) | 仅 A 的 waiter 醒（返 1）；B 仍 blocked；再唤醒 B |
+| F6 | 跨 vm 隔离：child 模式在**同一虚拟地址**（同一 FUTEX.MEX 静态 word）WAIT(expected,timeout=120ms)；主线程确认 child 已 blocked（task_list state==4）；主线程 WAKE 自己同样的虚拟地址 | 父 WAKE 返 0（child 的 vm 不同不匹配）；child 以 120ms 超时返回 2、退出码 2；父 wait 得 2 |
+| F7 | 参数/errno：WAIT 未对齐、越界→-1 EINVAL；WAIT 未映射→-1 EFAULT；WAKE 未对齐/越界→-1 EINVAL；WAKE 对齐且 in-range 但未映射→0；WAKE(count=0)→0；成功 WAIT→last_errno 0 | 全部；用 `minios_last_errno()` 读取 |
+| F8 | 连续两次等待：第一次 timeout 返 2，第二次被 WAKE 返 0 | 验证 reason/fields 无残留 |
+| F9 | 极大超时：WAIT(timeout=0xFFFFFFFF) 确认 blocked；WAKE 唤醒返 0 | 不进无限 sleep；超时换算无溢出（不会被立即计时） |
+| F10 | 极小超时：timeout=1ms | 返 2，耗时 ≥1ms 且 <200ms（QEMU 下留余量），不会挂死 |
+| F11 | 超时/唤醒竞态循环 200 次：waiter timeout=50ms；主线程等其 blocked；延迟 0 / 30 / 80ms 后 WAKE | 每次 waiter 返回 1(值不符,若 wake 早于其进入) 或 0 或 2；若 WAKE 返 1 则 waiter 必为 0；WAKE 返 0 则 waiter 不为 0；无泄漏 |
+| F12 | kill 等待者：worker 无限 WAIT；确认 blocked；minios_kill(tid)=1；join=0xFFFF；随后 WAKE(addr,ALL)=0（DONE 不计）；循环 50 次 | 无泄漏（free_frames 差≤16） |
+| F13 | leader 退出带 2 个 futex waiter：child 模式建 waiter 后返回；父 wait 快速得 0；子进程内 WAKE 地址不会误计 | 无泄漏，free_frames 恢复 |
+| F14 | 槽复用：kill 阻塞 waiter → 新建线程（复用前槽）WAIT 同地址；旧 WAKE 不得唤醒新等待者 | 用 expected/超时/计数确认 |
+| F15 | WAIT 阻塞期间别的线程大量创建（触发 task_tables_grow） | 恢复后使用重新索引的 tasks，不崩；WAKE 正常 |
+| F16 | STOP/CONT：waiter timeout=80ms；确认 blocked；minios_stop(tid)；sleep 200ms；minios_cont(tid)；join | waiter 返回 2（超时按绝对 ticks，CONT 时已过期，不能误报 0）；无泄漏 |
+| F17 | SIGINT 打断：见下（driver 键盘注入） | minios_mutex_lock 返 -1；poll_ctrl_c 读到 SIGINT |
+| F18 | 唤醒计数与未恢复者：timeout 已到期并已恢复/或 READY 期间 WAKE | WAKE 不计该任务；返回 0/剩余等待者数 |
 
-用户库：
+**用户库**
 
-- F12 mutex 互斥：4 线程 × 20000 次 `minios_mutex_lock`；`g_plain++` 非原子；unlock；
-  最终 = 80000；无丢失。另有 trylock：锁住后另一线程 trylock 返回 0；解锁后 1。
-- F13 mutex 争用/唤醒：1 个线程持锁期间别的线程确实 TASK_BLOCKED（通过唤醒计数/进度时间
-  验证非自旋）；unlock 后成对交接；反复 1000 轮。
-- F14 cond 基本：主线程持锁；2 个 worker 在 `while(!flag) minios_cond_wait` 睡眠；
-  主线程设置 flag、signal（唤醒 1）→ 一个醒来；再 broadcast（唤醒剩下）→ 全醒；
-  验证生产者/消费者计数。
-- F15 cond 丢失唤醒竞态：循环 300 次：worker 持锁设置 "ready to wait" 后 cond_wait；
-  主线程在观察到 ready 后立即设置 flag、signal；最终 worker 必须醒来（加入 timeout 监控）。
-  以及 signal 发生在 waiter unlock 之后、futex_wait 之前的窄窗口（用 sleep/yield 尽量触发；
-  正确性靠内核 expected 检查）。
-- F16 cond 使用 `while` 谓词：多个等待者，signal 每次只应使一个离开等待循环，broadcast 全醒；
-  统计每个 waiter 的唤醒返回次数与最终条件。
-- F17 mutex+cond 有界队列（生产者/消费者，容量 1/4，合计 10000 次入队出队）：无死锁，总数
-  恰好 10000。
-- F18 与线程生命周期组合：持 mutex 的线程正常退出先 unlock；等待 futex 的线程被 leader 退出
-  一并清理；不残留。
-- F19 `minios_futex_*` 返回值常量正确（0/1/2），`minios_mutex_trylock` 返回值正确。
-- F20 全旧测试回归：smoke、SDK、shell、k9、pipe、thread、ThreadLab `--selftest`。
+| # | 场景 | 期望 |
+|---|---|---|
+| F19 | mutex 互斥：4 线程 × 20000 次 lock/unlock，`g_plain++` 非原子 | = 80000；无丢失/死锁；trylock 在持锁时返 0、解锁后返 1 |
+| F20 | mutex 争用交接：持锁线程被抢占+其他线程 blocked；unlock 成对交接 1000 轮 | 无丢失唤醒（进度推进）；`trylock` 不睡眠 |
+| F21 | cond 基本：2 worker `while(!flag) cond_wait`；主设 flag + signal（1）唤醒一个；broadcast 醒来剩下；计数正确 | 全部结束、结果正确 |
+| F22 | cond 丢失唤醒压力 300 轮：worker 持锁设 ready 后 wait；主在观察到 ready 后立刻设 flag+signal | 最终 worker 醒（每轮有 deadline 监控；无永久卡死） |
+| F23 | mutex+cond 有界队列：生产者/消费者各 1 或 2 线程容量 4，共 10000 项；`while` 谓词 | 全部消费、次数正确、无死锁 |
+| F24 | 多等待者 broadcast：64 个 waiter 等同一 cond；broadcast 后全醒（含 task 表扩容） | 全部 join、无泄漏 |
+| F25 | 生命周期组合：持锁线程正常 unlock 后退出；waiter 被 kill、leader 退出、SIGINT 后资源无残留 | 旧测试 + free_frames 检查 |
 
-**阶段 A→D**：写设计 → 独立评审 → 修订 → 实现内核字段+syscall → 实现 rt_sync 与头文件/
-builtin/build 符号 → fixture+driver+CI → 全量测试；每步 commit 并推送（共享地址空间线程）。
+**SIGINT 测试（F17）自动化说明**：fixture 末尾：worker 先 lock 住一个 mutex，设置
+`g_held=1`，循环 `minios_sleep_ms(5)` 直到 `g_release`；leader（主线程）看到 g_held 后
+`minios_serial_write("[futex] SIGINT READY\n")`，然后调用 `minios_mutex_lock(&locked_mutex)`
+阻塞。`futex_test.py` 用 HMP 键盘（`session.hmp.key("ctrl-c")`）在该行出现后发送 Ctrl-C；
+内核 `task_signal_console`→`task_signal_pid(leader,SIGINT)` 清 futex 字段、置 reason=2、
+READY；WAIT 返 3 → `minios_mutex_lock` 返 -1；主线程 `minios_poll_ctrl_c()` 应为真，
+置 g_release=1，join worker（worker unlock 退出），mark PASS。若 Ctrl-C 没到，driver 的
+guest timeout 会失败。此测试需 fixture 作为前台 leader 运行；HMP 键盘注入沿用
+`shell_mex_test.py` 的 `h.key("ctrl-c")` 机制。
 
-## 9. 风险与开放问题
+**F17b（cond_wait 打断）**：另一个线程在 `minios_cond_wait` 中被 Ctrl-C 打断，必须返回 -1，
+并且返回前已经重新持有 mutex（检查 `locked_mutex.state==1` 且能 unlock）；`minios_cond_wait`
+对 `minios_futex_wait` 的 r<0 错误与 INTR 一样返回 -1（同样已重新持锁）。
+**F17c（SIGINT 优先于已过期 timeout）**：STOPPED 期间截止时间已过、随后又收到 SIGINT，则
+SIGCONT 后 WAIT 返回 3（`task_signal_pid` 在 STOPPED 时已清 sleep_until/addr 并置 reason=2）；
+若 STOPPED 期间截止时间已过但没有 SIGINT，则 CONT 后返回 2（F16）。
 
-1. **公平性**：0/1 mutex 下大量竞争时某个 waiter 可能饥饿（不断有人偷锁）。是否需要在 v1 就
-   实现"唤醒后优先给等待者"的 3-state/handoff 或等待队列 FIFO？实现复杂度与风险高；
-   Linux futex mutex 通常也不保证公平。**建议 v1 接受无公平保证（写入文档），正确性优先**。
-   如果评审要求公平，则要引入 waiting 队列 + 交接协议。
-2. **robust mutex**：持锁线程被 kill 会导致其它线程永远等 mutex；是否 v1 就做 owner tracking /
-   robust list？这需要额外 syscall/复杂用户库；建议 v1 明确不支持，使用约定；kill 一个持有
-   mutex 的 worker 仍是明确定义的强杀边界但可能造成用户态死锁。
-3. **等待者被 kill 的清理方式**：本设计不做显式等待队列节点，而用 task 字段 + state 检查。
-   评审确认：state DONE 后 wake 跳过；新 task 初始化清零；是否还需要在 `task_exit/task_finish_dead`
-   里清 `wait_futex_addr`（我们计划在 ret/abort 清，构造时清；两者都加更保险）。
-4. **timeout 与 wake 竞争**：文档定义谁先改 state 谁生效；WAIT 返回值与 WAKE 计数互斥。
-   是否有必要返回值精确反映同一时刻（POSIX 无硬性要求）；测试按该语义写。
-5. **WAKE 对未映射地址**：设计为不检查 present、只验证对齐/范围（这样即使 futex 页被 brk
-   缩掉也能唤醒旧等待者）。如果评审认为需要 EFAULT，需说明如何避免 unmap 后无法唤醒。
-   v1 选择宽松 wake（合法地址范围内对齐地址即允许，没等待者则返回 0）。
-6. **syscall 号**：48/49 两个号 vs 一个 SYS_FUTEX+op 复用。选两个号避免 op 编码 ENOSYS 歧义。
-7. **用户库实现放 `rt_sync.c` 并 dual-export full/slim**：注意 slim 大小与 CC.BIN 限额；
-   当前 CC.BIN 在限内（上一轮处理过），加入本文件后需要重测 `CC.BIN <= 524,288`。若吃紧，
-   优化新文件自身而不是去砍同步语义。
-8. **cond seq 溢出**：uint32 wrap 后仍可工作（expected 比较相等时可能撞回同值——极端需 2^32 次
-   signal 期间 waiter 未醒；可接受；若要严格可改用 u64 seq 或 32-bit 加超时）。v1 用 u32 与
-   Linux futex 词宽一致；记录。
-9. **头文件同步**：`minios.h` 的新类型/函数加两处 + `hdr_minios`；`rt_syscall.h` 的 syscall 号；
-   `build_minicc.py` 两份符号表；镜像仓同步验证（`--rt-only --test-frontend --host --cc`）。
-10. **futex 与 `minios_wait`/`waiting_pid` 混淆**：wait 系统调用用于子进程；futex 等待不影响
-    waiting_pid；线程 join 也不受影响。
+**门禁（每次改完执行）**：`python c/build_c.py`（image 1,474,560；kernel ≤262,144；BSS end
+<0x400000；CC.BIN ≤524,288；RT blobs 预算）；`tools/check_header_sync.py`；`tools/smoke_test.py`；
+`sdk_mex_test.py` 6/6；`thread_test.py` 24/24；`futex_test.py` ALL PASS；`shell_mex_test.py` 8/8；
+`kernel_k9_test.py`；`pipe_refcount_test.py` T1–T19；`c/minicc/build_minicc.py` 的
+`--rt-only --test-frontend --host --cc`；镜像仓同步；最后 GitHub Actions CI 全套绿。
+
+## 8. 实施顺序
+
+1. 先做占位/探针构建，量 CC.BIN/rt blobs 预算；必要时先做无损内嵌头注释清理（单独提交）。
+2. 内核：struct 字段 + 三个构造器 / retire / abort / mark_dead 清零；timer tick；task_signal_pid；
+   task_bg_pid；futex impl + handlers；k_syscalls[50] + handler bound。
+3. rt_syscall.h + rt_sync.c + minios.h(sdk/rt) + builtin hdr_minios + build_minicc lists；
+   重建 runtime/host/CC；镜像仓同步并验证。
+4. fixture FUTEX.MEX + futex_test.py；先跑 F1–F16、F19–F24，再接入 SIGINT 键盘测试 F17。
+5. 全量回归、commit、push、CI。
+6. 复查服务器 MiniCC fuzzer 在该期间的新 bug（另一条并行线索；不阻塞本设计与实现）。
+
+## 9. 未决问题（v2）
+
+- 公平性 / robust mutex 已明确列为非目标；若未来要做，另立设计（notify 队列 / owner-death）。
+- `cond.seq` u32 回绕已在公开注释中说明；未来如要彻底消除 ABA 可改 u64 或用两个 word。
+- futex WAKE 对未映射地址的宽松语义（仅对齐+范围）是有意为之：便于等待者页面被 brk 缩掉后
+  仍能凭地址唤醒；没有等待者返回 0。WAIT 才要求 present。
+- `minios_mutex_lock`/`cond_wait` 的 -1 中断语义是本 v2 新定；如评审认为应返回 0 并内部重试，
+  需改 API 并接受 Ctrl-C 无法打断等锁的语义（不推荐）。
+- 注释清理只限 `builtin_inc.c` 的内嵌副本，正式 SDK 头保持完整可读；这是一个编译体积
+  优化，不改任何声明/语义。
+- 新 fuzzer 周期的 sin/compile-error/checksum 问题单独 triage。
+
+## 10. v1 → v2 评审处置
+
+| 评审 # | 发现 | v2 处置 |
+|---|---|---|
+| 1 blocker | 64-bit 除法内核无 libgcc | §3.1 用 32-bit `timeout_ms/10 + (timeout_ms%10!=0)`，无 u64 除法 |
+| 2 | `ticks+q` 溢出到 0 → sleep_until==0 哨兵，永睡 | §3.1 `deadline=ticks+q; if(deadline==0) deadline=1;`（最多少1 tick）；测试 F9/F10 |
+| 3 | STOP/CONT 冻结 futex 超时，CONT 后到期误报 0 | §4.2 `task_bg_pid` 的 prev==BLOCKED if 链最前加 futex 分支：比较 sleep_until→到期 reason=1，否则继续 BLOCKED；绝对 ticks 语义；F16 |
+| 4 | SIGINT/SIGCONT 置 READY 不清 futex 字段；mutex/cond 不可被 Ctrl-C 打断 | §4.2 引入 wake reason（0/1/2）；task_signal_pid(SIGINT) 清 addr+reason=2；WAIT 返回 3；runtime `minios_mutex_lock` / `minios_cond_wait` 返回 -1 中断（不持锁/已重新持锁）；F17 HMP 键盘注入 |
+| 5 | 48/49 与旧 v2.1 预留表冲突 | §3.0；更新 ui-runtime-v2.1-mvp 编号表（旧 47–51 作废、实际 47 thread/48 futex wait/49 futex wake）；旧 ui-runtime-v2-design 加注实际表为准 |
+| 6 | F6 WAKE 未映射期望与规范相反 | F7 修正：WAKE 未映射对齐 in-range →0；只是未对齐/越界→-1 |
+| 7 | F7 断言漏 AGAIN；测试只 sleep 可能未睡下 | F11 允许 1/0/2 并检查互斥关系；夹具用 task_list(state==4) 轮询 + ≥20ms 兜底 |
+| 8 | F15 黑盒无法确定性命中 unlock→wait 窗口 | 用确定性 "先改值再 WAIT(旧值)→1"（F1）覆盖 expected 检查；代码审查覆盖运行时；不再宣称 F15 黑盒覆盖 |
+| 9 | 测试覆盖缺口 | 新增/补强：F5 地址隔离、F6 跨 vm、F7 errno、F8 连续等待、F9/F10 极值超时、F11 竞态、F12 kill、F13 leader 退出、F14 槽复用、F15 扩容、F16 STOP/CONT、F17 SIGINT、F18 未恢复/已超时计数、F19–F25 运行时（含 64 waiter broadcast、有界队列）；F11 述互斥计数 |
+| 10 | CC.BIN 仅剩 3,212 B，rt blobs 预算紧 | §6 预算门禁：先占位构建；不足时先无损清更多内嵌头注释（hdr_fenv/stdlib/complex/...）再压 rt_sync 代码，绝不砍 API/语义；门禁列出 CC/rt blob 限额 |
+| 11 | 不能缓存 struct task* 跨 sched_yield | §3.1/§6：恢复后用 tasks[current_task] 重新索引；F15 扩容时等待 |
+| 12 | 唤醒路径清理字段（SIGINT/SIGCONT 等） | §4.2 不变量 + task_mark_dead/retire/abort 清；task_signal_pid/task_bg_pid 明确分支 |
+| 13 | handler 细节（current<=0、SYS_ARG/RET、volatile 只读一次、不解引用 wake） | §3.1/§3.2/§6 明文 |
+| 14 | 公开头文件需说明 spurious、非递归/owner、持锁线程死、cond 谓词、seq ABA、中断等 | §5 公开注释清单 |
+| 15 | errno 成功为 0（syscall_handler 先清）；runtime 不设 C errno | §3.1/F7 说明；结果用返回值而非 errno |
+| 16 | 基线漂移 | 头部更新基线 bf00a16 / v1 commit 0c638f6 |
+| 17 | 回归列表缺 checks 与镜像 | §7 门禁补 `check_header_sync`、rt-only/host/cc、镜像同步、全 CI 全套 |
+
+**评审结论**：核心设计可靠，修订后可以实施。
