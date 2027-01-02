@@ -906,12 +906,19 @@ int cc_ce_build(CcState *cc, Sym *s, const char *file, int line, int col);
 const char *cc_builtin_header(const char *name, int *len_out);
 unsigned int rt_find_export(const char *name);
 unsigned int rt_blob_size(void);
+/* Returns a decoded buffer owned by the compiler; the pointer is valid until
+ * the next runtime/header accessor call or rt_set_slim().  NULL on failure. */
 const unsigned char *rt_blob_data(void);
 /* M20: select the compact `--slim` runtime export table / blob. */
 void rt_set_slim(int on);
 int rt_is_slim(void);
 unsigned int rt_slim_blob_size(void);
 const unsigned char *rt_slim_blob_data(void);
+/* Compiler-only UMPZ container inflater (raw RFC1951 + Adler-32 check).
+ * Returns the decoded length, or -1 on invalid/truncated/oversized/corrupt
+ * input.  Not part of any user runtime or export table. */
+int rt_umpz_inflate(const unsigned char *src, unsigned int src_len,
+                    unsigned char *dst, unsigned int dst_cap);
 
 /* Lexer (used by the preprocessor and by tests). */
 int cc_lex(CcState *cc, const char *file, const char *src, int len,

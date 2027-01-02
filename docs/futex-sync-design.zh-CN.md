@@ -497,10 +497,12 @@ SIGCONT 后 WAIT 返回 3（`task_signal_pid` 在 STOPPED 时已清 sleep_until/
 ### 11.2 构建预算（最终本地构建）
 
 - 内核代码 **186,208 B / 262,144 B**，`__bss_end = 0x35e034`（< 0x400000）。
-- `MiniOS-C.img` **1,474,560 B**；测试资产迁出并压缩内嵌头后 MiniFS 使用 1,503 sectors，
-  余 473 sectors（242,176 B，高于 65,536 B 保留；见 `docs/test-disk-harness.zh-CN.md`）。
-- `CC.BIN` **492,388 B / 524,288 B**（内嵌头空白/注释压缩前 519,316 B；见
-  `docs/minicc-size-audit.zh-CN.md`）；`rt_blob.bin` **59,740 B / 65,536 B**；
+- `MiniOS-C.img` **1,474,560 B**；测试资产迁出并完成 CC 深度压缩后 MiniFS 使用
+  1,517 sectors，余 459 sectors（235,008 B，高于 65,536 B 保留；见
+  `docs/test-disk-harness.zh-CN.md`）。
+- `CC.BIN` **351,960 B / 524,288 B**（仅内嵌头空白压缩后 492,388 B，原始 519,316 B；
+  见 `docs/minicc-cc-compression-design.zh-CN.md`）；`rt_blob.bin`
+  **59,740 B / 65,536 B**；
   `rt_slim_blob.bin` **12,224 B**（目标 12,288 B、硬上限 16,384 B）。
 - `FUTEX.MEX`（fixture）：打包 **13,801 B**，BSS 524,448 B；测试时经独立 FAT32 测试盘
   以 `D:/FUTEX.MEX` 运行。
@@ -525,8 +527,10 @@ SIGCONT 后 WAIT 返回 3（`task_signal_pid` 在 STOPPED 时已清 sleep_until/
   - `python c/tests/kernel_k9_test.py`：rc=0；
   - `python c/tests/pipe_refcount_test.py`：T1–T19 ALL PASS；
   - `python c/minicc/build_minicc.py --rt-only --test-frontend --host`：1623 checks，0 failures；
-  - `--cc`：成功生成 CC.BIN（内嵌头压缩后 492,388 B；压缩前 519,316 B）；
-  - 镜像仓同步后同一套 `--rt-only --test-frontend --host`（1623/0）与 `--cc` 通过。
+  - `--cc`：成功生成 CC.BIN（UMPZ 深度压缩后 351,960 B；内嵌头空白压缩后
+    492,388 B；原始 519,316 B）；
+  - 镜像仓同步后同一套 `--rt-only --test-frontend --host` 与 `--cc` 通过（后续压缩轮
+    前端检查为 1628/0）。
 
 ### 11.4 独立实现评审
 

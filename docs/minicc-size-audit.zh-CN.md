@@ -1,6 +1,6 @@
 # MiniCC CC.BIN 体积审计与内嵌头压缩记录（2027-01-02）
 
-状态：**第一轮体积审计完成；内嵌头无损压缩已实现并验证**。基线提交 `716b3bd`；
+状态：**两轮压缩完成：内嵌头空白/注释压缩（-26,928 B）与 UMPZ 深度压缩已实现并验证**。基线提交 `716b3bd`；
 本轮改动在 `c/minicc/`，按规则同步镜像仓。
 
 ## 1. 结论
@@ -99,3 +99,29 @@
 **保留行号的内嵌头空白/注释清理**。代码侧的 parser（61.3 KB）、asm_x86（35.1 KB）、
 codegen_x86（33.4 KB）是最大单体，但都是完整 C23/asm 功能所需；进一步文本压缩必须
 以完整测试和自举固定点为准，不通过删功能来“减重”。
+
+---
+
+## 5. 深度压缩实现（2027-01-02，接续 §4）
+
+§4 的“仅头文件空白/注释清理”之后，完成了 UMPZ 深度压缩，详细设计/实施见
+`docs/minicc-cc-compression-design.zh-CN.md`：
+
+- 36 个内嵌头从 `builtin_inc.c` 的原始字符串数组迁移到规范源
+  `c/minicc/src/builtin_headers.inc`（140,277 B，含原漏掉的 stdckdint），按头压缩为
+  独立 UMPZ 数据块（合计 **31,217 B**），由 `tools/compress_builtin_headers.py`
+  生成到 `builtin_inc.c` 的受保护标记块；运行时按需用新增的 MIT 解压器
+  `c/minicc/src/inflate.c` 解到缓冲。
+- 两个 runtime blob 在 `build_minicc.py` 构建时压缩：`rt_blob` 59,740→**31,686 B**，
+  `rt_slim_blob` 12,224→**6,892 B**；`rt_blob_data()`/`rt_slim_blob_data()` 按需
+  解压到同一个 64 KB 缓冲区，`rt_set_slim()` 清缓存。
+- `CC.BIN` 最终从 492,388 B 降到 **351,960 B**（`.text` 238,950 B、`.rodata`
+  112,456 B、`.data` 504 B、BSS 114,560 B），距 512 KiB 上限余量 **172,328 B**。
+- `c/tests/bootstrap_stage3_test.py` 同步更新为 14 个源文件、24 文件数据盘与压缩
+  PAK，自举固定点 `CC2 == CC3 = 715,040 B`（SHA-256
+  `8acb64d2dd5ae0979473f7dab6a2cc59a1d25b5d049d5299e507bd85ef00595c`）。
+- 前端/主机检查增至 **1628 checks / 0 failures**；`minify_builtin_headers.py --check`
+  与 `compress_builtin_headers.py --check` 已接入 CI。
+- 外部软盘：由于 CC.MEX 外层 UMPZ 对内部已压缩数据收益变小，MiniFS 当前使用
+  **1,517 sectors**、空闲 **459 sectors（235,008 B）**；CC.BIN 内存文件体积和自举
+  体积的大幅下降不受影响。

@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
 """Semantics-preserving whitespace/comment minifier for embedded headers.
 
-MiniCC embeds the standard/SDK headers as C string arrays in
-``c/minicc/src/builtin_inc.c``.  This tool removes C comments and leading /
+MiniCC's canonical embedded standard/SDK headers live as C string arrays in
+``c/minicc/src/builtin_headers.inc``.  This tool removes C comments and leading /
 trailing horizontal whitespace while preserving every newline (so header line
 numbers in diagnostics and __LINE__ are unchanged), string/character literals,
 and preprocessor line continuations.
 
 It rewrites every ``static const char hdr_*[]`` array in place and prints the
-saved byte count.  ``tools/check_header_sync.py`` uses the same normalization
-for headers that are required to stay semantically identical to
+saved byte count.  ``tools/compress_builtin_headers.py`` compresses this file
+into ``builtin_inc.c``; ``tools/check_header_sync.py`` uses the same
+normalization for headers required to stay semantically identical to
 ``sdk/include``.
 
 Run: python tools/minify_builtin_headers.py [--check]
@@ -21,7 +22,12 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
-BUILTIN = ROOT / "c" / "minicc" / "src" / "builtin_inc.c"
+BUILTIN = ROOT / "c" / "minicc" / "src" / "builtin_headers.inc"
+HEADER_MARK_RE = re.compile(
+    r"/\*\s*@header:\s*([^\s*]+)\s*\*/\s*\n"
+    r"\s*static const char (hdr_\w+)\[\]\s*=\s*\n(.*?);\n",
+    re.S,
+)
 
 
 def unescape_c_str(s: str) -> str:
@@ -121,6 +127,15 @@ def parse_array_body(body: str) -> str:
         if line.startswith('"') and line.endswith('"'):
             parts.append(unescape_c_str(line[1:-1]))
     return "".join(parts)
+
+
+def parse_header_source(text: str) -> list[tuple[str, str, str]]:
+    """Return (header_name, C symbol, content) in file order."""
+    text = text.replace("\r\n", "\n")
+    entries: list[tuple[str, str, str]] = []
+    for m in HEADER_MARK_RE.finditer(text):
+        entries.append((m.group(1), m.group(2), parse_array_body(m.group(3))))
+    return entries
 
 
 def render_array_body(text: str) -> str:

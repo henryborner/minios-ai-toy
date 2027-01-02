@@ -193,7 +193,14 @@ int cg_emit_ump1(CcState *cc, CgOutput *out, const char *path, int allow_large)
     }
 
     buf_init(&img);
-    buf_put(&img, rt_blob_data(), (int)rt_size);
+    {
+        const unsigned char *rt_data = rt_blob_data();
+        if (!rt_data) {
+            emit_error(cc, "runtime blob decompression failed");
+            return -1;
+        }
+        buf_put(&img, rt_data, (int)rt_size);
+    }
     text_base = UMP1_BASE + rt_size;
 
     if (out->text.len > 0)

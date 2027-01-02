@@ -4,10 +4,10 @@
 Proof outline
 -------------
 1. A flat, 8.3-safe copy of the MiniCC sources is prepared in a private temp
-   directory (`td/src/S01.C` .. `td/src/S13.C`, one file per
-   `c/minicc/src/*.c`, plus `MINICC.H`, `CGX86.H`, `CGINT.H`, a compact
-   `RT_EMBED.H` that embeds `RT_BLOB.BIN` through MiniCC's own ISO C23
-   `#embed`, and a standalone `SHA256.C`).
+   directory (`td/src/S01.C` .. one per `c/minicc/src/*.c`, plus `MINICC.H`,
+   `CGX86.H`, `CGINT.H`, a compact `RT_EMBED.H` that embeds the compressed
+   `RT_BLOB.PAK`/`RT_SLIM.PAK` through MiniCC's own ISO C23 `#embed`, and a
+   standalone `SHA256.C`).
 2. The host stage-1 compiler (`minicc_host.exe`) compiles those exact files
    with the exact command line the guest will use, producing `CC2.BIN`.
    `SHA-256(CC2.BIN)` is recorded.
@@ -15,7 +15,7 @@ Proof outline
    40 MB FAT32 data disk; the **unmodified retail `MiniOS-C.img`** boots with
    that disk attached and the kernel auto-mounts it as `D:`.
 4. INSIDE MiniOS:
-       exec D:/CC2.BIN -DMINICC_GUEST -O1 D:/S01.C .. D:/S13.C -o D:/CC3.BIN
+       exec D:/CC2.BIN -DMINICC_GUEST -O1 D:/S01.C .. D:/S14.C -o D:/CC3.BIN
        exec D:/CC3.BIN D:/HELLO.C -o D:/H3.BIN ; exec D:/H3.BIN   (stage-3 runs)
        exec D:/CC3.BIN D:/SHA256.C -o D:/SHA256.BIN
        exec D:/SHA256.BIN D:/CC3.BIN                  (stage-3 hashes itself)
@@ -70,24 +70,23 @@ SRC_HEADER_MAP = {
 }
 HEADER_MAP = {**SRC_HEADER_MAP, "rt_embed.h": "RT_EMBED.H"}
 
-# The stage-3 data disk, in fixed root-directory order (23 files).  CC2.BIN and
-# FATBIG.BIN are produced into td/src by build_stage2()/build_fatbig().
-DATA_DISK_ORDER = (
-    ["CC2.BIN"]
-    + [f"S{i:02d}.C" for i in range(1, 14)]
-    + ["MINICC.H", "CGX86.H", "CGINT.H",
-       "RT_BLOB.BIN", "RT_SLIM.BIN", "RT_EMBED.H",
-       "HELLO.C", "SHA256.C", "FATBIG.BIN"]
-)
-
 # The ring-3 shell line buffer is LINE_MAX (384); every stage-3 command stays
 # well below it.
 GUEST_CMD_LIMIT = 380
 # M19c: collect every MiniCC source dynamically.  The stage-3 fixed point must
 # keep compiling the complete compiler, including new backends such as
-# asm_x86.c, so a hardcoded range(1, 13) would silently drop the 13th file.
+# asm_x86.c, so a hardcoded range would silently drop new files.
 STAGE3_SRC_NAMES = [f"S{i:02d}.C" for i in range(
     1, len(sorted(SRC_DIR.glob("*.c"))) + 1)]
+# The stage-3 data disk, in fixed root-directory order.  CC2.BIN and FATBIG.BIN
+# are produced into td/src by build_stage2()/build_fatbig().
+DATA_DISK_ORDER = (
+    ["CC2.BIN"]
+    + STAGE3_SRC_NAMES
+    + ["MINICC.H", "CGX86.H", "CGINT.H",
+       "RT_BLOB.PAK", "RT_SLIM.PAK", "RT_EMBED.H",
+       "HELLO.C", "SHA256.C", "FATBIG.BIN"]
+)
 # M19c: the bootstrap now exercises the optimized compiler by default; the
 # `--opt -O0` switch still restores the exact unoptimized bootstrap.
 OPT_FLAGS = ["-O1"]
@@ -317,7 +316,7 @@ def flat_include_rewrite(text: str) -> str:
 
 
 def make_compact_rt_embed() -> str:
-    """Shrink gen/rt_embed.h from ~251 KB of hex to ~10 KB via ISO C23 #embed.
+    """Shrink gen/rt_embed.h's compressed runtime hex arrays via ISO C23 #embed.
 
     Only the byte array changes; RT_BLOB_SIZE / RT_EXPORT_COUNT / struct
     RtExport / rt_exports[] are copied verbatim, and the array keeps its real
@@ -327,7 +326,7 @@ def make_compact_rt_embed() -> str:
     pat = re.compile(r"static const unsigned char rt_blob\[\] = \{.*?\n\};",
                      re.S)
     repl = ('static const unsigned char rt_blob[] = {\n'
-            '#embed "RT_BLOB.BIN"\n'
+            '#embed "RT_BLOB.PAK"\n'
             '};')
     new_text, count = pat.subn(repl, text, count=1)
     if count != 1:
@@ -337,15 +336,27 @@ def make_compact_rt_embed() -> str:
     pat_slim = re.compile(
         r"static const unsigned char rt_slim_blob\[\] = \{.*?\n\};", re.S)
     repl_slim = ('static const unsigned char rt_slim_blob[] = {\n'
-                 '#embed "RT_SLIM.BIN"\n'
+                 '#embed "RT_SLIM.PAK"\n'
                  '};')
     new_text, count_slim = pat_slim.subn(repl_slim, new_text, count=1)
     if count_slim != 1:
         raise SystemExit(
             "cannot locate the rt_slim_blob[] hex array in rt_embed.h")
-    if "0x55, 0x4d, 0x50, 0x31" in new_text:
-        raise SystemExit("rt_embed.h hex array was not replaced")
+    if ('#embed "RT_BLOB.PAK"' not in new_text or
+            '#embed "RT_SLIM.PAK"' not in new_text):
+        raise SystemExit("rt_embed.h compressed arrays were not replaced")
     return new_text
+
+
+def extract_embed_array(text: str, name: str) -> bytes:
+    """Read back the hex bytes of one generated runtime array."""
+    m = re.search(
+        r"static const unsigned char " + re.escape(name) +
+        r"\[\] = \{(.*?)\n\};", text, re.S)
+    if not m:
+        raise SystemExit(f"cannot locate generated array {name}")
+    vals = re.findall(r"0x([0-9a-fA-F]{2})", m.group(1))
+    return bytes(int(v, 16) for v in vals)
 
 
 def strip_c_comments(text: str) -> str:
@@ -485,32 +496,43 @@ def prepare_source_tree(td: Path) -> list[str]:
           f"{flat_total:,} B (saved {raw_total - flat_total:,} B; token "
           f"stream unchanged)")
 
-    shutil.copyfile(BUILD_DIR / "rt_blob.bin", src / "RT_BLOB.BIN")
-    shutil.copyfile(BUILD_DIR / "rt_slim_blob.bin", src / "RT_SLIM.BIN")
+    shutil.copyfile(BUILD_DIR / "rt_blob.umpz", src / "RT_BLOB.PAK")
+    shutil.copyfile(BUILD_DIR / "rt_slim_blob.umpz", src / "RT_SLIM.PAK")
     (src / HEADER_MAP["rt_embed.h"]).write_bytes(
         make_compact_rt_embed().encode("ascii"))
     (src / "SHA256.C").write_bytes(SHA256_C.encode("ascii"))
     shutil.copyfile(EXAMPLES / "HELLO.C", src / "HELLO.C")
 
-    blob = (src / "RT_BLOB.BIN").stat().st_size
+    raw_blob = (BUILD_DIR / "rt_blob.bin").stat().st_size
+    raw_slim = (BUILD_DIR / "rt_slim_blob.bin").stat().st_size
+    blob = (src / "RT_BLOB.PAK").stat().st_size
+    slim_packed = (src / "RT_SLIM.PAK").stat().st_size
     embed_h = (src / HEADER_MAP["rt_embed.h"]).read_text(encoding="ascii")
-    m = re.search(r"#define\s+RT_BLOB_SIZE\s+\((\d+)u\)", embed_h)
-    if m:
-        expected_blob_size = int(m.group(1))
-    elif re.search(r"#define\s+RT_BLOB_SIZE\s+\(\(unsigned int\)"
-                   r"sizeof\(rt_blob\)\)", embed_h):
-        # The generator still uses sizeof(rt_blob); the compiler derives the
-        # size from the embedded array, so the file itself is authoritative.
-        expected_blob_size = blob
-    else:
-        raise SystemExit("RT_EMBED.H has no usable RT_BLOB_SIZE define")
-    if blob != expected_blob_size:
-        raise SystemExit(f"RT_BLOB.BIN is {blob} bytes, RT_EMBED.H says "
-                         f"{expected_blob_size}")
-    if not 0 < blob <= 65536:
-        raise SystemExit(f"RT_BLOB.BIN is {blob} bytes, outside 1..65,536")
+    m_full = re.search(r"#define\s+RT_BLOB_SIZE\s+(\d+)u", embed_h)
+    m_slim = re.search(r"#define\s+RT_SLIM_BLOB_SIZE\s+(\d+)u", embed_h)
+    if not m_full or not m_slim:
+        raise SystemExit("RT_EMBED.H has no numeric raw blob sizes")
+    if (not re.search(r"#define\s+RT_BLOB_PACKED_SIZE\s+"
+                      r"\(\(unsigned int\)sizeof\(rt_blob\)\)", embed_h) or
+            not re.search(r"#define\s+RT_SLIM_BLOB_PACKED_SIZE\s+"
+                          r"\(\(unsigned int\)sizeof\(rt_slim_blob\)\)", embed_h)):
+        raise SystemExit("RT_EMBED.H has no packed blob size macros")
+    if int(m_full.group(1)) != raw_blob or int(m_slim.group(1)) != raw_slim:
+        raise SystemExit(
+            f"RT_EMBED.H raw sizes ({m_full.group(1)}, {m_slim.group(1)}) "
+            f"!= build blobs ({raw_blob}, {raw_slim})")
+    if not 0 < raw_blob <= 65536 or not 0 < raw_slim <= 65536:
+        raise SystemExit("runtime raw blob size is outside 1..65,536")
+    if not 0 < blob <= 65536 or not 0 < slim_packed <= 65536:
+        raise SystemExit("RT_BLOB.PAK/RT_SLIM.PAK size is outside 1..65,536")
+    generated = (GEN_DIR / "rt_embed.h").read_text(encoding="ascii")
+    if extract_embed_array(generated, "rt_blob") != (src / "RT_BLOB.PAK").read_bytes():
+        raise SystemExit("RT_BLOB.PAK does not match gen/rt_embed.h bytes")
+    if extract_embed_array(generated, "rt_slim_blob") != (src / "RT_SLIM.PAK").read_bytes():
+        raise SystemExit("RT_SLIM.PAK does not match gen/rt_embed.h bytes")
     print(f"[m13c] flat source tree: {len(names)} S*.C + 3 headers, "
-          f"RT_BLOB.BIN {blob:,} B, RT_EMBED.H "
+          f"RT_BLOB.PAK {blob:,} B (raw {raw_blob:,}), RT_SLIM.PAK "
+          f"{slim_packed:,} B (raw {raw_slim:,}), RT_EMBED.H "
           f"{(src / 'RT_EMBED.H').stat().st_size:,} B "
           f"(was {(GEN_DIR / 'rt_embed.h').stat().st_size:,} B)")
     return names
@@ -566,7 +588,7 @@ def build_fatbig(td: Path) -> Path:
 
 
 def build_data_disk(td: Path) -> Path:
-    """Build the 40 MB FAT32 data disk with the fixed 23-file root order."""
+    """Build the 40 MB FAT32 data disk with the fixed dynamic source count."""
     src = td / "src"
     files: dict[str, bytes] = {}
     for name in DATA_DISK_ORDER:
@@ -714,7 +736,8 @@ def main() -> int:
     if mt.IMAGE.stat().st_size != mt.FLOPPY_SIZE:
         raise SystemExit(f"{mt.IMAGE} is {mt.IMAGE.stat().st_size:,} B, "
                          f"expected {mt.FLOPPY_SIZE:,}")
-    for name in ("rt_blob.bin", "rt_slim_blob.bin"):
+    for name in ("rt_blob.bin", "rt_slim_blob.bin",
+                 "rt_blob.umpz", "rt_slim_blob.umpz"):
         if not (BUILD_DIR / name).exists():
             raise SystemExit(f"missing {BUILD_DIR / name}; run: "
                              "python c/minicc/build_minicc.py --rt-only")

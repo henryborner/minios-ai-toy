@@ -8517,6 +8517,9 @@ static void test_phase2a_sdk(void)
 
 static void test_slim_runtime(void)
 {
+    const unsigned char *blob;
+    const unsigned char *slim_blob;
+
     printf("[test] --slim runtime profile\n");
     check(rt_slim_blob_size() > 0 && rt_slim_blob_size() <= 16384,
           "slim blob size is in 1..16,384 bytes");
@@ -8530,6 +8533,12 @@ static void test_slim_runtime(void)
               rt_blob_data()[1] == 'M' && rt_blob_data()[2] == 'P' &&
               rt_blob_data()[3] == '1',
           "full runtime blob starts with a UMP1 header");
+    blob = rt_blob_data();
+    check(blob && ((unsigned int)blob[8] |
+                   ((unsigned int)blob[9] << 8) |
+                   ((unsigned int)blob[10] << 16) |
+                   ((unsigned int)blob[11] << 24)) == rt_blob_size(),
+          "full decoded blob image_size matches rt_blob_size()");
 
     rt_set_slim(1);
     check(rt_is_slim(), "rt_set_slim(1) selects the slim runtime");
@@ -8553,6 +8562,13 @@ static void test_slim_runtime(void)
               rt_blob_data()[1] == 'M' && rt_blob_data()[2] == 'P' &&
               rt_blob_data()[3] == '1',
           "slim runtime blob starts with a UMP1 header");
+    slim_blob = rt_blob_data();
+    check(slim_blob && ((unsigned int)slim_blob[8] |
+                        ((unsigned int)slim_blob[9] << 8) |
+                        ((unsigned int)slim_blob[10] << 16) |
+                        ((unsigned int)slim_blob[11] << 24)) ==
+              rt_slim_blob_size(),
+          "slim decoded blob image_size matches rt_slim_blob_size()");
 
     rt_set_slim(0);
     check(!rt_is_slim(), "rt_set_slim(0) restores the full runtime");
@@ -8562,6 +8578,25 @@ static void test_slim_runtime(void)
           "full runtime exports scanf again after reset");
     check(rt_blob_size() > rt_slim_blob_size(),
           "rt_blob_size() returns to the full runtime");
+    blob = rt_blob_data();
+    check(blob && ((unsigned int)blob[8] |
+                   ((unsigned int)blob[9] << 8) |
+                   ((unsigned int)blob[10] << 16) |
+                   ((unsigned int)blob[11] << 24)) == rt_blob_size(),
+          "full decoded blob restored after slim reset");
+    slim_blob = rt_slim_blob_data();
+    check(slim_blob && ((unsigned int)slim_blob[8] |
+                        ((unsigned int)slim_blob[9] << 8) |
+                        ((unsigned int)slim_blob[10] << 16) |
+                        ((unsigned int)slim_blob[11] << 24)) ==
+              rt_slim_blob_size(),
+          "rt_slim_blob_data decodes slim even while full mode is selected");
+    blob = rt_blob_data();
+    check(blob && ((unsigned int)blob[8] |
+                   ((unsigned int)blob[9] << 8) |
+                   ((unsigned int)blob[10] << 16) |
+                   ((unsigned int)blob[11] << 24)) == rt_blob_size(),
+          "full decoded blob restored after explicit slim accessor");
 }
 
 int main(int argc, char **argv)

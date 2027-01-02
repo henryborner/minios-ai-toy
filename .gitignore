@@ -17,6 +17,7 @@ __pycache__/
 !/tools/mkesp.py
 !/tools/check_header_sync.py
 !/tools/minify_builtin_headers.py
+!/tools/compress_builtin_headers.py
 !/tools/codemap.py
 !/tools/host_tests.py
 

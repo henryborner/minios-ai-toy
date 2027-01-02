@@ -9,12 +9,13 @@ import re
 import sys
 from pathlib import Path
 
-from minify_builtin_headers import minify_embedded
+from minify_builtin_headers import minify_embedded, parse_header_source
 
 ROOT = Path(__file__).resolve().parents[1]
 SDK_INC = ROOT / "sdk" / "include"
 RT_INC = ROOT / "c" / "minicc" / "rt" / "include"
 BUILTIN = ROOT / "c" / "minicc" / "src" / "builtin_inc.c"
+HEADER_INC = ROOT / "c" / "minicc" / "src" / "builtin_headers.inc"
 
 # Headers embedded into c/minicc/src/builtin_inc.c up to C comments and
 # leading/trailing horizontal whitespace (newlines are preserved so diagnostic
@@ -87,18 +88,40 @@ def check_builtin(all_headers: list[str]) -> list[str]:
     if not BUILTIN.exists():
         return [f"missing {BUILTIN}"]
     bi = norm(BUILTIN)
+    if not HEADER_INC.exists():
+        return [f"missing {HEADER_INC}"]
+    header_inc = norm(HEADER_INC)
+    entries = parse_header_source(header_inc)
+    if not entries:
+        return ["builtin_headers.inc has no marked header blocks"]
+    reg: dict[str, str] = {}
+    by_sym: dict[str, str] = {}
+    for name, sym, content in entries:
+        if name in reg:
+            problems.append(f"builtin_headers.inc duplicate header {name}")
+        reg[name] = sym
+        by_sym[sym] = content
 
-    # 1. Every header in sdk/include must be registered in builtin_headers[]
-    reg = dict(re.findall(r'\{\s*"([^"]+)",\s*(hdr_\w+),', bi))
+    # 1. Every header in sdk/include must have a marked embedded block
     missing_hdrs = [h for h in all_headers if h not in reg and h not in BUILTIN_OMIT]
     if missing_hdrs:
-        problems.append(f"builtin_inc.c missing header table entries: {', '.join(missing_hdrs)}")
+        problems.append(
+            "builtin_headers.inc missing embedded headers: "
+            + ", ".join(missing_hdrs))
+    extra_hdrs = sorted(set(reg) - set(all_headers))
+    if extra_hdrs:
+        problems.append(
+            "builtin_headers.inc has unknown headers: " + ", ".join(extra_hdrs))
+    if "BEGIN GENERATED EMBEDDED HEADERS" not in bi or \
+            "END GENERATED EMBEDDED HEADERS" not in bi:
+        problems.append("builtin_inc.c has no generated embedded-header block")
 
     # 2. Every static inline API in minios.h, ui_card.h, ui_kit.h must be present
+    header_text = "\n".join(content for _n, _s, content in entries)
     for hname in ("minios.h", "ui_card.h", "ui_kit.h"):
         src = norm(SDK_INC / hname)
         names = re.findall(r"static\s+inline\s+[A-Za-z_][\w\s\*]*?\b(\w+)\s*\(", src)
-        missing = [n for n in dict.fromkeys(names) if n not in bi]
+        missing = [n for n in dict.fromkeys(names) if n not in header_text]
         if missing:
             problems.append(
                 f"{hname} declares inline APIs missing from builtin_inc.c: "
@@ -107,25 +130,13 @@ def check_builtin(all_headers: list[str]) -> list[str]:
             )
 
     # 3. Embedded UI headers must match sdk/include up to comments/indent.
-    chunks = re.split(r"(?=^static const char hdr_)", bi, flags=re.M)
-    by_sym: dict[str, str] = {}
-    for ch in chunks:
-        m = re.match(r"^static const char (hdr_\w+)\[\] =\n(.*?);\n", ch, re.S)
-        if m:
-            parts = []
-            for ln in m.group(2).splitlines():
-                ln = ln.strip()
-                if ln.startswith('"') and ln.endswith('"'):
-                    parts.append(unescape_c_str(ln[1:-1]))
-            by_sym[m.group(1)] = "".join(parts)
-
     for hname, sym in VERBATIM_BUILTIN.items():
         expected = minify_embedded(norm(SDK_INC / hname))
         actual = by_sym.get(sym)
         actual_norm = minify_embedded(actual) if actual is not None else None
         if actual_norm != expected:
             problems.append(
-                f"{hname} in builtin_inc.c ({sym}) drifted from "
+                f"{hname} in builtin_headers.inc ({sym}) drifted from "
                 f"sdk/include/{hname} after comment/indent normalization"
             )
     return problems
